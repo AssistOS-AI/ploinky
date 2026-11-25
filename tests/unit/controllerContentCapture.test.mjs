@@ -11,7 +11,7 @@ import { Readable } from 'node:stream';
 import {
     captureContent, computeTreeOid, createCaptureCache, hashBlob, requireFdRelativePaths
 } from '../../cli/utils/editableRepos/capture.mjs';
-import { createPrivateStore } from '../../cli/utils/editableRepos/privateStore.mjs';
+import { STORE_GIT_CONFIG, createPrivateStore, storeGitEnvironment } from '../../cli/utils/editableRepos/privateStore.mjs';
 
 const isLinux = process.platform === 'linux' && fs.existsSync('/proc/self/fd');
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -392,8 +392,8 @@ linuxTest('a swap during the read gives capture_unstable, a one-off swap is retr
     // The file becomes a symlink between the type check and the open: O_NOFOLLOW and the identity
     // check refuse it before a byte is read, and the retry captures the symlink itself.
     let early = 0;
-    const lateSwap = await captureContent(entryOf(checkout), { store, hooks: { beforeOpen: ({ path: rel }) => {
-        if (rel.toString() === swapTarget[0] && early++ === 0) { fs.rmSync(target); fs.symlinkSync(sentinelFile, target); }
+    const lateSwap = await captureContent(entryOf(checkout), { store, hooks: { beforeOpen: ({ path: rel, kind }) => {
+        if (kind === 'file' && rel.toString() === swapTarget[0] && early++ === 0) { fs.rmSync(target); fs.symlinkSync(sentinelFile, target); }
     } } });
     assert.equal(early, 1, 'the swap fired once, before the open of the first attempt');
     assert.equal(lateSwap.entries.find(entry => entry.path.toString() === swapTarget[0]).mode, '120000');
@@ -423,6 +423,49 @@ linuxTest('a swap during the read gives capture_unstable, a one-off swap is retr
     assert.throws(() => storeGit('cat-file', '-e', hashBlob(sentinel)));
     fs.rmSync(`${checkout}/agents/alpha/sub`);
     fs.rmSync(`${checkout}/agents/alpha/sub-moved`, { recursive: true });
+});
+
+linuxTest('a symlink replaced by a file before readlink is retried, then capture_unstable', async t => {
+    const { checkout } = makeCheckout(t);
+    const link = `${checkout}/agents/alpha/link`;
+    const toFile = () => { fs.rmSync(link); fs.writeFileSync(link, 'now a file\n'); };
+    const toLink = () => { fs.rmSync(link); fs.symlinkSync('server.js', link); };
+    let once = 0;
+    const retried = await captureContent(entryOf(checkout), { mode: 'hash-only', hooks: { beforeOpen: ({ path: rel, kind }) => {
+        if (kind === 'symlink' && rel.toString() === 'agents/alpha/link' && once++ === 0) toFile();
+    } } });
+    const swapped = retried.entries.find(entry => entry.path.toString() === 'agents/alpha/link');
+    assert.equal(swapped.mode, '100644');
+    assert.equal(swapped.oid, hashBlob('now a file\n'));
+    toLink();
+    // The entry flips between symlink and file on every attempt: three attempts, then capture_unstable.
+    let attempts = 0;
+    await assert.rejects(captureContent(entryOf(checkout), { mode: 'hash-only', hooks: { beforeOpen: ({ path: rel, kind }) => {
+        if (rel.toString() !== 'agents/alpha/link') return;
+        attempts++;
+        if (kind === 'symlink') toFile(); else toLink();
+    } } }), error => error.code === 'capture_unstable' && error.entryPath.toString() === 'agents/alpha/link');
+    assert.equal(attempts, 3);
+});
+
+linuxTest('a file swapped for a symlink to an unreadable target is refused by O_NOFOLLOW, not opened', async t => {
+    const { base, checkout } = makeCheckout(t);
+    const secret = path.join(base, 'unreadable');
+    fs.writeFileSync(secret, 'SENTINEL-UNREADABLE\n');
+    fs.chmodSync(secret, 0o000);
+    t.after(() => { try { fs.chmodSync(secret, 0o600); } catch { /* the root was already removed */ } });
+    const target = `${checkout}/agents/alpha/server.js`;
+    let swaps = 0;
+    const result = await captureContent(entryOf(checkout), { mode: 'hash-only', hooks: { beforeOpen: ({ path: rel, kind }) => {
+        if (kind === 'file' && rel.toString() === 'agents/alpha/server.js' && swaps++ === 0) {
+            fs.rmSync(target);
+            fs.symlinkSync(secret, target);
+        }
+    } } });
+    const entry = result.entries.find(item => item.path.toString() === 'agents/alpha/server.js');
+    assert.equal(entry.mode, '120000');
+    assert.equal(entry.oid, hashBlob(secret));
+    assert.equal(swaps, 1);
 });
 
 linuxTest('a file replaced by a FIFO after the type check is never opened blocking', async t => {
@@ -466,26 +509,57 @@ linuxTest('hash-only computes the same tree as write mode, writes no object and 
     assert.ok(base);
 });
 
-linuxTest('write mode runs Git only on the private store, through one fast-import and one rev-parse', async t => {
-    const { base, checkout, store } = makeCheckout(t);
+linuxTest('write mode runs Git only on the private store, with the store\'s own configuration and environment', async t => {
+    const { checkout, store } = makeCheckout(t);
     store.init();
     const spy = spySpawns();
     try { await captureContent(entryOf(checkout), { store }); } finally { spy.restore(); }
     assert.equal(spy.calls.length, 2);
     const [importCall, verifyCall] = spy.calls;
+    assert.equal(importCall.name, 'spawn', 'fast-import streams through a spawned process');
+    assert.equal(verifyCall.name, 'execFileSync', 'the tree check goes through store.run');
+    const home = path.join(path.dirname(store.directory), 'home');
     for (const call of spy.calls) {
-        assert.equal(call.name, 'spawn');
-        const [program, args, options] = call.args;
+        const [program, argv, options] = call.args;
         assert.equal(program, 'git');
-        assert.ok(args.includes(`--git-dir=${store.directory}`));
-        assert.ok(args.includes('core.hooksPath=/dev/null') && args.includes('core.fsmonitor=false'));
+        assert.deepEqual(argv.slice(0, STORE_GIT_CONFIG.length), [...STORE_GIT_CONFIG]);
+        assert.ok(argv.includes('protocol.file.allow=never'));
+        assert.equal(argv[argv.indexOf('protocol.file.allow=never') - 1], '-c');
+        assert.equal(argv[STORE_GIT_CONFIG.length], `--git-dir=${store.directory}`);
         assert.equal(options.cwd, path.dirname(store.directory));
+        assert.deepEqual(options.env, storeGitEnvironment(home));
         assert.equal(JSON.stringify(call.args).includes(checkout), false, 'the checkout path never reaches Git');
-        assert.equal(Object.keys(options.env).sort().join(), 'GIT_CONFIG_GLOBAL,GIT_CONFIG_NOSYSTEM,GIT_NO_LAZY_FETCH,GIT_NO_REPLACE_OBJECTS,GIT_TERMINAL_PROMPT,HOME,LC_ALL,PATH');
     }
-    assert.ok(importCall.args[1].includes('fast-import'));
+    assert.ok(importCall.args[1].includes('fast-import') && importCall.args[1].includes('--done'));
     assert.ok(verifyCall.args[1].includes('rev-parse'));
-    assert.ok(base);
+});
+
+linuxTest('a refused or tampered private store stops the capture before Git runs', async t => {
+    const { checkout, store } = makeCheckout(t);
+    store.init();
+    fs.mkdirSync(path.join(store.directory, 'hooks'));
+    const spy = spySpawns();
+    try { await assert.rejects(captureContent(entryOf(checkout), { store }), /capture_store_failed/); } finally { spy.restore(); }
+    assert.deepEqual(spy.calls, []);
+});
+
+linuxTest('a truncated fast-import stream moves no ref, even when cut between two file lines', async t => {
+    const { checkout, store, storeGit } = makeCheckout(t);
+    const first = await captureContent(entryOf(checkout), { store });
+    const ref = storeGit('rev-parse', 'refs/ploinky/capture').toString();
+    const cut = text => {
+        const lines = text.toString('latin1').split('\n');
+        const firstFile = lines.findIndex(line => line.startsWith('M '));
+        assert.ok(firstFile > 0 && lines.filter(line => line.startsWith('M ')).length > 3);
+        return Buffer.from(`${lines.slice(0, firstFile + 2).join('\n')}\n`, 'latin1');
+    };
+    await assert.rejects(captureContent(entryOf(checkout, { sparse: ['agents/alpha'] }), { store, hooks: { tailStream: cut } }),
+        /capture_store_failed/);
+    assert.equal(storeGit('rev-parse', 'refs/ploinky/capture').toString(), ref, 'the ref still names the earlier tree');
+    assert.equal(storeGit('rev-parse', 'refs/ploinky/capture^{tree}').toString().trim(), first.projectedTree);
+    // The store is still usable and the stream with its final `done` is accepted.
+    const again = await captureContent(entryOf(checkout, { sparse: ['agents/alpha'] }), { store });
+    assert.equal(storeGit('rev-parse', 'refs/ploinky/capture^{tree}').toString().trim(), again.projectedTree);
 });
 
 linuxTest('the stat cache is trusted only outside the two-second ctime window and never across stores or modes', async t => {

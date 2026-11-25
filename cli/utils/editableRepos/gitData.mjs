@@ -22,6 +22,10 @@ export function parseHead(data) {
     throw uninspectable();
 }
 
+// Every final-component open is non-blocking: a robot that replaces a metadata file with a FIFO
+// must get `metadata-uninspectable` (the `isFile()` check after the open), never a blocked caller.
+const FILE_OPEN_FLAGS = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
+
 // A directory descriptor pins each component; never resolve a checkout's
 // metadata through a symlink. Refuse platforms without the fd-relative path.
 export function readCheckoutHead(directory) {
@@ -33,7 +37,7 @@ export function readCheckoutHead(directory) {
     try {
         rootFd = fs.openSync(directory, flags);
         gitFd = fs.openSync(`/proc/self/fd/${rootFd}/.git`, flags);
-        headFd = fs.openSync(`/proc/self/fd/${gitFd}/HEAD`, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+        headFd = fs.openSync(`/proc/self/fd/${gitFd}/HEAD`, FILE_OPEN_FLAGS);
         const stat = fs.fstatSync(headFd);
         if (!stat.isFile() || stat.size > 1024) throw uninspectable();
         return parseHead(readBounded(headFd, 1024));
@@ -64,8 +68,9 @@ function readRelative(dirFd, name, { optional = false, limit = 128 * 1024 * 1024
     let current = dirFd;
     try {
         for (let index = 0; index < parts.length; index++) {
-            const flags = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW
-                | (index < parts.length - 1 ? fs.constants.O_DIRECTORY : 0);
+            const flags = index < parts.length - 1
+                ? fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_DIRECTORY
+                : FILE_OPEN_FLAGS;
             current = fs.openSync(`/proc/self/fd/${current}/${parts[index]}`, flags);
             opened.push(current);
         }
@@ -83,8 +88,7 @@ function readRelative(dirFd, name, { optional = false, limit = 128 * 1024 * 1024
 // True when `name` exists directly under `.git` as anything (no-follow); any
 // error other than ENOENT counts as present, so the reader fails closed.
 function existsRelative(dirFd, name) {
-    const flags = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
-    try { fs.closeSync(fs.openSync(`/proc/self/fd/${dirFd}/${name}`, flags)); }
+    try { fs.closeSync(fs.openSync(`/proc/self/fd/${dirFd}/${name}`, FILE_OPEN_FLAGS)); }
     catch (error) { return error.code !== 'ENOENT'; }
     return true;
 }

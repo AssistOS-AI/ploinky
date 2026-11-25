@@ -6,7 +6,7 @@ import path from 'node:path';
 import childProcess, { execFileSync } from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { createHash } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
     parseHead, parseIndex, parseOriginConfig, parsePackedRefs, readCheckoutHead, readCheckoutMetadata
 } from '../../cli/utils/editableRepos/gitData.mjs';
@@ -283,6 +283,41 @@ linuxTest('never follows a symlinked .git, HEAD or metadata directory', t => {
     fs.writeFileSync(gitfile.gitDir, 'gitdir: real-git\n');
     assert.throws(() => readCheckoutMetadata(gitfile.root), /metadata-uninspectable/);
     assert.throws(() => readCheckoutHead(gitfile.root), /metadata-uninspectable/);
+});
+
+// The readers run synchronously, so a blocked open cannot be timed out from inside the test:
+// each probe runs in a child process with a hard timeout.
+linuxTest('a FIFO planted in place of any metadata file is refused at once, never opened blocking', t => {
+    const script = `import { readCheckoutMetadata, readCheckoutHead } from ${JSON.stringify(pathToFileURL(gitDataSource).href)};
+        const outcome = [];
+        for (const read of [readCheckoutMetadata, readCheckoutHead]) {
+            try { read(process.env.GIT_DATA_ROOT); outcome.push('read'); } catch (error) { outcome.push(error.code); }
+        }
+        console.log(outcome.join());`;
+    const probe = root => {
+        const result = childProcess.spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+            env: { PATH: process.env.PATH, GIT_DATA_ROOT: root }, timeout: 15000, encoding: 'utf8' });
+        assert.equal(result.error, undefined, `the reader must return (killed after the timeout: ${result.error?.code})`);
+        return result.stdout.trim();
+    };
+    const fifo = file => { fs.rmSync(file, { force: true }); execFileSync('mkfifo', [file]); };
+    const plants = {
+        HEAD: gitDir => fifo(path.join(gitDir, 'HEAD')),
+        commondir: gitDir => fifo(path.join(gitDir, 'commondir')),
+        config: gitDir => fifo(path.join(gitDir, 'config')),
+        index: gitDir => fifo(path.join(gitDir, 'index')),
+        alternates: gitDir => fifo(path.join(gitDir, 'objects/info/alternates')),
+        'loose ref': gitDir => fifo(path.join(gitDir, 'refs/heads/main')),
+        'packed-refs': (gitDir, git) => { git('pack-refs', '--all'); fifo(path.join(gitDir, 'packed-refs')); },
+        reftable: gitDir => fifo(path.join(gitDir, 'reftable'))
+    };
+    for (const [name, plant] of Object.entries(plants)) {
+        const { root, git, gitDir } = fixture(t, { commit: true });
+        assert.equal(probe(root), 'read,read', `${name}: control before the plant`);
+        plant(gitDir, git);
+        // readCheckoutHead reads only HEAD.
+        assert.equal(probe(root), `metadata-uninspectable,${name === 'HEAD' ? 'metadata-uninspectable' : 'read'}`, name);
+    }
 });
 
 test('the readers fail closed without Linux fd-relative paths and read real checkouts with them', t => {

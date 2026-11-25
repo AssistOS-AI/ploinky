@@ -4,15 +4,17 @@ import childProcess from 'node:child_process';
 import { once } from 'node:events';
 import { createHash } from 'node:crypto';
 import { createProjection, splitProjectionPath } from './projection.mjs';
+import { STORE_GIT_CONFIG, storeGitEnvironment } from './privateStore.mjs';
 
 // Content capture of a registered checkout.
 //
 // The walk never runs Git on the checkout and never consults ignore files,
 // `info/exclude` or index bits: it reads the live bytes the agents execute
 // through descriptors pinned with O_NOFOLLOW. Git runs only on the private
-// store (`--git-dir=<store>`), fed through stdin, and only in `write` mode.
-// Object ids are computed here in both modes; a `write` capture proves that
-// the store computed the same projected tree.
+// store (`--git-dir=<store>`), fed through stdin, and only in `write` mode,
+// with the store's own fixed configuration and environment, after the store's
+// `verify()`. Object ids are computed here in both modes; a `write` capture
+// proves that the store computed the same projected tree.
 
 const MAX_ATTEMPTS = 3;
 const MAX_DEPTH = 256;
@@ -23,8 +25,6 @@ const FILE_FLAGS = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constant
 const EXEC_BIT = 0o100n;
 const RACE = Symbol('capture-race');
 const validOid = /^[0-9a-f]{40}$/u;
-const safeGitConfig = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false',
-    '-c', 'protocol.file.allow=never', '-c', 'http.followRedirects=false'];
 
 function fail(code, details = {}) {
     const error = new Error(code);
@@ -127,16 +127,20 @@ function quote(bytes) {
     return `${out}"`;
 }
 
-function createSink(store) {
+// `fast-import` streams blobs as files are read, so it cannot go through `store.run` (buffered
+// input). It uses the store's own exported configuration and environment and `store.verify()`.
+function createSink(store, hooks) {
     const directory = store?.directory;
-    if (typeof directory !== 'string' || !path.isAbsolute(directory)) throw fail('invalid_capture_store');
-    if (typeof store.init === 'function') store.init();
+    if (typeof directory !== 'string' || !path.isAbsolute(directory)
+        || ['init', 'verify', 'run'].some(name => typeof store[name] !== 'function')) throw fail('invalid_capture_store');
+    try { store.init(); } catch { throw fail('capture_store_failed'); }
     const parent = path.dirname(directory);
-    const env = { PATH: process.env.PATH || '/usr/bin:/bin', HOME: path.join(parent, 'home'), LC_ALL: 'C',
-        GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0',
-        GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1' };
-    const args = [...safeGitConfig, `--git-dir=${directory}`];
-    const child = childProcess.spawn('git', [...args, 'fast-import', '--quiet', '--force', '--date-format=raw'], {
+    const env = storeGitEnvironment(path.join(parent, 'home'));
+    const args = [...STORE_GIT_CONFIG, `--git-dir=${directory}`];
+    try { store.verify(); } catch { throw fail('capture_store_failed'); }
+    // `--done`: a stream that ends without the final `done` (a crash, a cut pipe) is an error and
+    // moves no ref, even when it ends between two file lines of the commit.
+    const child = childProcess.spawn('git', [...args, 'fast-import', '--quiet', '--force', '--done', '--date-format=raw'], {
         cwd: parent, env, stdio: ['pipe', 'ignore', 'pipe'] });
     let failure = null;
     let diagnostics = '';
@@ -149,6 +153,12 @@ function createSink(store) {
         });
     });
     child.stdin.on('error', error => { failure ??= error; });
+    // A fatal `fast-import` leaves `fast_import_crash_<pid>` in the store, which `store.verify()`
+    // would then refuse as an unexpected entry. Remove exactly the report of this process.
+    const removeCrashReport = () => {
+        const report = path.join(directory, `fast_import_crash_${child.pid}`);
+        try { if (fs.lstatSync(report).isFile()) fs.unlinkSync(report); } catch { /* none was written */ }
+    };
     const storeFailure = () => (failure.code === 'capture_store_failed' ? failure : fail('capture_store_failed'));
     let marks = 0;
     const byOid = new Map();
@@ -173,28 +183,25 @@ function createSink(store) {
             for (const file of files) {
                 lines.push(`M ${file.mode} ${file.mark ? `:${file.mark}` : file.oid} ${quote(file.path)}\n`);
             }
-            lines.push('\n');
-            await write(Buffer.from(lines.join(''), 'latin1'));
+            lines.push('\ndone\n');
+            const text = Buffer.from(lines.join(''), 'latin1');
+            await write(hooks.tailStream ? hooks.tailStream(text) : text);
         },
         async close() {
             child.stdin.end();
             await finished;
-            if (failure) throw storeFailure();
+            if (failure) { removeCrashReport(); throw storeFailure(); }
         },
+        // Finish the stream without a commit, so the blobs are kept as unreferenced objects.
         async abort() {
+            if (!failure) child.stdin.write('done\n');
             child.stdin.end();
             await finished;
+            if (failure) removeCrashReport();
         },
-        verify(ref) {
-            return new Promise((resolve, reject) => {
-                const reader = childProcess.spawn('git', [...args, 'rev-parse', '--verify', '--quiet', `${ref}^{tree}`], {
-                    cwd: parent, env, stdio: ['ignore', 'pipe', 'ignore'] });
-                const chunks = [];
-                reader.stdout.on('data', chunk => chunks.push(chunk));
-                reader.on('error', () => reject(fail('capture_store_failed')));
-                reader.on('close', code => (code === 0 ? resolve(Buffer.concat(chunks).toString('ascii').trim())
-                    : reject(fail('capture_store_failed'))));
-            });
+        async verify(ref) {
+            try { return store.run(['rev-parse', '--verify', '--quiet', `${ref}^{tree}`]).toString('ascii').trim(); }
+            catch { throw fail('capture_store_failed'); }
         }
     };
 }
@@ -219,7 +226,8 @@ function pathFilter(paths) {
  * ref that keeps the written tree reachable), `paths` (capture only these
  * repository-relative paths), `cache` (see `createCaptureCache`), `projection`
  * (a prebuilt projection function), `maxFileBytes`, `clockNs` (test clock) and
- * `hooks.beforeOpen/afterOpen/afterRead` (test seams called with `{path, attempt, kind}`).
+ * `hooks.beforeOpen/afterOpen/afterRead` (test seams called with `{path, attempt, kind}`) and
+ * `hooks.tailStream` (test seam: transforms the final commit stream, e.g. to truncate it).
  */
 export async function captureContent(entry, options = {}) {
     requireFdRelativePaths();
@@ -239,7 +247,7 @@ export async function captureContent(entry, options = {}) {
     const hooks = options.hooks ?? {};
     const maxFileBytes = BigInt(options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES);
     const startNs = options.clockNs ? options.clockNs() : BigInt(Date.now()) * 1_000_000n;
-    const sink = mode === 'write' ? createSink(options.store) : null;
+    const sink = mode === 'write' ? createSink(options.store, hooks) : null;
     const stats = { files: 0, hashed: 0, cacheHits: 0, bytesHashed: 0 };
     const cacheUpdates = [];
     const opened = [];
@@ -285,7 +293,14 @@ export async function captureContent(entry, options = {}) {
 
     async function captureSymlink(dirFd, name, rel, first, attempt) {
         const location = fdPath(dirFd, name);
-        const target = fs.readlinkSync(location, { encoding: 'buffer' });
+        hooks.beforeOpen?.({ path: rel, attempt, kind: 'symlink' });
+        let target;
+        try { target = fs.readlinkSync(location, { encoding: 'buffer' }); }
+        catch (error) {
+            // A regular file renamed over the symlink after the type check: not a symlink any more.
+            if (error.code === 'EINVAL') throw RACE;
+            throw error;
+        }
         hooks.afterOpen?.({ path: rel, attempt, kind: 'symlink' });
         hooks.afterRead?.({ path: rel, attempt, kind: 'symlink' });
         const after = fs.lstatSync(location, { bigint: true });
