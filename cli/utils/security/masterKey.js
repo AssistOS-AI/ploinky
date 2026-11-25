@@ -10,7 +10,11 @@ import {
     workspaceMasterKeyPath,
 } from '../../../ploinky-box/entrypoint/initialize-workspace.mjs';
 import { isInsideBox } from '../../../ploinky-box/lib/boxMarker.mjs';
-import { assertNotInsideOuterEditableCheckout } from '../../../ploinky-box/outerWorkspaceGuard.mjs';
+import {
+    assertNotInsideOuterEditableCheckout,
+    readRegisteredPaths,
+    registeredCheckoutContaining,
+} from '../../../ploinky-box/outerWorkspaceGuard.mjs';
 
 const MASTER_KEY_VAR = 'PLOINKY_MASTER_KEY';
 const GENERATED_MASTER_KEY_FILE = 'master-key';
@@ -65,13 +69,55 @@ function parseKeyValueFile(filePath) {
     }
 }
 
+const skippedEnvFileWarnings = new Set();
+
+function realDirectory(directory) {
+    try { return fs.realpathSync.native(directory); } catch (_) { return null; }
+}
+
+// Why a `.env` in `directory` must not be read, or null. Robots can write the
+// registered editable checkouts of a workspace, so a `.env` planted there must
+// not supply the master key or any other variable to an operator command run
+// from inside the checkout: the walk goes on to the next directory instead.
+// Only directories strictly below the workspace root are examined, and the
+// workspace's registry is read only when one of them holds a `.env`. A registry
+// that cannot be read or validated fails closed: every `.env` below the
+// workspace root is skipped, so a nested file never wins by default.
+function skippedEnvReason(directory, state, startDir) {
+    if (state.root === undefined) state.root = resolveGeneratedMasterKeyRoot(startDir);
+    const realRoot = realDirectory(state.root);
+    const realHere = realDirectory(directory);
+    if (!realRoot || !realHere || realHere === realRoot || !realHere.startsWith(`${realRoot}${path.sep}`)) {
+        return null;
+    }
+    if (state.registry === undefined) {
+        try {
+            state.registry = { paths: readRegisteredPaths(state.root) };
+        } catch (error) {
+            state.registry = { error: error.message };
+        }
+    }
+    if (state.registry.error) {
+        return `the editable-repository registry of the workspace ${state.root} cannot be validated (${state.registry.error})`;
+    }
+    if (!state.registry.paths) return null;
+    const checkout = registeredCheckoutContaining(directory, state.registry.paths);
+    return checkout ? `it lies inside the registered editable checkout ${checkout} of the workspace ${state.root}` : null;
+}
+
 function findEnvFile(startDir = process.cwd()) {
     let current = path.resolve(startDir);
     const { root } = path.parse(current);
+    const state = {};
     while (true) {
         const candidate = path.join(current, '.env');
         if (fs.existsSync(candidate)) {
-            return candidate;
+            const reason = skippedEnvReason(current, state, startDir);
+            if (!reason) return candidate;
+            if (!skippedEnvFileWarnings.has(candidate)) {
+                skippedEnvFileWarnings.add(candidate);
+                console.error(`[ploinky] Ignoring ${candidate}: ${reason}, and robots can write there. Searching further up for a .env.`);
+            }
         }
         if (current === root) {
             return null;

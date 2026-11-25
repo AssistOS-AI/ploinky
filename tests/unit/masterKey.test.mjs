@@ -16,6 +16,7 @@ const {
     deriveAgentSecret,
     deriveSubkey,
     deriveDerivedMasterKey,
+    findEnvFile,
     resolveMasterKey,
     resolveMasterKeySeed,
     sanitizeManagedMasterKeyEnvironment,
@@ -303,4 +304,116 @@ test('deriveAgentSecret derives deterministic per-agent secrets from the derived
     assert.notEqual(alphaKey, betaKey);
     assert.notEqual(alphaKey, deriveDerivedMasterKey().toString('hex'));
     assert.notEqual(alphaKey, resolveMasterKey().toString('hex'));
+});
+
+// <workspace>/robo is a registered editable checkout that a robot can write.
+function envWalkFixture(t, { registry } = {}) {
+    const workspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ploinky-mkey-envwalk-')));
+    t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+    const robo = path.join(workspace, 'robo');
+    fs.mkdirSync(path.join(workspace, '.ploinky', 'data'), { recursive: true });
+    fs.mkdirSync(path.join(robo, 'sub'), { recursive: true });
+    fs.mkdirSync(path.join(workspace, 'other', 'sub'), { recursive: true });
+    if (registry !== null) {
+        fs.writeFileSync(
+            path.join(workspace, '.ploinky', 'data', 'editable-repos.json'),
+            registry ?? JSON.stringify({ version: 1, entries: [{
+                name: 'robo', path: 'robo', origin: 'https://github.com/example/robo', branch: 'main',
+                management: 'controller', robotEditable: true, state: 'active',
+            }] }),
+        );
+    }
+    return { workspace, robo, sub: path.join(robo, 'sub') };
+}
+
+function withCapturedWarnings(t) {
+    const lines = [];
+    t.mock.method(console, 'error', (...args) => { lines.push(args.join(' ')); });
+    return lines;
+}
+
+const trusted = 't'.repeat(64);
+const planted = 'p'.repeat(64);
+
+test('a .env planted in a registered checkout is skipped and the workspace .env wins', (t) => {
+    const { workspace, robo, sub } = envWalkFixture(t);
+    const warnings = withCapturedWarnings(t);
+    fs.writeFileSync(path.join(workspace, '.env'), `${MASTER_KEY_VAR}=${trusted}\n`);
+    fs.writeFileSync(path.join(robo, '.env'), `${MASTER_KEY_VAR}=${planted}\n`);
+    fs.writeFileSync(path.join(sub, '.env'), `${MASTER_KEY_VAR}=${planted}\n`);
+
+    assert.equal(findEnvFile(sub), path.join(workspace, '.env'));
+    assert.equal(resolveMasterKeySeed({ startDir: sub, managedBox: false }), trusted);
+    assert.equal(resolveMasterKeySeed({ startDir: robo, managedBox: false }), trusted);
+    for (const skipped of [path.join(robo, '.env'), path.join(sub, '.env')]) {
+        assert.equal(warnings.filter((line) => line.includes(`Ignoring ${skipped}`)).length, 1, warnings.join('\n'));
+    }
+    assert.ok(warnings.some((line) => line.includes(robo)), 'the warning names the checkout');
+    // The same workspace reached through a symlink is judged the same way.
+    const alias = path.join(path.dirname(workspace), `${path.basename(workspace)}-alias`);
+    fs.symlinkSync(workspace, alias);
+    t.after(() => fs.rmSync(alias, { force: true }));
+    assert.equal(resolveMasterKeySeed({ startDir: path.join(alias, 'robo', 'sub'), managedBox: false }), trusted);
+});
+
+test('a .env without the key in a registered checkout does not shadow the workspace key', (t) => {
+    const { workspace, sub } = envWalkFixture(t);
+    const warnings = withCapturedWarnings(t);
+    fs.writeFileSync(path.join(workspace, '.env'), `${MASTER_KEY_VAR}=${trusted}\n`);
+    fs.writeFileSync(path.join(sub, '.env'), 'APPLICATION_VALUE=1\n');
+
+    assert.equal(resolveMasterKeySeed({ startDir: sub, managedBox: false }), trusted);
+    assert.equal(fs.existsSync(path.join(workspace, '.data', 'dpu-data', 'master-key')), false);
+    assert.equal(warnings.some((line) => line.includes('is not set')), false, warnings.join('\n'));
+});
+
+test('without a registry the nearest .env still wins', (t) => {
+    const { workspace, robo, sub } = envWalkFixture(t, { registry: null });
+    const warnings = withCapturedWarnings(t);
+    fs.writeFileSync(path.join(workspace, '.env'), `${MASTER_KEY_VAR}=${trusted}\n`);
+    fs.writeFileSync(path.join(robo, '.env'), `${MASTER_KEY_VAR}=${planted}\n`);
+
+    assert.equal(findEnvFile(sub), path.join(robo, '.env'));
+    assert.equal(resolveMasterKeySeed({ startDir: sub, managedBox: false }), planted);
+    assert.equal(warnings.some((line) => line.includes('Ignoring')), false);
+});
+
+test('a start directory outside every registered checkout keeps the nearest .env', (t) => {
+    const { workspace } = envWalkFixture(t);
+    const warnings = withCapturedWarnings(t);
+    const start = path.join(workspace, 'other', 'sub');
+    fs.writeFileSync(path.join(workspace, '.env'), `${MASTER_KEY_VAR}=${trusted}\n`);
+    fs.writeFileSync(path.join(workspace, 'other', '.env'), `${MASTER_KEY_VAR}=${'o'.repeat(64)}\n`);
+
+    assert.equal(findEnvFile(start), path.join(workspace, 'other', '.env'));
+    assert.equal(resolveMasterKeySeed({ startDir: start, managedBox: false }), 'o'.repeat(64));
+    assert.equal(warnings.some((line) => line.includes('Ignoring')), false);
+});
+
+test('a malformed registry fails closed: no .env below the workspace root is read', (t) => {
+    const { workspace, robo, sub } = envWalkFixture(t, { registry: '{not json' });
+    const warnings = withCapturedWarnings(t);
+    fs.writeFileSync(path.join(robo, '.env'), `${MASTER_KEY_VAR}=${planted}\n`);
+    fs.writeFileSync(path.join(workspace, 'other', '.env'), `${MASTER_KEY_VAR}=${planted}\n`);
+
+    // Only a robot-reachable .env exists: it is skipped, and the generated key is used.
+    assert.equal(findEnvFile(sub), null);
+    const generated = resolveMasterKeySeed({ startDir: sub, managedBox: false });
+    assert.notEqual(generated, planted);
+    assert.ok(warnings.some((line) => line.includes(`Ignoring ${path.join(robo, '.env')}`) && line.includes('cannot be validated')));
+
+    // The workspace root's own .env is still read.
+    fs.writeFileSync(path.join(workspace, '.env'), `${MASTER_KEY_VAR}=${trusted}\n`);
+    assert.equal(findEnvFile(sub), path.join(workspace, '.env'));
+    assert.equal(resolveMasterKeySeed({ startDir: path.join(workspace, 'other', 'sub'), managedBox: false }), trusted);
+});
+
+test('the managed Box branch never walks for a .env, registry or not', (t) => {
+    const { workspace, robo } = envWalkFixture(t);
+    initializeWorkspaceMasterKey({
+        workspaceRoot: workspace,
+        randomBytes: () => Buffer.from('c'.repeat(64), 'hex'),
+    });
+    fs.writeFileSync(path.join(robo, '.env'), `${MASTER_KEY_VAR}=${planted}\n`);
+    assert.equal(resolveMasterKeySeed({ startDir: robo, managedBox: true, workspaceRoot: workspace }), 'c'.repeat(64));
 });

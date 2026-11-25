@@ -77,7 +77,7 @@ function isMarkerDirectory(directory, fsApi) {
 // The registered paths of one outer workspace, absolute. `null` when the
 // workspace has no registry file; throws a plain Error naming the defect when
 // the file cannot be read or is not the registry shape.
-function readRegisteredPaths(outer, fsApi) {
+export function readRegisteredPaths(outer, fsApi = fs) {
     const file = path.join(outer, EDITABLE_REGISTRY_RELATIVE_PATH);
     // Only a regular file is read. A symlink, FIFO or device (which a robot
     // that can write the outer workspace's subtree could plant, or which could
@@ -120,6 +120,28 @@ function readRegisteredPaths(outer, fsApi) {
 }
 
 /**
+ * The first of the `registered` absolute checkout paths that is, or contains,
+ * `candidate`, or null. Physical match: lexical and real prefixes, plus the
+ * device and inode of every lexical and real ancestor of `candidate`.
+ */
+export function registeredCheckoutContaining(candidate, registered, { fsApi = fs } = {}) {
+    const resolved = path.resolve(candidate);
+    const real = realpathOf(resolved, fsApi);
+    const identities = new Set([...ancestorChain(resolved), ...(real ? ancestorChain(real) : [])]
+        .map((value) => identityOf(value, fsApi)).filter(Boolean));
+    for (const checkout of registered) {
+        const physical = realpathOf(checkout, fsApi);
+        const checkoutIdentity = identityOf(checkout, fsApi);
+        const contains = within(resolved, checkout)
+            || (real !== null && within(real, checkout))
+            || (physical !== null && real !== null && within(real, physical))
+            || (checkoutIdentity !== null && identities.has(checkoutIdentity));
+        if (contains) return checkout;
+    }
+    return null;
+}
+
+/**
  * Throw `OuterWorkspaceConflictError` when `workspaceRoot` lies inside, or is,
  * a checkout registered by an outer workspace, or when an outer workspace's
  * registry cannot be validated. Returns `workspaceRoot` otherwise, so callers
@@ -158,7 +180,6 @@ export function assertNotInsideOuterEditableCheckout(workspaceRoot, { fsApi = fs
     const depth = (value) => value.split(path.sep).length;
     outers.sort((left, right) => depth(left) - depth(right));
 
-    const identities = new Set([...lexicalChain, ...realChain].map((value) => identityOf(value, fsApi)).filter(Boolean));
     for (const outer of outers) {
         let registered;
         try {
@@ -172,21 +193,14 @@ export function assertNotInsideOuterEditableCheckout(workspaceRoot, { fsApi = fs
             ].join('\n'), { outerWorkspace: outer, cause: error });
         }
         if (!registered) continue;
-        for (const checkout of registered) {
-            const physical = realpathOf(checkout, fsApi);
-            const checkoutIdentity = identityOf(checkout, fsApi);
-            const contains = within(candidate, checkout)
-                || (real !== null && within(real, checkout))
-                || (physical !== null && real !== null && within(real, physical))
-                || (checkoutIdentity !== null && identities.has(checkoutIdentity));
-            if (!contains) continue;
-            throw new OuterWorkspaceConflictError([
-                `Ploinky refused to use "${candidate}" as a workspace.`,
-                `It lies inside the registered editable checkout "${checkout}" of the outer workspace "${outer}".`,
-                'Robots can write there, so a nested .ploinky in a checkout must not become a workspace of its own.',
-                `Run Ploinky from the outer workspace: cd "${outer}"`,
-            ].join('\n'), { outerWorkspace: outer, checkout });
-        }
+        const checkout = registeredCheckoutContaining(candidate, registered, { fsApi });
+        if (!checkout) continue;
+        throw new OuterWorkspaceConflictError([
+            `Ploinky refused to use "${candidate}" as a workspace.`,
+            `It lies inside the registered editable checkout "${checkout}" of the outer workspace "${outer}".`,
+            'Robots can write there, so a nested .ploinky in a checkout must not become a workspace of its own.',
+            `Run Ploinky from the outer workspace: cd "${outer}"`,
+        ].join('\n'), { outerWorkspace: outer, checkout });
     }
     return workspaceRoot;
 }
