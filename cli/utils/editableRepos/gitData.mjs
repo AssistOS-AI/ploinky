@@ -80,6 +80,15 @@ function readRelative(dirFd, name, { optional = false, limit = 128 * 1024 * 1024
     }
 }
 
+// True when `name` exists directly under `.git` as anything (no-follow); any
+// error other than ENOENT counts as present, so the reader fails closed.
+function existsRelative(dirFd, name) {
+    const flags = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
+    try { fs.closeSync(fs.openSync(`/proc/self/fd/${dirFd}/${name}`, flags)); }
+    catch (error) { return error.code !== 'ENOENT'; }
+    return true;
+}
+
 export function readCheckoutMetadata(directory) {
     if (process.platform !== 'linux' || !fs.existsSync('/proc/self/fd')) throw uninspectable();
     const flags = fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
@@ -88,8 +97,11 @@ export function readCheckoutMetadata(directory) {
     try {
         rootFd = fs.openSync(directory, flags);
         gitFd = fs.openSync(`/proc/self/fd/${rootFd}/.git`, flags);
+        // Linked worktrees (`commondir`), alternate object stores and the reftable
+        // ref backend keep their data outside what these parsers read.
         if (readRelative(gitFd, 'commondir', { optional: true }) !== null
-            || readRelative(gitFd, 'objects/info/alternates', { optional: true }) !== null) throw uninspectable();
+            || readRelative(gitFd, 'objects/info/alternates', { optional: true }) !== null
+            || existsRelative(gitFd, 'reftable')) throw uninspectable();
         const head = parseHead(readRelative(gitFd, 'HEAD', { limit: 1024 }));
         const origin = parseOriginConfig(readRelative(gitFd, 'config', { limit: 1024 * 1024 }));
         const index = parseIndex(readRelative(gitFd, 'index'));
@@ -159,6 +171,8 @@ export function parseOriginConfig(data) {
     return origin;
 }
 
+const INDEX_MODES = new Set([0o100644, 0o100755, 0o120000, 0o160000]);
+
 // Index names remain Buffers, including names that are not valid UTF-8.
 export function parseIndex(data) {
     const bytes = Buffer.from(data);
@@ -192,6 +206,10 @@ export function parseIndex(data) {
         if (!name.length || (length !== 0x0fff && length !== name.length)
             || name[0] === 47 || name.at(-1) === 47 || name.includes(Buffer.from('//'))
             || name.toString('binary').split('/').some(part => part === '.' || part === '..')) throw uninspectable();
+        if (!INDEX_MODES.has(mode)) throw uninspectable();
+        const previous = entries.at(-1);
+        const order = previous ? Buffer.compare(previous.name, name) : -1;
+        if (order > 0 || (order === 0 && previous.stage >= ((flags >> 12) & 3))) throw uninspectable();
         offset = start + Math.ceil((end + 1 - start) / 8) * 8;
         if (offset > bodyEnd || bytes.subarray(end, offset).some(byte => byte !== 0)) throw uninspectable();
         entries.push({ name, oid, mode, stage: (flags >> 12) & 3, assumeValid: Boolean(flags & 0x8000),

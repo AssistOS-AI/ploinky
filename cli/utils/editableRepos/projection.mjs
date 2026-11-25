@@ -3,8 +3,14 @@ const SLASH = 0x2f;
 const DOT_GIT = Buffer.from('.git');
 const ROBOTEAM = Buffer.from('.roboteam');
 const NODE_MODULES = Buffer.from('node_modules');
+const DOT = Buffer.from('.');
+const DOT_DOT = Buffer.from('..');
 
-function components(value) {
+/**
+ * Splits a repository-relative byte path into its components. Shared with the
+ * capture walk so that live paths and tree paths are parsed by one rule.
+ */
+export function splitProjectionPath(value) {
     const bytes = Buffer.isBuffer(value) ? value : Buffer.from(value);
     if (!bytes.length || bytes[0] === SLASH || bytes.at(-1) === SLASH || bytes.includes(0)) {
         throw new Error('invalid_projection_path');
@@ -14,7 +20,7 @@ function components(value) {
     for (let i = 0; i <= bytes.length; i++) {
         if (i !== bytes.length && bytes[i] !== SLASH) continue;
         const part = bytes.subarray(start, i);
-        if (!part.length || part.equals(Buffer.from('.')) || part.equals(Buffer.from('..'))) {
+        if (!part.length || part.equals(DOT) || part.equals(DOT_DOT)) {
             throw new Error('invalid_projection_path');
         }
         result.push(part);
@@ -22,6 +28,8 @@ function components(value) {
     }
     return result;
 }
+
+const components = splitProjectionPath;
 
 function prefix(prefixParts, parts) {
     return prefixParts.length <= parts.length && prefixParts.every((part, i) => part.equals(parts[i]));
