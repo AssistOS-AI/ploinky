@@ -75,3 +75,50 @@ test('adoption never clones and failed clone cleans only its temporary directory
     assert.throws(() => prepareLinkedRepositories(manifest, { ...f.options, execFile() { throw new Error('private diagnostic'); } }), /Could not clone/);
     assert.deepEqual(fs.readdirSync(f.root), []);
 });
+
+test('an editable consumer never receives a writable link, registered or not', t => {
+    const f = fixture(t);
+    f.repo('Library');
+    const manifest = { 'link-install': [url] };
+    const options = { ...f.options, create: false, writable: true };
+    assert.equal(prepareLinkedRepositories(manifest, { ...options, editableConsumer: true })[0].readOnly, true);
+    assert.equal(prepareLinkedRepositories(manifest, { ...options, editableConsumer: false })[0].readOnly, false);
+    assert.equal(prepareLinkedRepositories(manifest, { ...options, writable: false, editableConsumer: false })[0].readOnly, true);
+});
+
+function register(root, name, location, origin) {
+    fs.mkdirSync(path.join(root, '.ploinky/data'), { recursive: true });
+    fs.writeFileSync(path.join(root, '.ploinky/data/editable-repos.json'), JSON.stringify({ version: 1, entries: [{
+        name, path: location, origin, branch: 'main', management: 'controller', robotEditable: false, state: 'active' }] }));
+}
+
+test('a registered link-install checkout is never cloned over, even while it is missing', t => {
+    const f = fixture(t);
+    register(f.root, 'Library', 'Library', url);
+    assert.throws(() => prepareLinkedRepositories({ 'link-install': [url] }, f.options), /registered checkout/);
+    assert.deepEqual(f.calls, []);
+    assert.deepEqual(fs.readdirSync(f.root).filter(name => name !== '.ploinky'), []);
+});
+
+test('a registered link-install branch comes from the data reader, never from Git', t => {
+    const f = fixture(t);
+    const directory = f.repo('Library');
+    fs.writeFileSync(path.join(directory, '.git/HEAD'), 'ref: refs/heads/main\n');
+    register(f.root, 'Library', 'Library', url);
+    const calls = [];
+    const execFile = (command, args) => {
+        calls.push(args);
+        if (args.includes('ls-remote')) return 'abc\trefs/heads/main\n';
+        throw new Error('unexpected git');
+    };
+    const options = { ...f.options, execFile, writable: false };
+    const run = branch => prepareLinkedRepositories({ 'link-install': [url] }, { ...options, branchPolicy: { branch } });
+    if (process.platform === 'linux') {
+        assert.equal(run('main')[0].source, path.join(fs.realpathSync(f.root), 'Library'));
+        assert.throws(() => run('other'), /not requested branch 'other'|on 'main'/);
+    } else {
+        // No fd-relative metadata reads here: the branch is uninspectable and refused.
+        assert.throws(() => run('main'), /uninspectable Git metadata/);
+    }
+    assert.equal(calls.some(args => args.includes('config') || args.includes('symbolic-ref')), false);
+});

@@ -21,7 +21,11 @@ export function readOriginFromGitConfig(directory) {
 
 export function readOriginFromGitConfigAsync(directory, { signal } = {}) {
     if (signal?.aborted) return Promise.resolve('');
-    const registered = resolveRegisteredPath(directory);
+    // A registry that cannot be read fails closed: no process is created, and
+    // the caller sees a rejection, never a silent fall-through to Git.
+    let registered;
+    try { registered = resolveRegisteredPath(directory); }
+    catch (error) { return Promise.reject(error); }
     if (registered) return Promise.resolve(registered.origin);
     if (signal?.aborted || !fs.existsSync(path.join(directory, '.git'))) return Promise.resolve('');
     return new Promise(resolve => {

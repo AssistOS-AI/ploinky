@@ -190,3 +190,42 @@ test('the agent-writable workspace .env never selects the repository source for 
     `], { encoding: 'utf8', cwd: root, env }).trim().split('\n').at(-1));
     assert.deepEqual(result, { source: null, kept: 'kept' });
 });
+
+function registerEditable(root, entries) {
+    fs.mkdirSync(path.join(root, '.ploinky/data'), { recursive: true });
+    fs.writeFileSync(path.join(root, '.ploinky/data/editable-repos.json'), JSON.stringify({ version: 1, entries: entries.map(entry => ({
+        branch: 'main', management: 'controller', robotEditable: true, state: 'active', ...entry })) }));
+}
+
+test('a registered editable name resolves to its directory even when the directory has another name', t => {
+    const root = fixture(t);
+    const origin = 'https://github.com/example/robo.git';
+    const local = checkout(root, 'Robo-Work', origin);
+    // An unrelated checkout with the same origin must never answer for the registered name.
+    checkout(root, 'robo-copy', origin);
+    registerEditable(root, [{ name: 'robo', path: 'Robo-Work', origin }]);
+    const result = resolve(root, 'robo');
+    assert.equal(result.path, local);
+    assert.ok(result.names.includes('robo'));
+    assert.equal(result.owner, 'robo');
+    // `explorer` exists in both checkouts, so the bare lookup is ambiguous; the registered name is not.
+    assert.match(result.result.error, /multiple|ambiguous|more than one/i);
+    assert.ok(result.names.includes('robo-copy'));
+});
+
+test('sourceClass distinguishes registered, managed and unregistered workspace sources', t => {
+    const root = fixture(t);
+    checkout(root, 'Robo-Work', 'https://github.com/example/robo.git');
+    checkout(root, 'loose', 'https://github.com/example/loose.git');
+    checkout(root, '.ploinky/repos/managed');
+    registerEditable(root, [{ name: 'robo', path: 'Robo-Work', origin: 'https://github.com/example/robo.git' }]);
+    const classes = JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', `
+        const source = await import(${JSON.stringify(sourceUrl)});
+        const classes = {};
+        for (const repo of ['robo', 'managed', 'loose']) classes[repo] = source.sourceClass({ repo });
+        let invalid;
+        try { source.sourceClass({}); } catch (error) { invalid = error.message; }
+        console.log(JSON.stringify({ classes, invalid }));
+    `], { encoding: 'utf8', cwd: root, env: { ...process.env, PLOINKY_REPOS_SOURCE: '', PLOINKY_WORKSPACE_ROOT: root } }).trim().split('\n').at(-1));
+    assert.deepEqual(classes, { classes: { robo: 'registered', managed: 'managed', loose: 'workspace-unregistered' }, invalid: 'invalid_agent_source' });
+});

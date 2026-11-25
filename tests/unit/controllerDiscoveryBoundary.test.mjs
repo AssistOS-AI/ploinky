@@ -143,3 +143,43 @@ test('generic update refuses registered checkout before its Git and lock hooks',
     assert.equal(record.code, 'editable-checkout-controller-path');
     assert.equal(record.attempted, false);
 });
+
+test('remote probes skip a registered path before Git and never consult the registry for a URL', t => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'controller-probe-')));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    fs.mkdirSync(path.join(root, '.ploinky/data'), { recursive: true });
+    for (const name of ['registered', 'other']) fs.mkdirSync(path.join(root, name, '.git'), { recursive: true });
+    const registry = path.join(root, '.ploinky/data/editable-repos.json');
+    fs.writeFileSync(registry, JSON.stringify({ version: 1, entries: [{
+        name: 'registered', path: 'registered', origin: 'https://github.com/example/registered.git', branch: 'main',
+        management: 'controller', robotEditable: true, state: 'active' }] }));
+    const moduleUrl = pathToFileURL(path.resolve('cli/utils/repos.js')).href;
+    const script = `
+        import child from 'node:child_process';
+        import fs from 'node:fs';
+        import { syncBuiltinESMExports } from 'node:module';
+        const calls = [];
+        child.execFileSync = (command, args) => { calls.push(args.join(' ')); throw new Error('git unavailable'); };
+        syncBuiltinESMExports();
+        const repos = await import(${JSON.stringify(moduleUrl)});
+        const [registered, other] = process.argv.slice(1);
+        const out = {
+            remoteRegistered: repos.remoteBranchExists(registered, 'main'),
+            reachRegistered: repos.checkGitRemoteReachable(registered),
+            callsAfterRegistered: calls.length,
+            remoteOther: repos.remoteBranchExists(other, 'main'),
+            callsAfterOther: calls.length,
+        };
+        // A URL is never a registered path: a broken registry must not turn the probe into a throw.
+        fs.writeFileSync(process.env.REGISTRY, '{');
+        out.remoteUrl = repos.remoteBranchExists('https://github.com/example/x.git', 'main');
+        console.log(JSON.stringify(out));
+    `;
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', script, path.join(root, 'registered'), path.join(root, 'other')], {
+        env: { ...process.env, PLOINKY_WORKSPACE_ROOT: root, REGISTRY: registry }, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout.trim().split('\n').at(-1)), {
+        remoteRegistered: false,
+        reachRegistered: { reachable: false, skipped: true, reason: 'editable-checkout-controller-path', remote: 'origin' },
+        callsAfterRegistered: 0, remoteOther: false, callsAfterOther: 1, remoteUrl: false });
+});

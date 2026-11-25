@@ -252,7 +252,9 @@ function buildWorkspaceOperations(discovered, registered, excludedPaths) {
             existing.aliases.push(repo.path);
             continue;
         }
-        operations.push({ kind: 'workspace', name: repo.name, path: repo.path, identity, aliases: [] });
+        // A registered checkout is controller-managed: it never enters the generic loop.
+        operations.push({ kind: repo.management === 'controller' ? 'controller' : 'workspace',
+            name: repo.name, path: repo.path, identity, aliases: [] });
     }
     return operations;
 }
@@ -277,6 +279,11 @@ function executeGitOperation(operation, records, indent = '  ', checkoutOptions 
     try {
         if (operation.kind === 'registered') {
             record = reposSvc.updateRegisteredRepository(operation.name, { checkoutOptions, assessGeneratedState: null });
+        } else if (operation.kind === 'controller') {
+            record = reposSvc.updateControllerRepository(operation.path, {
+                id: operation.path,
+                aliases: operation.aliases.map(String),
+            });
         } else {
             record = reposSvc.updateWorkspaceRepository(operation.path, {
                 id: operation.path,

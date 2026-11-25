@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { readOriginFromGitConfig, readOriginFromGitConfigAsync } from './repositoryOriginConfig.mjs';
 import { memoizeRepositoryRead, prefetchRepositoryReads, repositoryReadScopeCancelled } from './repositoryResolutionScope.mjs';
-import { resolveRegisteredPath } from './editableRepos/registry.mjs';
+import { readEditableRegistry, resolveRegisteredPath } from './editableRepos/registry.mjs';
 
 export function repositoryEntries(root) {
     try { return fs.readdirSync(root, { withFileTypes: true }); }
@@ -40,6 +40,10 @@ export async function prefetchWorkspaceRepositoryOrigins(roots, { signal } = {})
 
 export function workspaceRepositoryPath(name, { workspaceRoot, url = '', accept = candidate => fs.existsSync(path.join(candidate, '.git')) } = {}) {
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name || '') || name === 'node_modules') return null;
+    // A registered name is authoritative, even when its directory has another name,
+    // and never falls through to a different directory or an origin alias.
+    const named = readEditableRegistry({ workspaceRoot }).find(entry => entry.name === name);
+    if (named) return accept(named.path) ? named.path : null;
     const candidate = path.join(workspaceRoot, name);
     const eligible = directory => {
         const registered = resolveRegisteredPath(directory, { workspaceRoot });

@@ -61,8 +61,13 @@ export function prepareLinkedRepositories(manifest, { workspaceRoot, create = tr
     const known = workspaceRepositories(root).map(entry => ({ directory: entry.directory, identity: origin(entry.directory) }));
     const checkedOutBranch = directory => {
         if (resolveRegisteredPath(directory, { workspaceRoot: root })) {
-            const head = readCheckoutHead(directory);
-            return head.symbolicRef ? head.symbolicRef.slice('refs/heads/'.length) : null;
+            // Data-only read; an uninspectable HEAD is refused, never read through Git.
+            try {
+                const head = readCheckoutHead(directory);
+                return head.symbolicRef ? head.symbolicRef.slice('refs/heads/'.length) : null;
+            } catch (error) {
+                throw new Error(`link-install repository ${path.basename(directory)} has uninspectable Git metadata; its branch cannot be verified`, { cause: error });
+            }
         }
         try { return String(git(['-C', directory, 'symbolic-ref', '--short', '-q', 'HEAD'])).trim() || null; }
         catch { return null; }
@@ -96,6 +101,10 @@ export function prepareLinkedRepositories(manifest, { workspaceRoot, create = tr
         let source = matches[0]?.directory;
         if (!source) {
             source = path.join(root, repo.name);
+            // A registered path belongs to the controller even while its checkout is absent.
+            if (resolveRegisteredPath(source, { workspaceRoot: root })) {
+                throw new Error(`link-install repository ${repo.name} is a registered checkout and is missing or does not match; it is never cloned here`);
+            }
             if (fs.existsSync(source) || fs.lstatSync(source, { throwIfNoEntry: false })) {
                 throw new Error(`link-install target ${repo.name} exists but has a different or missing Git origin`);
             }
@@ -126,9 +135,10 @@ export function prepareLinkedRepositories(manifest, { workspaceRoot, create = tr
         }
         // The checkout keeps its workspace path in the agent runtime, matching
         // the same-path project grant of global and development agents.
-        const registered = resolveRegisteredPath(source, { workspaceRoot: root });
+        // A consumer whose own source is an editable checkout never gets a writable
+        // link, whether or not the linked checkout is registered.
         return { name: repo.name, source, target: source,
-            link: `linked/${repo.name}`, readOnly: !writable || Boolean(registered && editableConsumer) };
+            link: `linked/${repo.name}`, readOnly: !writable || Boolean(editableConsumer) };
     });
 }
 

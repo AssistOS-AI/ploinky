@@ -10,7 +10,7 @@ import { isAgentRepositoryUnregistered, setAgentRepositoryRegistered } from './a
 import { parseBranchPolicy } from '../../agentlib/branchPolicy.mjs';
 import { runGitCommand, sanitizeGitDiagnostic } from './gitCommand.js';
 import { createOperationRecord } from '../commands/updateOutcome.js';
-import { throwUnlessVerified, updateCheckoutFastForward } from './git/verifiedUpdate.js';
+import { controllerPathRecord, throwUnlessVerified, updateCheckoutFastForward } from './git/verifiedUpdate.js';
 import { assessGeneratedCheckoutState } from './git/generatedState.js';
 import { withGitCredentialEnv } from './git/gitCredentials.js';
 import { resolveRegisteredPath } from './editableRepos/registry.mjs';
@@ -601,6 +601,9 @@ export function updateRegisteredRepository(name, {
     if (!fs.existsSync(repoPath)) {
         throw new Error(`Repository '${name}' is not installed.`);
     }
+    // A registered checkout (including a legacy copy without `.git`) is routed
+    // to the controller path before any repair, probe, lock or Git command.
+    if (resolveRegisteredPath(repoPath)) return controllerPathRecord({ repoPath, phase: 'registered-repository', id: name });
     if (!isGitRepository(repoPath)) {
         return repairNonGitManagedRepo(name, repoPath, { localPath, stdio });
     }
@@ -650,7 +653,9 @@ export function findWorkspaceGitRepos(workspaceRoot) {
     ]);
 
     function visit(dir) {
-        const registered = resolveRegisteredPath(dir, { workspaceRoot: root });
+        // The registry belongs to the workspace; a search root below it
+        // (`update <folder>`, the current directory) has none of its own.
+        const registered = resolveRegisteredPath(dir);
         if (registered) {
             repos.push({ name: registered.name, path: dir, management: 'controller' });
             return;
@@ -732,6 +737,17 @@ export function checkGitRemoteReachable(repoPath, { remote = 'origin' } = {}) {
 }
 
 /**
+ * Route one registered (controller-managed) checkout. The controller
+ * fast-forward is a later slice; until then the outcome is the named
+ * `editable-checkout-controller-path` skip. No Git process, lock or identity
+ * read happens, and an unregistered path is refused rather than skipped.
+ */
+export function updateControllerRepository(repoPath, { phase = 'workspace-repository', id = repoPath, aliases = [] } = {}) {
+    if (!resolveRegisteredPath(repoPath)) throw new Error(`'${repoPath}' is not a registered editable checkout.`);
+    return controllerPathRecord({ repoPath, phase, id, aliases });
+}
+
+/**
  * Update a generic workspace checkout from its configured upstream and return
  * its operation record. An unreachable remote is a named skip.
  */
@@ -741,6 +757,7 @@ export function updateWorkspaceRepository(repoPath, {
     assessGeneratedState = assessGeneratedCheckoutState,
     checkoutOptions = {},
 } = {}) {
+    if (resolveRegisteredPath(repoPath)) return controllerPathRecord({ repoPath, phase: 'workspace-repository', id, aliases });
     return updateCheckoutFastForward({
         ...checkoutOptions,
         repoPath,
@@ -845,7 +862,7 @@ export function resolveBranchForRepo(repoName, source, branchPolicy) {
 
 export function remoteBranchExists(repoPathOrUrl, branch) {
     if (!branch) return false;
-    if (resolveRegisteredPath(repoPathOrUrl)) return false;
+    if (path.isAbsolute(repoPathOrUrl) && resolveRegisteredPath(repoPathOrUrl)) return false;
     try {
         const output = execFileSync('git', ['ls-remote', '--heads', repoPathOrUrl, `refs/heads/${branch}`], {
             stdio: ['ignore', 'pipe', 'pipe'],
@@ -871,8 +888,13 @@ function repoIsDirty(repoPath) {
 
 function currentBranch(repoPath) {
     if (resolveRegisteredPath(repoPath)) {
-        const head = readCheckoutHead(repoPath);
-        return head.symbolicRef ? head.symbolicRef.slice('refs/heads/'.length) : 'HEAD';
+        // Data-only read. An uninspectable HEAD (no fd-relative reads off Linux, or
+        // metadata the strict parser refuses) is unknown, like a failed Git
+        // query for an unregistered checkout; it never falls back to Git.
+        try {
+            const head = readCheckoutHead(repoPath);
+            return head.symbolicRef ? head.symbolicRef.slice('refs/heads/'.length) : 'HEAD';
+        } catch { return null; }
     }
     try {
         return String(execFileSync('git', ['-C', repoPath, 'rev-parse', '--abbrev-ref', 'HEAD'], {

@@ -179,3 +179,57 @@ for (const name of ['plain', 'stray-config', 'missing-head', 'invalid-head', 'mi
         });
     });
 }
+
+// The registry is read from PLOINKY_WORKSPACE_ROOT, fixed when config.js is first
+// imported, so the registry-first cases run in a child process with spawn spies.
+test('registry-first readers: an aborted read, a registered path and a bad registry create no Git process', t => {
+    const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'origin-registry-')));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const root = path.join(base, 'ws');
+    for (const name of ['registered', 'plain']) fs.mkdirSync(path.join(root, name, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(root, '.ploinky/data'), { recursive: true });
+    const registry = path.join(root, '.ploinky/data/editable-repos.json');
+    fs.writeFileSync(registry, JSON.stringify({ version: 1, entries: [{ name: 'registered', path: 'registered',
+        origin: 'https://github.com/example/registered.git', branch: 'main', management: 'controller',
+        robotEditable: true, state: 'active' }] }));
+    const script = `
+        import child from 'node:child_process';
+        import fs from 'node:fs';
+        import { syncBuiltinESMExports } from 'node:module';
+        const calls = [];
+        for (const name of ['spawn', 'spawnSync', 'execFile', 'execFileSync']) {
+            child[name] = (...args) => { calls.push(name); throw new Error('git unavailable'); };
+        }
+        syncBuiltinESMExports();
+        const { readOriginFromGitConfig, readOriginFromGitConfigAsync } = await import(${JSON.stringify(new URL('../../cli/utils/repositoryOriginConfig.mjs', import.meta.url).href)});
+        const [registered, plain] = process.argv.slice(1);
+        const out = {};
+        const aborted = new AbortController(); aborted.abort();
+        out.abortedRegistered = await readOriginFromGitConfigAsync(registered, { signal: aborted.signal });
+        out.abortedPlain = await readOriginFromGitConfigAsync(plain, { signal: aborted.signal });
+        out.afterAbort = calls.length;
+        out.syncRegistered = readOriginFromGitConfig(registered);
+        out.asyncRegistered = await readOriginFromGitConfigAsync(registered);
+        out.afterRegistered = calls.length;
+        // Control: the unregistered path reaches both process creators.
+        out.syncPlain = readOriginFromGitConfig(plain);
+        out.afterSyncPlain = calls.length;
+        out.asyncPlain = await readOriginFromGitConfigAsync(plain);
+        out.afterAsyncPlain = calls.length;
+        fs.writeFileSync(process.env.REGISTRY, '{}');
+        for (const [label, read] of [['sync', () => readOriginFromGitConfig(registered)], ['async', () => readOriginFromGitConfigAsync(registered)]]) {
+            try { await read(); out[label] = 'returned'; } catch (error) { out[label] = error.message; }
+        }
+        out.afterBadRegistry = calls.length;
+        console.log(JSON.stringify(out));
+    `;
+    const result = childProcess.spawnSync(process.execPath, ['--input-type=module', '-e', script, path.join(root, 'registered'), path.join(root, 'plain')], {
+        cwd: root, encoding: 'utf8', env: { ...process.env, PLOINKY_WORKSPACE_ROOT: root, REGISTRY: registry } });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout.trim().split('\n').at(-1)), {
+        abortedRegistered: '', abortedPlain: '', afterAbort: 0,
+        syncRegistered: 'https://github.com/example/registered.git', asyncRegistered: 'https://github.com/example/registered.git', afterRegistered: 0,
+        syncPlain: '', afterSyncPlain: 1, asyncPlain: '', afterAsyncPlain: 2,
+        sync: 'invalid_editable_registry', async: 'invalid_editable_registry', afterBadRegistry: 2,
+    });
+});

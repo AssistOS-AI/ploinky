@@ -341,6 +341,24 @@ function sameObservation(first, second) {
         && JSON.stringify(first.upstream) === JSON.stringify(second.upstream);
 }
 
+export const CONTROLLER_PATH_CODE = 'editable-checkout-controller-path';
+
+// A registered checkout is never updated by Ploinky's generic Git paths. Until
+// the controller fast-forward takes over, every route to such a checkout ends
+// in this one named skip, produced before any Git process, lock or identity read.
+export function controllerPathRecord({ repoPath, phase, id, aliases = [], required = null, transactionId = crypto.randomUUID() }) {
+    return createOperationRecord({
+        phase,
+        id: id || repoPath,
+        outcome: 'skipped',
+        attempted: false,
+        required,
+        code: CONTROLLER_PATH_CODE,
+        reason: sanitizeReason('controller-managed checkout requires the editable-repo update path; no Git command was run'),
+        details: { transactionId, strategy: GIT_UPDATE_STRATEGY, aliases, management: 'controller', checkout: { path: repoPath } },
+    });
+}
+
 /**
  * Update one checkout by a verified fast-forward.
  *
@@ -393,9 +411,7 @@ export function updateCheckoutFastForward({
         details: { ...details, ...extra },
     });
 
-    if (resolveRegisteredPath(repoPath)) {
-        return finish('skipped', 'editable-checkout-controller-path', 'controller-managed checkout requires the editable-repo update path');
-    }
+    if (resolveRegisteredPath(repoPath)) return controllerPathRecord({ repoPath, phase, id: recordId, aliases, required, transactionId });
     const identity = resolveCheckoutIdentity(repoPath, { exec, env });
     if (!identity.ok) return finish('skipped', identity.code, identity.reason);
     details.checkout = { path: identity.canonical, gitDir: identity.gitDir, commonDir: identity.commonDir };
