@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
+import { resolveRegisteredPath } from './editableRepos/registry.mjs';
 
 const ORIGIN_TIMEOUT_MS = 2000;
 const ORIGIN_MAX_BYTES = 1024 * 1024;
@@ -8,6 +9,8 @@ const originArgs = directory => ['-C', directory, 'config', '--get', 'remote.ori
 
 // Git owns repository discovery, safe.directory and the complete effective config.
 export function readOriginFromGitConfig(directory) {
+    const registered = resolveRegisteredPath(directory);
+    if (registered) return registered.origin;
     if (!fs.existsSync(path.join(directory, '.git'))) return '';
     try {
         return execFileSync('git', originArgs(directory), {
@@ -17,6 +20,9 @@ export function readOriginFromGitConfig(directory) {
 }
 
 export function readOriginFromGitConfigAsync(directory, { signal } = {}) {
+    if (signal?.aborted) return Promise.resolve('');
+    const registered = resolveRegisteredPath(directory);
+    if (registered) return Promise.resolve(registered.origin);
     if (signal?.aborted || !fs.existsSync(path.join(directory, '.git'))) return Promise.resolve('');
     return new Promise(resolve => {
         let child;

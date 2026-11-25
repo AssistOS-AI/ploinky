@@ -3,6 +3,8 @@ import { workspaceRepositories } from './repositorySource.mjs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { withGitCredentialEnv } from './git/gitCredentials.js';
+import { resolveRegisteredPath } from './editableRepos/registry.mjs';
+import { readCheckoutHead } from './editableRepos/gitData.mjs';
 
 function repository(value) {
     if (typeof value !== 'string' || !value.trim()) throw new Error('link-install entries must be Git URLs');
@@ -40,7 +42,7 @@ export function linkInstallDeclarations(manifest) {
 // clone and is checked, never applied, against an existing workspace checkout.
 // Without it no remote is queried and no branch is inspected.
 export function prepareLinkedRepositories(manifest, { workspaceRoot, create = true, writable = false,
-    execFile = execFileSync, branchPolicy = null, log = console.log } = {}) {
+    execFile = execFileSync, branchPolicy = null, log = console.log, editableConsumer = false } = {}) {
     const declarations = linkInstallDeclarations(manifest);
     if (!declarations.length) return [];
     const requestedBranch = branchPolicy?.branch || null;
@@ -49,6 +51,8 @@ export function prepareLinkedRepositories(manifest, { workspaceRoot, create = tr
     const git = args => execFile('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
         timeout: 120000, env: withGitCredentialEnv({ ...process.env, GIT_TERMINAL_PROMPT: '0' }) });
     const origin = directory => {
+        const registered = resolveRegisteredPath(directory, { workspaceRoot: root });
+        if (registered) return repository(registered.origin).identity;
         // Never inherit the workspace's own origin for a non-repository directory.
         if (!fs.existsSync(path.join(directory, '.git'))) return null;
         try { return repository(String(git(['-C', directory, 'config', '--get', 'remote.origin.url'])).trim()).identity; }
@@ -56,6 +60,10 @@ export function prepareLinkedRepositories(manifest, { workspaceRoot, create = tr
     };
     const known = workspaceRepositories(root).map(entry => ({ directory: entry.directory, identity: origin(entry.directory) }));
     const checkedOutBranch = directory => {
+        if (resolveRegisteredPath(directory, { workspaceRoot: root })) {
+            const head = readCheckoutHead(directory);
+            return head.symbolicRef ? head.symbolicRef.slice('refs/heads/'.length) : null;
+        }
         try { return String(git(['-C', directory, 'symbolic-ref', '--short', '-q', 'HEAD'])).trim() || null; }
         catch { return null; }
     };
@@ -118,8 +126,9 @@ export function prepareLinkedRepositories(manifest, { workspaceRoot, create = tr
         }
         // The checkout keeps its workspace path in the agent runtime, matching
         // the same-path project grant of global and development agents.
+        const registered = resolveRegisteredPath(source, { workspaceRoot: root });
         return { name: repo.name, source, target: source,
-            link: `linked/${repo.name}`, readOnly: !writable };
+            link: `linked/${repo.name}`, readOnly: !writable || Boolean(registered && editableConsumer) };
     });
 }
 

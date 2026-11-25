@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { readOriginFromGitConfig, readOriginFromGitConfigAsync } from './repositoryOriginConfig.mjs';
 import { memoizeRepositoryRead, prefetchRepositoryReads, repositoryReadScopeCancelled } from './repositoryResolutionScope.mjs';
+import { resolveRegisteredPath } from './editableRepos/registry.mjs';
 
 export function repositoryEntries(root) {
     try { return fs.readdirSync(root, { withFileTypes: true }); }
@@ -40,10 +41,15 @@ export async function prefetchWorkspaceRepositoryOrigins(roots, { signal } = {})
 export function workspaceRepositoryPath(name, { workspaceRoot, url = '', accept = candidate => fs.existsSync(path.join(candidate, '.git')) } = {}) {
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name || '') || name === 'node_modules') return null;
     const candidate = path.join(workspaceRoot, name);
-    if (accept(candidate)) return candidate;
+    const eligible = directory => {
+        const registered = resolveRegisteredPath(directory, { workspaceRoot });
+        return !registered?.robotEditable || registered.name === name;
+    };
+    if (eligible(candidate) && accept(candidate)) return candidate;
     const identity = repositoryIdentity(url);
     if (!identity) return null;
-    const matches = workspaceRepositories(workspaceRoot, accept).filter(entry => repositoryOrigin(entry.directory) === identity);
+    const matches = workspaceRepositories(workspaceRoot, accept)
+        .filter(entry => eligible(entry.directory) && repositoryOrigin(entry.directory) === identity);
     if (matches.length > 1) throw new Error(`Multiple workspace checkouts match repository '${name}'`);
     return matches[0]?.directory || null;
 }

@@ -1,5 +1,6 @@
 import { ensureRepositoryLink } from '../../utils/repositoryInstall.mjs';
 import { prepareLinkedRepositories } from '../../utils/linkInstall.mjs';
+import { resolveRegisteredPath } from '../../utils/editableRepos/registry.mjs';
 import { resolveAgentRepositoryName } from '../../utils/agentRepositorySource.mjs';
 import { execSync, spawnSync } from 'child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -1884,6 +1885,7 @@ function startAgentContainer(agentName, manifest, agentPath, options = {}) {
         workspaceRoot: PLOINKY_WORKSPACE_ROOT,
         create: !adoptManagedRuntimeOnly,
         writable: !isolatedHome,
+        editableConsumer: Boolean(resolveRegisteredPath(path.dirname(agentPath))?.robotEditable),
     });
     // /code is always a direct bind of the agent source, with dependencies and
     // /code/... volumes mounted over mount points created in the source. Only

@@ -13,6 +13,8 @@ import { createOperationRecord } from '../commands/updateOutcome.js';
 import { throwUnlessVerified, updateCheckoutFastForward } from './git/verifiedUpdate.js';
 import { assessGeneratedCheckoutState } from './git/generatedState.js';
 import { withGitCredentialEnv } from './git/gitCredentials.js';
+import { resolveRegisteredPath } from './editableRepos/registry.mjs';
+import { readCheckoutHead } from './editableRepos/gitData.mjs';
 
 export const REPO_SOURCES_FILE = path.join(PLOINKY_DIR, 'repo_sources.json');
 export const ENABLED_REPOS_FILE = path.join(PLOINKY_DIR, 'enabled_repos.json');
@@ -648,6 +650,11 @@ export function findWorkspaceGitRepos(workspaceRoot) {
     ]);
 
     function visit(dir) {
+        const registered = resolveRegisteredPath(dir, { workspaceRoot: root });
+        if (registered) {
+            repos.push({ name: registered.name, path: dir, management: 'controller' });
+            return;
+        }
         let validCheckout = false;
         if (fs.existsSync(path.join(dir, '.git'))) {
             try {
@@ -683,6 +690,8 @@ export function findWorkspaceGitRepos(workspaceRoot) {
 
 export function checkGitRemoteReachable(repoPath, { remote = 'origin' } = {}) {
     const remoteName = String(remote || 'origin').trim() || 'origin';
+    if (resolveRegisteredPath(repoPath)) return { reachable: false, skipped: true,
+        reason: 'editable-checkout-controller-path', remote: remoteName };
     let remoteUrl = '';
 
     try {
@@ -836,6 +845,7 @@ export function resolveBranchForRepo(repoName, source, branchPolicy) {
 
 export function remoteBranchExists(repoPathOrUrl, branch) {
     if (!branch) return false;
+    if (resolveRegisteredPath(repoPathOrUrl)) return false;
     try {
         const output = execFileSync('git', ['ls-remote', '--heads', repoPathOrUrl, `refs/heads/${branch}`], {
             stdio: ['ignore', 'pipe', 'pipe'],
@@ -848,6 +858,7 @@ export function remoteBranchExists(repoPathOrUrl, branch) {
 }
 
 function repoIsDirty(repoPath) {
+    if (resolveRegisteredPath(repoPath)) throw new Error('editable-checkout-controller-path');
     try {
         const status = String(execFileSync('git', ['-C', repoPath, 'status', '--porcelain'], {
             stdio: ['ignore', 'pipe', 'pipe'],
@@ -859,6 +870,10 @@ function repoIsDirty(repoPath) {
 }
 
 function currentBranch(repoPath) {
+    if (resolveRegisteredPath(repoPath)) {
+        const head = readCheckoutHead(repoPath);
+        return head.symbolicRef ? head.symbolicRef.slice('refs/heads/'.length) : 'HEAD';
+    }
     try {
         return String(execFileSync('git', ['-C', repoPath, 'rev-parse', '--abbrev-ref', 'HEAD'], {
             stdio: ['ignore', 'pipe', 'pipe'],

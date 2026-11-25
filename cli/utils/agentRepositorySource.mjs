@@ -6,6 +6,7 @@ import { PLOINKY_WORKSPACE_ROOT, REPOS_DIR } from './config.js';
 import { getPredefinedRepos, getRepoSources } from './repos.js';
 import { memoizeRepositoryRead } from './repositoryResolutionScope.mjs';
 import { workspaceCheckoutsAllowed } from './reposSource.mjs';
+import { resolveRegisteredPath } from './editableRepos/registry.mjs';
 export { runWithRepositoryResolutionScope } from './repositoryResolutionScope.mjs';
 
 const directoryEntries = repositoryEntries;
@@ -40,6 +41,23 @@ export function resolveAgentRepositoryPath(name) {
     return workspaceAgentRepositoryPath(name) || path.join(REPOS_DIR, name);
 }
 
+export function sourceClass(instance) {
+    const name = instance?.repo || instance?.repoName;
+    if (typeof name !== 'string' || !name) throw new Error('invalid_agent_source');
+    const source = resolveAgentRepositoryPath(name);
+    if (resolveRegisteredPath(source)) return 'registered';
+    let realSource;
+    try { realSource = fs.realpathSync(source); }
+    catch { throw new Error('agent_source_uninspectable'); }
+    let realManaged;
+    try { realManaged = fs.realpathSync(REPOS_DIR); }
+    catch (error) {
+        if (error.code === 'ENOENT') return 'workspace-unregistered';
+        throw new Error('agent_source_uninspectable');
+    }
+    return realSource.startsWith(`${realManaged}${path.sep}`) ? 'managed' : 'workspace-unregistered';
+}
+
 export function listAgentRepositoryNames() {
     return [...memoizeRepositoryRead('names', PLOINKY_WORKSPACE_ROOT, readAgentRepositoryNames)];
 }
@@ -50,6 +68,11 @@ function readAgentRepositoryNames() {
         .map(entry => entry.name));
     const sources = registeredSources();
     for (const entry of workspaceCheckoutsAllowed() ? workspaceRepositories() : []) {
+        const registered = resolveRegisteredPath(entry.directory);
+        if (registered?.robotEditable) {
+            names.add(registered.name);
+            continue;
+        }
         const identity = originIdentity(entry.directory);
         const aliases = identity ? Object.entries(sources)
             .filter(([, source]) => repositoryIdentity(source.url) === identity)
