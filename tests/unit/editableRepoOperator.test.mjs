@@ -62,6 +62,23 @@ function seed(w) {
     return { checkout, commit, bundle, excluded };
 }
 
+test('operator help and shell completion describe all editable-repo subcommands', async t => {
+    const { getCommandRegistry } = await import('../../cli/commands/commandRegistry.js');
+    const { showHelp } = await import('../../cli/commands/help.js');
+    const commands = ['register', 'unregister', 'list', 'clone', 'store-import', 'verify-protected'];
+    assert.deepEqual(getCommandRegistry()['editable-repo'], commands);
+    const lines = [];
+    t.mock.method(console, 'log', line => lines.push(line));
+    showHelp(['editable-repo'], { surface: 'core' });
+    const help = lines.join('\n');
+    for (const subcommand of commands) assert.match(help, new RegExp(`\\b${subcommand}\\b`));
+    lines.length = 0;
+    showHelp(['start'], { surface: 'core' });
+    const startHelp = lines.join('\n');
+    assert.match(startHelp, /checked against its registry branch/);
+    assert.match(startHelp, /The planned drift status command will report changes to its live HEAD/);
+});
+
 test('register refuses an origin accepted by the legacy registry parser and an untrusted host', async t => {
     const w = world(t);
     for (const url of ['https://github.com/o/r%2fgit', 'https://untrusted.invalid/o/r.git']) {
@@ -89,6 +106,32 @@ test('register refuses a case alias in either the registry name or path', async 
     await w.run(registerArgs('One', '--path', 'Directory'));
     await assert.rejects(w.run(registerArgs('ONE', '--path', 'other')), /editable_registry_conflict/);
     await assert.rejects(w.run(registerArgs('Two', '--path', 'directory')), /editable_registry_conflict/);
+    assert.deepEqual(w.entries().map(entry => entry.name), ['One']);
+});
+
+test('register refuses a Unicode normalization alias of an existing directory', async t => {
+    const w = world(t);
+    const composed = 'caf\u00e9';
+    const decomposed = composed.normalize('NFD');
+    const directory = path.join(w.workspace, composed);
+    fs.mkdirSync(directory);
+    const alias = fs.statSync(path.join(w.workspace, decomposed), { bigint: true, throwIfNoEntry: false });
+    const original = fs.statSync(directory, { bigint: true });
+    if (alias?.dev !== original.dev || alias.ino !== original.ino) {
+        return t.skip('the filesystem cannot address one existing directory by both Unicode spellings');
+    }
+    await w.run(registerArgs('One', '--path', composed));
+    await assert.rejects(w.run(registerArgs('Two', '--path', decomposed)), /editable_registry_conflict/);
+    assert.deepEqual(w.entries().map(entry => entry.name), ['One']);
+});
+
+test('register refuses a normalized remainder under the same existing ancestor', async t => {
+    const w = world(t);
+    fs.mkdirSync(path.join(w.workspace, 'parent'));
+    const composed = 'caf\u00e9';
+    await w.run(registerArgs('One', '--path', `parent/${composed}`));
+    const alias = `parent/${composed.normalize('NFD').toUpperCase()}/nested`;
+    await assert.rejects(w.run(registerArgs('Two', '--path', alias)), /editable_registry_conflict/);
     assert.deepEqual(w.entries().map(entry => entry.name), ['One']);
 });
 
@@ -165,12 +208,15 @@ async function checkClone(w, source, prelude, testTransport) {
     await w.run(registerArgs('Existing'));
     const args = registerArgs('New', '--sparse', 'agents/alpha');
     args[0] = 'clone';
+    const publicationLog = path.join(w.workspace, 'publication-hits');
+    fs.writeFileSync(publicationLog, '');
     const publicationTrace = `
         const exec = cp.execFileSync;
         cp.execFileSync = (program, args, options) => {
             if (program === '/usr/bin/python3' && args.at(-5) === 'New') {
                 const target = path.join(args.at(-6), args.at(-5));
                 assert.equal(registeredRepositoryFor(target, { workspaceRoot: workspace })?.name, 'New');
+                fs.appendFileSync(${JSON.stringify(publicationLog)}, '1');
             }
             return exec(program, args, options);
         };
@@ -179,6 +225,7 @@ async function checkClone(w, source, prelude, testTransport) {
     assert.match((await w.run(args, gitTrace + prelude + publicationTrace,
         `{ testTransport: ${testTransport} }`)).stdout,
         new RegExp(source.commit));
+    assert.equal(fs.readFileSync(publicationLog, 'utf8'), '1', 'expected one native checkout publication');
     const target = path.join(w.workspace, 'New');
     assert.equal(fs.readFileSync(path.join(target, 'top'), 'utf8'), 'top');
     assert.equal(fs.readFileSync(path.join(target, 'agents/alpha/in'), 'utf8'), 'agents/alpha/in');
@@ -296,6 +343,39 @@ test('store-import rejects a matching non-commit tip without adding a pack to th
     await assert.rejects(w.run(['store-import', 'Repo', '--expect', tag, bundle]), /bundle_tip_not_commit/);
     const objects = path.join(w.workspace, '.ploinky/data/agent-updates/store/Repo.git/objects');
     assert.deepEqual(fs.readdirSync(path.join(objects, 'pack')), []);
+});
+
+test('store-import rejects a corrupt object at fsck and never installs its pack or ref', async t => {
+    const w = world(t);
+    const source = seed(w);
+    const tree = w.git(source.checkout, 'rev-parse', 'HEAD^{tree}');
+    const commit = execFileSync('git', ['-C', source.checkout, 'hash-object', '-t', 'commit', '--literally',
+        '-w', '--stdin'], {
+        env: w.env, stdio: 'pipe',
+        input: `tree ${tree}\nauthor Test test@example.invalid 1 +0000\n`
+            + 'committer Test <test@example.invalid> 1 +0000\n\nMalformed author\n',
+    }).toString().trim();
+    w.git(source.checkout, 'update-ref', 'refs/heads/malformed', commit);
+    const bundle = path.join(w.base, 'malformed.bundle');
+    w.git(source.checkout, 'bundle', 'create', bundle, 'malformed');
+    await assert.rejects(w.run(['store-import', 'Repo', '--expect', commit, bundle], gitTrace + `
+        const exec = cp.execFileSync;
+        cp.execFileSync = (program, args, options) => {
+            try { return exec(program, args, options); }
+            catch (error) {
+                if (program === 'git' && args.includes('fsck')) {
+                    fs.writeFileSync(path.join(workspace, 'fsck-error'), error.stderr);
+                }
+                throw error;
+            }
+        };
+        syncBuiltinESMExports();
+    `), /private_store_git_failed/);
+    assert.match(fs.readFileSync(path.join(w.workspace, 'fsck-error'), 'utf8'), /missingEmail/);
+    assert.ok(trace(w).some(({ args }) => args.includes('fsck') && args.includes('--strict')));
+    const store = path.join(w.workspace, '.ploinky/data/agent-updates/store/Repo.git');
+    assert.deepEqual(fs.readdirSync(path.join(store, 'objects', 'pack')), []);
+    assert.equal(fs.existsSync(path.join(store, 'refs/ploinky/import')), false);
 });
 
 test('link-install registers its new checkout before reuse and starts zero Git processes on it', async t => {

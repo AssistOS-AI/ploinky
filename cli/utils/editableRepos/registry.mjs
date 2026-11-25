@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { PLOINKY_WORKSPACE_ROOT } from '../config.js';
 
 const namePattern = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u;
@@ -359,15 +360,32 @@ function normalizeRegistration(entry, root) {
     return normalized;
 }
 
-function checkRegistrationConflict(normalized, root) {
-    const entries = readEditableRegistry({ workspaceRoot: root });
-    const lowerPath = normalized.path.toLowerCase();
-    const projected = projectedPhysical(normalized.path).toLowerCase();
-    if (entries.some(item => item.name.toLowerCase() === normalized.name.toLowerCase() || item.path.toLowerCase() === lowerPath
-        || item.path.toLowerCase().startsWith(`${lowerPath}${path.sep}`) || lowerPath.startsWith(`${item.path.toLowerCase()}${path.sep}`)
-        || projectedPhysical(item.path).toLowerCase() === projected
-        || projectedPhysical(item.path).toLowerCase().startsWith(`${projected}${path.sep}`)
-        || projected.startsWith(`${projectedPhysical(item.path).toLowerCase()}${path.sep}`))) {
+function registrationPath(absolute) {
+    const { real, tail } = physicalPath(absolute);
+    return {
+        lexical: absolute.toLowerCase(),
+        projected: (tail ? path.join(real, tail) : real).toLowerCase(),
+        anchors: ancestors(real).map(directory => ({
+            identity: fileIdentity(directory),
+            remainder: [path.relative(directory, real), tail].filter(Boolean).join(path.sep)
+                .normalize('NFC').toLowerCase().normalize('NFC'),
+        })),
+    };
+}
+
+function registrationPathsOverlap(a, b) {
+    const overlap = (left, right) => within(left, right) || within(right, left);
+    if (overlap(a.lexical, b.lexical) || overlap(a.projected, b.projected)) return true;
+    const sameAnchor = ({ identity, remainder }, other) => other.anchors.some(anchor =>
+        identity && identity === anchor.identity
+        && (!remainder || !anchor.remainder || overlap(remainder, anchor.remainder)));
+    return sameAnchor(a.anchors[0], b) || sameAnchor(b.anchors[0], a);
+}
+
+function checkRegistrationConflict(normalized, root, entries = readEditableRegistry({ workspaceRoot: root })) {
+    const candidate = registrationPath(normalized.path);
+    if (entries.some(item => item.name.toLowerCase() === normalized.name.toLowerCase()
+        || registrationPathsOverlap(candidate, registrationPath(item.path)))) {
         throw new Error('editable_registry_conflict');
     }
     return entries;
@@ -403,13 +421,27 @@ export function registerEditableRepo(entry, { workspaceRoot = PLOINKY_WORKSPACE_
 
 // Link-install already validated the declaration for its own transport. The
 // registry establishes a no-Git boundary regardless of its fetch eligibility.
-export function registerLinkedEditableRepo(entry, { workspaceRoot }) {
+export function isValidLinkedBranch(branch) {
+    return typeof branch === 'string' && branch !== 'HEAD' && !branch.startsWith('-')
+        && !branch.endsWith('.') && !branch.includes('..') && !branch.includes('@{')
+        && !/[\x00-\x20\x7f~^:?*\x5b\\]/u.test(branch)
+        && branch.split('/').every(part => part && !part.startsWith('.') && !part.endsWith('.lock'));
+}
+
+export function registerLinkedEditableRepo(entry, { workspaceRoot, replace = null }) {
     const root = path.resolve(workspaceRoot);
-    const normalized = normalizeRegistration({ ...entry, management: 'controller', robotEditable: true,
+    const normalized = validateEntry({ ...replace, ...entry, management: 'controller', robotEditable: true,
         state: 'active' }, root);
-    const entries = checkRegistrationConflict(normalized, root);
-    writeRegistry([...entries, normalized], root);
-    return normalized;
+    if (!isValidLinkedBranch(normalized.branch)) throw new Error('invalid_editable_registry');
+    const entries = readEditableRegistry({ workspaceRoot: root });
+    const index = replace ? entries.findIndex(item => isDeepStrictEqual(item, replace)) : -1;
+    if (replace && (index < 0 || normalized.path !== replace.path || normalized.name !== replace.name
+        || fs.lstatSync(normalized.path, { throwIfNoEntry: false }))) throw new Error('editable_registry_conflict');
+    const remaining = entries.filter((_, i) => i !== index);
+    checkRegistrationConflict(normalized, root, remaining);
+    remaining.splice(index === -1 ? remaining.length : index, 0, normalized);
+    writeRegistry(remaining, root);
+    return { entry: normalized, rollback: () => writeRegistry(entries, root) };
 }
 
 export function unregisterEditableRepo(name, { workspaceRoot = PLOINKY_WORKSPACE_ROOT } = {}) {

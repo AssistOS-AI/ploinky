@@ -185,7 +185,7 @@ test('an unreadable registry fails closed and usage errors are rejected', async 
 
 test('the command is registered and described', async () => {
     const { getCommandRegistry } = await import('../../cli/commands/commandRegistry.js');
-    assert.deepEqual(getCommandRegistry()['editable-repo'], ['verify-protected']);
+    assert.ok(getCommandRegistry()['editable-repo'].includes('verify-protected'));
     const lines = [];
     const log = console.log;
     console.log = value => lines.push(String(value));

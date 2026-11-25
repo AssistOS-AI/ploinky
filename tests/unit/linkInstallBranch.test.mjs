@@ -62,7 +62,7 @@ function world(t) {
         refs: git(directory, 'for-each-ref'),
         file: fs.readFileSync(path.join(directory, 'file.txt'), 'utf8'),
     });
-    return { base, workspace, logs, options, checkout, snapshot };
+    return { base, bare, workspace, logs, options, checkout, snapshot };
 }
 
 test('a missing repository is cloned at the requested branch when the remote has it', t => {
@@ -80,6 +80,99 @@ test('fallback default clones the default branch and logs when the branch is abs
     assert.equal(git(mount.source, 'rev-parse', '--abbrev-ref', 'HEAD'), 'main');
     assert.equal(w.logs.length, 1);
     assert.match(w.logs[0], /Branch 'nope' not found on remote for 'Library'; falling back to default branch/);
+});
+
+test('registered fallback default keeps the fallback clone on the second pass', t => {
+    const w = world(t);
+    const options = w.options('nope', 'default');
+    const [mount] = prepareLinkedRepositories(manifest, options);
+    const before = w.snapshot(mount.source);
+    assert.equal(before.branch, 'main');
+    assert.deepEqual(prepareLinkedRepositories(manifest, options), [mount]);
+    assert.deepEqual(w.snapshot(mount.source), before);
+    assert.equal(w.logs.length, 2);
+    assert.match(w.logs[1], /keeping the existing checkout/);
+});
+
+test('registered fallback fail refuses a remote branch deleted after the first pass', t => {
+    const w = world(t);
+    const options = w.options('feature', 'fail');
+    const [mount] = prepareLinkedRepositories(manifest, options);
+    const before = w.snapshot(mount.source);
+    git(w.bare, 'update-ref', '-d', 'refs/heads/feature');
+    assert.throws(() => prepareLinkedRepositories(manifest, options), /does not exist on remote.*--branch-fallback fail/);
+    assert.deepEqual(w.snapshot(mount.source), before);
+});
+
+test('link-install re-clones an entirely missing registered checkout and updates its row', t => {
+    const w = world(t);
+    const [mount] = prepareLinkedRepositories(manifest, w.options('feature'));
+    const registry = path.join(w.workspace, '.ploinky/data/editable-repos.json');
+    const [before] = JSON.parse(fs.readFileSync(registry, 'utf8')).entries;
+    assert.equal(before.branch, 'feature');
+    fs.rmSync(mount.source, { recursive: true });
+    git(w.workspace, 'clone', '--branch', 'feature', url, 'other-copy');
+    assert.deepEqual(prepareLinkedRepositories(manifest, w.options(null)), [mount]);
+    assert.deepEqual(prepareLinkedRepositories(manifest, w.options(null)), [mount]);
+    assert.equal(fs.readFileSync(path.join(mount.source, 'file.txt'), 'utf8'), 'main\n');
+    assert.equal(fs.readFileSync(path.join(w.workspace, 'other-copy/file.txt'), 'utf8'), 'feature\n');
+    assert.deepEqual(JSON.parse(fs.readFileSync(registry, 'utf8')).entries,
+        [{ ...before, branch: 'main', management: 'controller', robotEditable: true }]);
+});
+
+test('link-install refuses a partial registered checkout without cloning', t => {
+    const w = world(t);
+    const [mount] = prepareLinkedRepositories(manifest, w.options('feature'));
+    const marker = path.join(mount.source, 'file.txt');
+    fs.rmSync(path.join(mount.source, '.git/objects'), { recursive: true });
+    let gitCalls = 0;
+    const options = w.options(null, 'default', { execFile: () => { gitCalls++; throw new Error('unexpected Git'); } });
+    assert.throws(() => prepareLinkedRepositories(manifest, options), /target Library exists/);
+    assert.equal(gitCalls, 0);
+    assert.equal(fs.readFileSync(marker, 'utf8'), 'feature\n');
+});
+
+test('link-install rolls back an entirely missing registered checkout row if publication fails', t => {
+    const w = world(t);
+    const [mount] = prepareLinkedRepositories(manifest, w.options('feature'));
+    const registry = path.join(w.workspace, '.ploinky/data/editable-repos.json');
+    const before = fs.readFileSync(registry, 'utf8');
+    fs.rmSync(mount.source, { recursive: true });
+    const rename = fs.renameSync;
+    let publications = 0;
+    t.mock.method(fs, 'renameSync', (source, destination) => {
+        rename(source, destination);
+        if (destination === registry && ++publications === 1) {
+            fs.mkdirSync(mount.source);
+            fs.writeFileSync(path.join(mount.source, 'keep'), 'competing checkout');
+        }
+    });
+    assert.throws(() => prepareLinkedRepositories(manifest, w.options(null)), /Could not clone/);
+    assert.equal(publications, 2);
+    assert.equal(fs.readFileSync(registry, 'utf8'), before);
+    assert.equal(fs.readFileSync(path.join(mount.source, 'keep'), 'utf8'), 'competing checkout');
+    assert.deepEqual(fs.readdirSync(w.workspace).sort(), ['.ploinky', 'Library']);
+});
+
+test('link-install registers a Git-valid branch containing a plus sign', t => {
+    const w = world(t);
+    git(w.bare, 'update-ref', 'refs/heads/feat+x', 'refs/heads/feature');
+    const [mount] = prepareLinkedRepositories(manifest, w.options('feat+x', 'fail'));
+    const registry = path.join(w.workspace, '.ploinky/data/editable-repos.json');
+    assert.equal(JSON.parse(fs.readFileSync(registry, 'utf8')).entries[0].branch, 'feat+x');
+    assert.equal(fs.readFileSync(path.join(mount.source, 'file.txt'), 'utf8'), 'feature\n');
+});
+
+test('link-install accepts Git-valid branch literals and refuses invalid ref syntax', async () => {
+    const { isValidLinkedBranch } = await import('../../cli/utils/editableRepos/registry.mjs');
+    for (const branch of ['feat+x', 'réunion', '@', 'team/-work', 'team/a./b']) {
+        assert.equal(isValidLinkedBranch(branch), true, branch);
+    }
+    for (const branch of ['', 'HEAD', '-option', 'a..b', 'team/.hidden', 'team/git.lock/fix', 'x.lock',
+        'team//fix', '/team', 'team/', 'x.', 'x@{y}', 'x y', 'x\ty', 'x\x7fy', 'x\\y', 'x?y', 'x[y', 'x~y', 'x^y',
+        'x:y', 'x*y']) {
+        assert.equal(isValidLinkedBranch(branch), false, JSON.stringify(branch));
+    }
 });
 
 test('fallback fail aborts naming the repository and branch, leaving no clone behind', t => {
@@ -219,7 +312,8 @@ test('start preflight covers blocking and no-wait nodes, queries once and stops 
     assert.throws(() => preflightStartLinkedRepositories(admitted, {
         ...registeredOptions, branchPolicy: { ...policy, branch: 'main' },
     }), /registered on 'feature', not requested branch 'main'/);
-    assert.equal(calls.length, priorCalls);
+    assert.deepEqual(calls.slice(priorCalls), ['feature', 'main'].map(branch =>
+        ['ls-remote', '--heads', url, `refs/heads/${branch}`]));
     assert.deepEqual(w.snapshot(directory), before);
     // Without --branch the preflight does nothing.
     assert.deepEqual(preflightStartLinkedRepositories(admitted, { workspaceRoot: w.workspace, branchPolicy: null, execFile }), []);

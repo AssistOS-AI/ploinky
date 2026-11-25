@@ -20,9 +20,12 @@ function fixture(t) {
         assert.equal(command, 'git');
         calls.push(args);
         if (args.includes('clone')) {
-            fs.mkdirSync(path.join(args.at(-1), '.git'));
-            fs.writeFileSync(path.join(args.at(-1), '.git/origin'), args.at(-2));
-            fs.writeFileSync(path.join(args.at(-1), '.git/HEAD'), 'ref: refs/heads/main\n');
+            const gitDir = path.join(args.at(-1), '.git');
+            fs.mkdirSync(path.join(gitDir, 'objects'), { recursive: true });
+            fs.mkdirSync(path.join(gitDir, 'refs'));
+            fs.writeFileSync(path.join(gitDir, 'origin'), args.at(-2));
+            fs.writeFileSync(path.join(gitDir, 'config'), `[remote "origin"]\n\turl = ${args.at(-2)}\n`);
+            fs.writeFileSync(path.join(gitDir, 'HEAD'), 'ref: refs/heads/main\n');
             return '';
         }
         return fs.readFileSync(path.join(args[1], '.git/origin'), 'utf8');
@@ -102,7 +105,7 @@ test('a registered link-install checkout is never cloned over, even while it is 
     assert.deepEqual(fs.readdirSync(f.root).filter(name => name !== '.ploinky'), []);
 });
 
-test('a registered link-install branch comes from the registry without reading HEAD or running Git', t => {
+test('a registered link-install uses the registry branch after a neutral remote probe and never reads HEAD', t => {
     const f = fixture(t);
     const directory = f.repo('Library');
     fs.writeFileSync(path.join(directory, '.git/HEAD'), 'ref: refs/heads/other\n');
@@ -115,10 +118,30 @@ test('a registered link-install branch comes from the registry without reading H
             return original(file, ...args);
         });
     }
-    const options = { ...f.options, writable: false };
+    const gitCalls = [];
+    const selectors = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY'];
+    const saved = new Map(selectors.map(key => [key, process.env[key]]));
+    for (const key of selectors) process.env[key] = path.join(directory, '.git');
+    const execFile = (command, args, opts) => {
+        gitCalls.push({ command, args, cwd: opts.cwd, selectors: selectors.filter(key => key in opts.env) });
+        return `abc\t${args.at(-1)}\n`;
+    };
+    const options = { ...f.options, execFile, writable: false };
     const run = branch => prepareLinkedRepositories({ 'link-install': [url] }, { ...options, branchPolicy: { branch } });
-    assert.equal(run('main')[0].source, path.join(fs.realpathSync(f.root), 'Library'));
-    assert.throws(() => run('other'), /registered on 'main', not requested branch 'other'/);
+    const cwd = process.cwd();
+    const root = fs.realpathSync(f.root);
+    try {
+        process.chdir(directory);
+        assert.equal(run('main')[0].source, path.join(root, 'Library'));
+        assert.throws(() => run('other'), /registered on 'main', not requested branch 'other'/);
+    } finally {
+        process.chdir(cwd);
+        for (const [key, value] of saved) {
+            if (value === undefined) delete process.env[key]; else process.env[key] = value;
+        }
+    }
     assert.deepEqual(headReads, []);
-    assert.deepEqual(f.calls, []);
+    assert.deepEqual(gitCalls, ['main', 'other'].map(branch => ({
+        command: 'git', args: ['ls-remote', '--heads', url, `refs/heads/${branch}`], cwd: root, selectors: [],
+    })));
 });

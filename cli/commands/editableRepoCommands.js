@@ -16,16 +16,18 @@ import { resolveTrustedHosts, validateTrustedOrigin } from '../utils/editableRep
 import { importVerifiedBundle } from '../utils/editableRepos/verifiedBundle.mjs';
 import { withHeldOrAcquiredWorkspaceMutationLease } from '../utils/runtime/maintenanceLocks.js';
 
-const USAGE = 'Usage: editable-repo verify-protected [--json]';
 const registrationUsage = '<name> [--path <dir>] --origin <url> --branch <branch>'
     + ' [--sparse <dir>]… [--exclude <path>]… [--image-baked <glob>]…';
 const usages = {
+    'verify-protected': '[--json]',
     register: registrationUsage,
     clone: registrationUsage,
     unregister: '<name>',
     list: '[--json]',
     'store-import': '<name> --expect <commit> [--bundle <file> | <file>]',
 };
+const USAGE = Object.entries(usages).map(([name, usage], index) =>
+    `${index ? '       ' : 'Usage: '}editable-repo ${name} ${usage}`).join('\n');
 const registrationOptions = {
     path: { type: 'string' }, origin: { type: 'string' }, branch: { type: 'string' },
     sparse: { type: 'string', multiple: true }, exclude: { type: 'string', multiple: true },
@@ -34,8 +36,7 @@ const registrationOptions = {
 
 function parseOperatorArgs(op, args) {
     if (!Object.hasOwn(usages, op)) {
-        throw new Error([USAGE, ...Object.entries(usages).map(([name, usage]) =>
-            `       editable-repo ${name} ${usage}`)].join('\n'));
+        throw new Error(USAGE);
     }
     const usage = `Usage: editable-repo ${op} ${usages[op]}`;
     const options = {
@@ -201,7 +202,7 @@ export async function runEditableRepoCommand(args, {
         ({ values: { json } } = parseArgs({
             args: rest, options: { json: { type: 'boolean' } }, allowPositionals: false, strict: true,
         }));
-    } catch { throw new Error(USAGE); }
+    } catch { throw new Error(`Usage: editable-repo verify-protected ${usages['verify-protected']}`); }
     const rows = verifyProtectedSources(await collect({ workspaceRoot }), { workspaceRoot });
     const failed = rows.filter(row => row.editableOverlap);
     if (json) {

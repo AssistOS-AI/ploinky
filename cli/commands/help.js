@@ -53,7 +53,8 @@ function mainHelpText(surface) {
   network status [--json]        Show managed network topology (status schema 3)
   network prune                  Remove unused workspace-owned managed networks
   cache purge-config|clear|hold|release  Configure host purges or operate the running Router cache
-  editable-repo verify-protected [--json]  Check protected sources against robot-editable registered checkouts
+  editable-repo register|unregister|list|clone|store-import|verify-protected
+                                 Manage editable repositories and check protected sources
   vars                           List all variable names (no values)
   var <VAR> <value>              Set a variable value
   echo <VAR|$VAR>                Print the resolved value of a variable
@@ -145,9 +146,20 @@ function showDetailedHelp(topic, subtopic, subsubtopic, { surface = 'core' } = {
             notes: 'Store the purge token with var <publication/handle> --stdin. Give purge-config its handle. Clear, hold and release require the active Router.'
         },
         'editable-repo': {
-            description: 'Check that protected sources do not overlap robot-editable registered checkouts.',
-            syntax: 'editable-repo verify-protected [--json]',
-            notes: 'Lists the static agent repository, the SSO provider repository, the link-install checkouts they declare, every .ploinky/repos entry, achillesAgentLib and Ploinky, with the registry attributes each resolves to. Exits non-zero when a principal other than a link-install checkout resolves into a robotEditable entry. Host lifecycle hooks and SSO provider modules from a robotEditable source are refused.'
+            description: 'Manage editable repositories and check protected sources.',
+            syntax: [
+                'editable-repo register|clone <name> [--path <dir>] --origin <url> --branch <branch>',
+                '    [--sparse <dir>]… [--exclude <path>]… [--image-baked <glob>]…',
+                'editable-repo unregister <name>',
+                'editable-repo list [--json]',
+                'editable-repo store-import <name> --expect <commit> [--bundle <file> | <file>]',
+                'editable-repo verify-protected [--json]',
+            ].join('\n'),
+            notes: 'verify-protected lists the static agent repository, SSO provider repository, their link-install '
+                + 'checkouts, every .ploinky/repos entry, achillesAgentLib and Ploinky, along with their registry '
+                + 'attributes. It exits non-zero when a protected principal other than a link-install checkout '
+                + 'resolves into a robotEditable entry. Host lifecycle hooks and SSO provider modules from a '
+                + 'robotEditable source are refused.'
         },
         'var': {
             description: 'Set a workspace variable (stored encrypted in .ploinky/data/.secrets)',
@@ -336,7 +348,7 @@ function showDetailedHelp(topic, subtopic, subsubtopic, { surface = 'core' } = {
             description: 'Start enabled agents and the local Router',
             syntax: 'start <agent> [port] [--profile <name>] [--branch <branch>] [--repo-branch <repo>=<branch>] [--branch-fallback default|fail] [--reset-repos]',
             examples: [ 'start MyStaticAgent 8080 --profile dev', 'start explorer 8080 --profile prod --branch my-feature' ],
-            notes: 'Reads manifest of static agent: applies repos{} (clone+enable) and enable[] (enable agents). First run needs agent and port. An explicit --profile selects and persists the workspace profile before startup; direct in-box starts that omit it retain the active workspace profile. --branch <branch> applies to every default boot repo (AchillesIDE, copilot-agents), the static agent\'s repo and every manifest dependency repo. achillesAgentLib is selected from <workspace>/achillesAgentLib when that directory exists (never modified by Ploinky; --branch only checks that it is on the requested branch) and otherwise from the copy the Box image supplies. The image chooses and packages that copy, Ploinky compares it with no expected revision and hashes none of its files, and it is identified by the Box image that carries it; a local checkout always wins, and adding, removing or changing one needs a full workspace restart. --branch also governs link-install repositories of every enabled agent, including no-wait agents and agents this start leaves stopped: before anything launches, a missing repository is cloned at the requested branch when the remote has it (otherwise --branch-fallback decides), and an existing workspace checkout is checked without being modified, so the start stops with an error when it is not on the requested branch (a detached HEAD does not count). Restart, enable and update keep their previous link-install behavior. link-install URLs cannot carry a ref, and --repo-branch does not apply to them. When that branch is absent, --branch-fallback default keeps repos on their configured ref (a new link-install clone uses the remote default branch and an existing checkout is accepted as is) and logs it; --branch-fallback fail aborts. --repo-branch <repo>=<branch> (repeatable) reconciles an existing named repo before manifest traversal and overrides that repo when traversal installs it; --reset-repos hard-resets targeted managed repos to the refreshed remote branch.'
+            notes: 'Reads manifest of static agent: applies repos{} (clone+enable) and enable[] (enable agents). First run needs agent and port. An explicit --profile selects and persists the workspace profile before startup; direct in-box starts that omit it retain the active workspace profile. --branch <branch> applies to every default boot repo (AchillesIDE, copilot-agents), the static agent\'s repo and every manifest dependency repo. achillesAgentLib is selected from <workspace>/achillesAgentLib when that directory exists (never modified by Ploinky; --branch only checks that it is on the requested branch) and otherwise from the copy the Box image supplies. The image chooses and packages that copy, Ploinky compares it with no expected revision and hashes none of its files, and it is identified by the Box image that carries it; a local checkout always wins, and adding, removing or changing one needs a full workspace restart. --branch also governs link-install repositories of every enabled agent, including no-wait agents and agents this start leaves stopped: before anything launches, a missing repository is cloned at the requested branch when the remote has it (otherwise --branch-fallback decides), and an existing workspace checkout is checked without being modified. When the requested branch exists on the remote, a registered link-install checkout is checked against its registry branch. The planned drift status command will report changes to its live HEAD. An unregistered checkout is checked against its live branch, and a detached HEAD does not count. Restart, enable and update keep their previous link-install behavior. link-install URLs cannot carry a ref, and --repo-branch does not apply to them. When that branch is absent, --branch-fallback default keeps repos on their configured ref (a new link-install clone uses the remote default branch and an existing checkout is accepted as is) and logs it; --branch-fallback fail aborts. --repo-branch <repo>=<branch> (repeatable) reconciles an existing named repo before manifest traversal and overrides that repo when traversal installs it; --reset-repos hard-resets targeted managed repos to the refreshed remote branch.'
         },
         'status': {
             description: 'Show enabled agents and router configuration',

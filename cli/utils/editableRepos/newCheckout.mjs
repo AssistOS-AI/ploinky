@@ -43,6 +43,8 @@ function packCheckoutObjects(store, gitDir, commit) {
 
 function populateCheckout(git, gitDir, store, entry, commit) {
     if (entry.sparse === null) {
+        // A full clone preserves the ordinary Git worktree. Projection
+        // exclusions still apply when the controller captures or compares it.
         git(['read-tree', '-m', '-u', commit]);
         return;
     }
