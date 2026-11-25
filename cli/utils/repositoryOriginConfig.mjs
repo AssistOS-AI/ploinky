@@ -1,16 +1,26 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
-import { resolveRegisteredPath } from './editableRepos/registry.mjs';
+import { readEditableRegistry, registeredRepositoryFor, resolveRegisteredPath } from './editableRepos/registry.mjs';
 
 const ORIGIN_TIMEOUT_MS = 2000;
 const ORIGIN_MAX_BYTES = 1024 * 1024;
 const originArgs = directory => ['-C', directory, 'config', '--get', 'remote.origin.url'];
 
+// The registered entry's own origin, '' for any other path that reaches a
+// registered repository (a folder inside one, or a `.git` leading into one),
+// and null when Git may be asked.
+function registeredOrigin(directory) {
+    const entries = readEditableRegistry();
+    const registered = resolveRegisteredPath(directory, { entries });
+    if (registered) return registered.origin;
+    return registeredRepositoryFor(directory, { entries }) ? '' : null;
+}
+
 // Git owns repository discovery, safe.directory and the complete effective config.
 export function readOriginFromGitConfig(directory) {
-    const registered = resolveRegisteredPath(directory);
-    if (registered) return registered.origin;
+    const registered = registeredOrigin(directory);
+    if (registered !== null) return registered;
     if (!fs.existsSync(path.join(directory, '.git'))) return '';
     try {
         return execFileSync('git', originArgs(directory), {
@@ -24,9 +34,9 @@ export function readOriginFromGitConfigAsync(directory, { signal } = {}) {
     // A registry that cannot be read fails closed: no process is created, and
     // the caller sees a rejection, never a silent fall-through to Git.
     let registered;
-    try { registered = resolveRegisteredPath(directory); }
+    try { registered = registeredOrigin(directory); }
     catch (error) { return Promise.reject(error); }
-    if (registered) return Promise.resolve(registered.origin);
+    if (registered !== null) return Promise.resolve(registered);
     if (signal?.aborted || !fs.existsSync(path.join(directory, '.git'))) return Promise.resolve('');
     return new Promise(resolve => {
         let child;

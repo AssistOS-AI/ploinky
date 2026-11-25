@@ -93,14 +93,213 @@ function physical(value) {
     catch (error) { if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return null; throw error; }
 }
 
-// A lexical match still protects a registered path while it is absent or replaced.
-export function resolveRegisteredPath(directory, options = {}) {
+function nativePhysical(value) {
+    try { return fs.realpathSync.native(value); }
+    catch (error) { if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return null; throw error; }
+}
+
+function fileIdentity(value) {
+    try {
+        const stat = fs.statSync(value, { bigint: true });
+        return `${stat.dev}:${stat.ino}`;
+    } catch (error) {
+        if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return null;
+        throw error;
+    }
+}
+
+function ancestors(value) {
+    const chain = [];
+    for (let current = value; ; current = path.dirname(current)) {
+        chain.push(current);
+        if (path.dirname(current) === current) return chain;
+    }
+}
+
+const within = (value, base) => value === base || value.startsWith(`${base}${path.sep}`);
+
+/**
+ * The registered checkout that is `directory` or contains it, as
+ * `{ entry, exact }`, or null. Matching uses, in turn: the lexical path (which
+ * still protects a registered path while it is absent or replaced), the
+ * dev:ino of every lexical and physical ancestor (symlinked, bind-mounted and
+ * differently cased spellings), and a case-insensitive comparison of the
+ * physical spelling for a tail that does not exist yet. One registry read per
+ * call; `entries` lets a single discovery pass reuse the snapshot it read.
+ */
+export function findRegisteredCheckout(directory, { entries = null, ...options } = {}) {
+    const list = entries || readEditableRegistry(options);
+    if (!list.length) return null;
     const candidate = path.resolve(directory);
-    const real = physical(candidate);
-    const matches = readEditableRegistry(options).filter(entry => entry.path === candidate
-        || (real && physical(entry.path) === real));
-    if (matches.length > 1) throw new Error('ambiguous_editable_registry');
-    return matches[0] || null;
+    let existing = candidate;
+    while (!nativePhysical(existing)) existing = path.dirname(existing);
+    const real = nativePhysical(existing);
+    const tail = path.relative(existing, candidate);
+    const projected = (tail ? path.join(real, tail) : real).toLowerCase();
+    const chains = [ancestors(candidate), ancestors(real)].map(chain => chain.map((value, index) => ({
+        identity: fileIdentity(value),
+        exact: index === 0 && !tail,
+    })));
+    const matches = new Map();
+    for (const entry of list) {
+        const identity = fileIdentity(entry.path);
+        const entryProjected = (nativePhysical(entry.path) || projectedPhysical(entry.path)).toLowerCase();
+        let exact = null;
+        if (within(candidate, entry.path)) exact = candidate === entry.path;
+        for (const chain of identity ? chains : []) {
+            const level = chain.find(item => item.identity === identity);
+            if (level) exact = Boolean(exact) || level.exact;
+        }
+        if (tail && within(projected, entryProjected)) exact = Boolean(exact) || projected === entryProjected;
+        if (exact !== null) matches.set(entry.name, { entry, exact });
+    }
+    if (matches.size > 1) throw new Error('ambiguous_editable_registry');
+    return matches.values().next().value || null;
+}
+
+// Exact identity only: callers that need the entry's own values (origin,
+// branch, name) use this; a folder inside the checkout is not the entry.
+export function resolveRegisteredPath(directory, options = {}) {
+    const match = findRegisteredCheckout(directory, options);
+    return match?.exact ? match.entry : null;
+}
+
+// Routing and trust decisions: the checkout itself or any path inside it.
+export function registeredCheckoutContaining(directory, options = {}) {
+    return findRegisteredCheckout(directory, options)?.entry || null;
+}
+
+// The repositories a `.git` entry in `directory` names, and whether Git's
+// upward discovery stops there (any gitfile or symlink, or a directory with
+// HEAD; a bare `.git/info` directory is passed over, as Git does).
+function gitEntry(directory) {
+    const dotGit = path.join(directory, '.git');
+    let stat;
+    // An ancestor this process cannot read is one Git cannot use either.
+    try { stat = fs.lstatSync(dotGit, { throwIfNoEntry: false }); }
+    catch (error) { if (['ENOTDIR', 'EACCES', 'EPERM'].includes(error.code)) return { targets: [], stop: false }; throw error; }
+    if (!stat) return { targets: [], stop: false };
+    const targets = [dotGit];
+    let gitDir = dotGit;
+    if (stat.isFile()) {
+        // A gitfile names the repository Git will actually open.
+        const match = /^gitdir:\s*(.+?)\s*$/mu.exec(fs.readFileSync(dotGit, 'utf8').slice(0, 4096));
+        if (!match) return { targets, stop: true };
+        gitDir = path.resolve(directory, match[1]);
+        targets.push(gitDir);
+    }
+    try { targets.push(path.resolve(gitDir, fs.readFileSync(path.join(gitDir, 'commondir'), 'utf8').slice(0, 4096).trim())); }
+    catch (error) { if (!['ENOENT', 'ENOTDIR', 'EISDIR', 'EACCES'].includes(error.code)) throw error; }
+    const stop = !stat.isDirectory() || Boolean(fs.lstatSync(path.join(dotGit, 'HEAD'), { throwIfNoEntry: false }));
+    return { targets, stop };
+}
+
+/**
+ * The registered checkout whose repository a Git process started in
+ * `directory` (as `-C`, cwd or a clone source) would use, or null. Besides the
+ * directory itself, the first `.git` entry on its lexical and on its physical
+ * ancestor chain is followed (symlink, gitfile, commondir), as Git discovery
+ * would.
+ */
+export function registeredRepositoryFor(directory, options = {}) {
+    const entries = options.entries || readEditableRegistry(options);
+    if (!entries.length) return null;
+    const scoped = { ...options, entries };
+    const candidate = path.resolve(directory);
+    const direct = registeredCheckoutContaining(candidate, scoped);
+    if (direct) return direct;
+    let existing = candidate;
+    while (!nativePhysical(existing)) existing = path.dirname(existing);
+    for (const chain of [ancestors(candidate), ancestors(nativePhysical(existing))]) {
+        for (const ancestor of chain) {
+            const { targets, stop } = gitEntry(ancestor);
+            for (const target of targets) {
+                const match = registeredCheckoutContaining(target, scoped);
+                if (match) return match;
+            }
+            if (stop) break;
+        }
+    }
+    return null;
+}
+
+/**
+ * The local path Git would open for a repository URL argument, or null when
+ * the value is a remote transport. Git treats as a local path, relative to
+ * its cwd, anything that is neither `scheme://` nor a scp-like `host:path`
+ * missing on disk, and decodes `file://` URLs ignoring the host. An
+ * undecodable file URL gives `invalid`, which callers refuse.
+ */
+export function localRepositorySource(value, { cwd = process.cwd() } = {}) {
+    const raw = String(value || '').trim();
+    if (!raw) return null;
+    const scheme = /^([A-Za-z][A-Za-z0-9+.-]*):\/\//u.exec(raw);
+    if (scheme) {
+        if (scheme[1].toLowerCase() !== 'file') return null;
+        try { return path.resolve(decodeURIComponent(new URL(raw).pathname)); }
+        catch { return 'invalid'; }
+    }
+    const colon = raw.indexOf(':');
+    const slash = raw.indexOf('/');
+    const local = path.resolve(cwd, raw);
+    // `git clone host:path` still opens an existing local `host:path` first.
+    if (colon > 0 && (slash === -1 || colon < slash) && !fs.lstatSync(local, { throwIfNoEntry: false })) return null;
+    return local;
+}
+
+export const CONTROLLER_SOURCE_CODE = 'editable-checkout-controller-path';
+
+// Throws before any Git process when a repository URL argument (clone or
+// ls-remote source) is, or reaches, a registered checkout. Remote URLs never
+// consult the registry.
+export function assertNotRegisteredSource(value, { cwd = process.cwd(), label = 'repository source', ...options } = {}) {
+    const local = localRepositorySource(value, { cwd });
+    if (!local) return;
+    const refuse = () => {
+        const error = new Error(`${label} is a registered editable checkout; Ploinky never runs Git on it`);
+        error.code = CONTROLLER_SOURCE_CODE;
+        return error;
+    };
+    if (local === 'invalid') throw refuse();
+    const entries = readEditableRegistry(options);
+    // Git also tries `<path>.git` and `<path>/.git` for a local source.
+    for (const candidate of [local, `${local}.git`]) {
+        if (registeredRepositoryFor(candidate, { ...options, entries })) throw refuse();
+    }
+}
+
+/**
+ * A working directory for a Git command that takes no repository (ls-remote
+ * of a URL, check-ref-format). Git still discovers a repository from its cwd
+ * and applies that repository's config (for example `core.sshCommand`), so
+ * when the current directory reaches a registered checkout the command runs
+ * from the workspace root, or the filesystem root if that is not safe either.
+ * Undefined means "inherit the current directory".
+ */
+export function repositoryNeutralCwd(options = {}) {
+    const entries = readEditableRegistry(options);
+    if (!entries.length) return undefined;
+    const scoped = { ...options, entries };
+    if (!registeredRepositoryFor(process.cwd(), scoped)) return undefined;
+    const root = path.resolve(options.workspaceRoot || PLOINKY_WORKSPACE_ROOT);
+    return registeredRepositoryFor(root, scoped) ? path.parse(root).root : root;
+}
+
+/**
+ * Wrap a Git runner `(args, { cwd })` whose commands select their repository
+ * by cwd only (no `-C`): a cwd that reaches a registered repository is refused
+ * before any process with a `CONTROLLER_SOURCE_CODE` error. Modules that may
+ * import only Node built-ins receive the wrapped runner from their caller.
+ */
+export function refuseRegisteredGitCwd(run, options = {}) {
+    return (args, runOptions = {}) => {
+        if (registeredRepositoryFor(runOptions.cwd || process.cwd(), options)) {
+            const error = new Error(`${CONTROLLER_SOURCE_CODE}: registered editable checkout, no Git command is run`);
+            error.code = CONTROLLER_SOURCE_CODE;
+            throw error;
+        }
+        return run(args, runOptions);
+    };
 }
 
 // Called by the operator command while holding the workspace mutation lease.

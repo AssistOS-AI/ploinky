@@ -6,7 +6,7 @@ import { PLOINKY_WORKSPACE_ROOT, REPOS_DIR } from './config.js';
 import { getPredefinedRepos, getRepoSources } from './repos.js';
 import { memoizeRepositoryRead } from './repositoryResolutionScope.mjs';
 import { workspaceCheckoutsAllowed } from './reposSource.mjs';
-import { resolveRegisteredPath } from './editableRepos/registry.mjs';
+import { registeredRepositoryFor, resolveRegisteredPath } from './editableRepos/registry.mjs';
 export { runWithRepositoryResolutionScope } from './repositoryResolutionScope.mjs';
 
 const directoryEntries = repositoryEntries;
@@ -45,7 +45,7 @@ export function sourceClass(instance) {
     const name = instance?.repo || instance?.repoName;
     if (typeof name !== 'string' || !name) throw new Error('invalid_agent_source');
     const source = resolveAgentRepositoryPath(name);
-    if (resolveRegisteredPath(source)) return 'registered';
+    if (registeredRepositoryFor(source)) return 'registered';
     let realSource;
     try { realSource = fs.realpathSync(source); }
     catch { throw new Error('agent_source_uninspectable'); }

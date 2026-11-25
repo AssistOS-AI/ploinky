@@ -76,14 +76,15 @@ test('adoption never clones and failed clone cleans only its temporary directory
     assert.deepEqual(fs.readdirSync(f.root), []);
 });
 
-test('an editable consumer never receives a writable link, registered or not', t => {
+test('link-install mounts keep today\'s writable mode for every consumer (D32)', t => {
     const f = fixture(t);
     f.repo('Library');
     const manifest = { 'link-install': [url] };
     const options = { ...f.options, create: false, writable: true };
-    assert.equal(prepareLinkedRepositories(manifest, { ...options, editableConsumer: true })[0].readOnly, true);
-    assert.equal(prepareLinkedRepositories(manifest, { ...options, editableConsumer: false })[0].readOnly, false);
-    assert.equal(prepareLinkedRepositories(manifest, { ...options, writable: false, editableConsumer: false })[0].readOnly, true);
+    assert.equal(prepareLinkedRepositories(manifest, options)[0].readOnly, false);
+    // The former editable-consumer option no longer changes the mode.
+    assert.equal(prepareLinkedRepositories(manifest, { ...options, editableConsumer: true })[0].readOnly, false);
+    assert.equal(prepareLinkedRepositories(manifest, { ...options, writable: false })[0].readOnly, true);
 });
 
 function register(root, name, location, origin) {

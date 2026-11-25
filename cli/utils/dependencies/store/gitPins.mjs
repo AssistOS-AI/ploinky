@@ -19,6 +19,7 @@ import { spawnSync } from 'node:child_process';
 import { dependencyStoreError, canonicalDigest, canonicalJson, isFullGitSha } from './canonical.mjs';
 import { lsRemoteQuery, parseGitDependencySpec, parseLsRemoteOutput, resolveRefFromLsRemote } from './gitSpec.mjs';
 import { withGitCredentialEnv } from '../../git/gitCredentials.js';
+import { assertNotRegisteredSource, repositoryNeutralCwd } from '../../editableRepos/registry.mjs';
 
 export const PIN_SCHEMA = 1;
 export const PIN_STATE_FORMAT = 'ploinky-deps-pins';
@@ -143,9 +144,10 @@ export function gitLookupEnv(env = process.env, options = {}) {
     }, options);
 }
 
-export function defaultRunGit(argv, { env, timeoutMs }) {
+export function defaultRunGit(argv, { env, timeoutMs, cwd }) {
     const result = spawnSync('git', argv, {
         env,
+        cwd,
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
         timeout: timeoutMs,
@@ -191,13 +193,23 @@ export function discoverGitPins(entries, {
         let outcome = cache.get(query.key);
         if (!outcome) {
             const remaining = deadline - now();
-            if (remaining <= 0) {
+            // A git+file dependency on a registered editable checkout is never
+            // queried, and no query runs from a cwd inside one.
+            let cwd;
+            try {
+                assertNotRegisteredSource(query.fetchUrl, { label: `The Git dependency '${entry.name}'` });
+                cwd = repositoryNeutralCwd();
+            } catch (error) {
+                outcome = { error: error.code || 'editable-registry-unreadable' };
+            }
+            if (!outcome && remaining <= 0) {
                 outcome = { error: 'deadline-exceeded' };
-            } else {
+            } else if (!outcome) {
                 queriesRun += 1;
                 const run = runGit(['ls-remote', '--', query.fetchUrl, ...query.patterns], {
                     env: lookupEnv,
                     timeoutMs: Math.min(queryTimeoutMs, remaining),
+                    ...(cwd ? { cwd } : {}),
                 });
                 if (run.error || run.status !== 0) {
                     outcome = { error: run.error === 'ETIMEDOUT' ? 'timeout' : `ls-remote failed (${run.error || `exit ${run.status}`})` };

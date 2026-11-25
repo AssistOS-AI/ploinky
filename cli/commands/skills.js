@@ -7,7 +7,10 @@ import * as reposSvc from '../utils/repos.js';
 import { runGitCommand, sanitizeGitDiagnostic } from '../utils/gitCommand.js';
 import { boxRunLockEvidence } from '../utils/git/checkoutLock.js';
 import { syncManagedSkillExports } from '../utils/skills/managedExports.js';
-import { createSkillExclusionPlanner } from '../utils/skills/exportExclusions.mjs';
+import { createSkillExclusionPlanner, runGit as runExclusionGit } from '../utils/skills/exportExclusions.mjs';
+import { CONTROLLER_SOURCE_CODE, refuseRegisteredGitCwd, registeredRepositoryFor, repositoryNeutralCwd,
+    resolveRegisteredPath } from '../utils/editableRepos/registry.mjs';
+import { readCheckoutHead } from '../utils/editableRepos/gitData.mjs';
 import { readExportLedger, refreshSkillExportExclusions } from '../utils/skills/exportTransaction.mjs';
 
 export const AGENT_SKILL_TARGETS = Object.freeze({
@@ -134,7 +137,37 @@ function normalizeRepoIdentity(rawUrl, basePath) {
     }
 }
 
+// A registered editable checkout (or a path leading into one) is never read
+// through Git: its origin comes from the registry and its branch from the
+// metadata data reader. Anything else is an explicit named skip.
+function controllerSourceSkip(repoPath, what) {
+    return new SkillSourceUnavailable(CONTROLLER_SOURCE_CODE,
+        `'${repoPath}' is a registered editable checkout; its ${what} is not read through Git and could not be verified.`);
+}
+
+function checkoutBranch(repoPath, gitArgs) {
+    if (registeredRepositoryFor(repoPath)) {
+        if (!resolveRegisteredPath(repoPath)) throw controllerSourceSkip(repoPath, 'branch');
+        try {
+            const head = readCheckoutHead(repoPath);
+            return head.symbolicRef ? head.symbolicRef.slice('refs/heads/'.length) : null;
+        } catch { return null; }
+    }
+    return String(runGitCommand(['-C', repoPath, ...gitArgs], { stdio: 'pipe' })).trim() || null;
+}
+
+// A requested branch on a registered checkout must be proven by the data
+// reader; an unknown branch is a named skip, never a pass.
+function assertRegisteredBranch(entry, repoPath, actualBranch) {
+    if (entry.branch && actualBranch === null && registeredRepositoryFor(repoPath)) throw controllerSourceSkip(repoPath, 'branch');
+}
+
 function readCachedRepoSource(repoPath) {
+    if (registeredRepositoryFor(repoPath)) {
+        const registered = resolveRegisteredPath(repoPath);
+        if (!registered) throw controllerSourceSkip(repoPath, 'origin');
+        return registered.origin;
+    }
     const urls = String(runGitCommand(['-C', repoPath, 'config', '--get-all', 'remote.origin.url'], { stdio: 'pipe' })).trim().split('\n');
     if (urls.length !== 1 || !urls[0]) {
         throw new Error(`Cached origin at '${repoPath}' must have exactly one fetch URL. Inspect its remote.origin.url configuration before retrying.`);
@@ -215,11 +248,12 @@ function useUpdatedSource(entry, repoPath, outcomeFor) {
 function ensureManifestRepoCached(entry, { outcomeFor = null } = {}) {
     const repoPath = skillRepositoryPath(entry.name, entry.url);
     if (entry.branch) {
-        runGitCommand(['check-ref-format', '--branch', entry.branch], { stdio: 'pipe' });
+        runGitCommand(['check-ref-format', '--branch', entry.branch], { stdio: 'pipe', cwd: repositoryNeutralCwd() });
     }
     if (resolveSkillRepositorySource(entry.name, entry.url).origin === 'workspace') {
         const state = outcomeFor ? useUpdatedSource(entry, repoPath, outcomeFor) : 'workspace';
-        const actualBranch = String(runGitCommand(['-C', repoPath, 'branch', '--show-current'], { stdio: 'pipe' })).trim() || null;
+        const actualBranch = checkoutBranch(repoPath, ['branch', '--show-current']);
+        assertRegisteredBranch(entry, repoPath, actualBranch);
         if (entry.branch && actualBranch !== entry.branch) {
             throw new Error(`Workspace repository is on '${actualBranch}', not requested branch '${entry.branch}'.`);
         }
@@ -234,7 +268,8 @@ function ensureManifestRepoCached(entry, { outcomeFor = null } = {}) {
             throw new SkillSourceUnavailable('origin-mismatch', `Cached origin URL '${actualUrl}' does not match requested URL '${entry.url}'.`);
         }
         const state = useUpdatedSource(entry, repoPath, outcomeFor);
-        const actualBranch = String(runGitCommand(['-C', repoPath, 'rev-parse', '--abbrev-ref', 'HEAD'], { stdio: 'pipe' })).trim();
+        const actualBranch = checkoutBranch(repoPath, ['rev-parse', '--abbrev-ref', 'HEAD']);
+        assertRegisteredBranch(entry, repoPath, actualBranch);
         if (entry.branch && actualBranch !== entry.branch) {
             throw new SkillSourceUnavailable('branch-mismatch', `Expected branch '${entry.branch}', but cached source is on '${actualBranch}'.`);
         }
@@ -267,7 +302,8 @@ function ensureManifestRepoCached(entry, { outcomeFor = null } = {}) {
     } else {
         reposSvc.installRepo(entry.url, entry.name, entry.branch, { stdio: 'inherit' });
     }
-    const actualBranch = String(runGitCommand(['-C', repoPath, 'rev-parse', '--abbrev-ref', 'HEAD'], { stdio: 'pipe' })).trim();
+    const actualBranch = checkoutBranch(repoPath, ['rev-parse', '--abbrev-ref', 'HEAD']);
+    assertRegisteredBranch(entry, repoPath, actualBranch);
     if (entry.branch && actualBranch !== entry.branch) {
         throw new Error(`Expected branch '${entry.branch}', but cached source is on '${actualBranch}'.`);
     }
@@ -525,6 +561,9 @@ function classifyRepositoryOwnedOutput(destRoot, managedExport) {
     const summary = { count: 0, unchanged: [], modified: [] };
     const candidates = managedExport.diagnostics.filter(item => item.reason === 'unrecorded-output-preserved');
     if (!candidates.length) return summary;
+    // A registered editable checkout's index is never read through Git; its
+    // unrecorded output stays preserved as unrecorded.
+    if (registeredRepositoryFor(destRoot)) return { ...summary, skipped: CONTROLLER_SOURCE_CODE };
     const git = args => { try { return runGitCommand(['-C', destRoot, ...args], { stdio: 'pipe' }); } catch (error) { return error; } };
     for (const item of candidates) {
         const relative = `${CANONICAL_SKILLS_DIR}/${item.name}`;
@@ -562,7 +601,10 @@ function reportExportDiagnostics(result) {
 
 // Composing a live external excludes policy requires explicit consent.
 function skillExclusions(options) {
-    return createSkillExclusionPlanner({ authorizeComposition: process.env.PLOINKY_SKILL_EXCLUDES_COMPOSE === '1', ...options });
+    // An export folder in a registered editable checkout gets no Git process:
+    // planning defers with the controller-path reason.
+    return createSkillExclusionPlanner({ authorizeComposition: process.env.PLOINKY_SKILL_EXCLUDES_COMPOSE === '1',
+        git: refuseRegisteredGitCwd(runExclusionGit), ...options });
 }
 
 const nonGitBlockWritten = managedExport => managedExport.exclusions?.mode === 'non-git' && managedExport.exclusions.status === 'published';

@@ -43,7 +43,7 @@ test('common origin readers consult registry before creating a Git process', t =
         b: 'https://github.com/example/registered.git', c: 'unregistered', sync: 1, async: 1 });
 });
 
-test('registered link identity is data-only and editable consumers receive a read-only bind', t => {
+test('registered link identity is data-only and the link keeps today\'s mount mode (D32)', t => {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'controller-link-')));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     fs.mkdirSync(path.join(root, '.ploinky/data'), { recursive: true });
@@ -53,11 +53,12 @@ test('registered link identity is data-only and editable consumers receive a rea
         name: 'Library', path: 'Library', origin, branch: 'main', management: 'controller',
         robotEditable: false, state: 'active'
     }] }));
-    const mounts = prepareLinkedRepositories({ 'link-install': [origin] }, { workspaceRoot: root,
-        create: false, writable: true, editableConsumer: true, execFile() { throw new Error('unexpected git'); } });
+    const options = { workspaceRoot: root, create: false, execFile() { throw new Error('unexpected git'); } };
+    const mounts = prepareLinkedRepositories({ 'link-install': [origin] }, { ...options, writable: true });
     assert.equal(mounts.length, 1);
-    assert.equal(mounts[0].readOnly, true);
+    assert.equal(mounts[0].readOnly, false);
     assert.equal(mounts[0].source, path.join(root, 'Library'));
+    assert.equal(prepareLinkedRepositories({ 'link-install': [origin] }, { ...options, writable: false })[0].readOnly, true);
 });
 
 test('workspace discovery skips Git for registered paths and still probes unregistered paths', t => {

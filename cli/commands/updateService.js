@@ -15,6 +15,7 @@ import {
     describeGitFailure,
     runGitWithoutCredentials,
 } from '../utils/git/gitExec.js';
+import { registeredRepositoryFor } from '../utils/editableRepos/registry.mjs';
 
 export const PLOINKY_BOX_MARKER_PATH = '/etc/ploinky-box';
 export const INTERACTIVE_PLOINKY_UPDATE_MESSAGE = [
@@ -59,6 +60,10 @@ export function checkGitUpstreamUpdate(repoPath, {
 } = {}) {
     if (!isGitRepo(repoPath)) {
         return { available: false, skipped: true, reason: 'not a git repository' };
+    }
+    // The update itself refuses a registered editable checkout; so does its probe.
+    if (registeredRepositoryFor(repoPath)) {
+        return { available: false, skipped: true, reason: 'editable-checkout-controller-path' };
     }
     const value = (args) => {
         const result = exec(repoPath, args, { env });

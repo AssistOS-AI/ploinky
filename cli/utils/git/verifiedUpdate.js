@@ -5,7 +5,7 @@ import path from 'node:path';
 import { createOperationRecord, sanitizeReason } from '../../commands/updateOutcome.js';
 import { DEFAULT_NETWORK_TIMEOUT_MS, describeGitFailure, runGit } from './gitExec.js';
 import { acquireCheckoutLock } from './checkoutLock.js';
-import { resolveRegisteredPath } from '../editableRepos/registry.mjs';
+import { registeredRepositoryFor } from '../editableRepos/registry.mjs';
 
 // One verified Git update contract for every `ploinky update` writer:
 // registered repositories, generic workspace repositories and both Ploinky
@@ -411,7 +411,8 @@ export function updateCheckoutFastForward({
         details: { ...details, ...extra },
     });
 
-    if (resolveRegisteredPath(repoPath)) return controllerPathRecord({ repoPath, phase, id: recordId, aliases, required, transactionId });
+    // Also a folder inside a registered checkout, or one whose `.git` leads into it.
+    if (registeredRepositoryFor(repoPath)) return controllerPathRecord({ repoPath, phase, id: recordId, aliases, required, transactionId });
     const identity = resolveCheckoutIdentity(repoPath, { exec, env });
     if (!identity.ok) return finish('skipped', identity.code, identity.reason);
     details.checkout = { path: identity.canonical, gitDir: identity.gitDir, commonDir: identity.commonDir };

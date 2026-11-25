@@ -42,12 +42,13 @@ export function workspaceRepositoryPath(name, { workspaceRoot, url = '', accept 
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name || '') || name === 'node_modules') return null;
     // A registered name is authoritative, even when its directory has another name,
     // and never falls through to a different directory or an origin alias.
-    const named = readEditableRegistry({ workspaceRoot }).find(entry => entry.name === name);
+    // Registry names are unique regardless of case, so `ROBO` is the entry `robo`.
+    const named = readEditableRegistry({ workspaceRoot }).find(entry => entry.name.toLowerCase() === name.toLowerCase());
     if (named) return accept(named.path) ? named.path : null;
     const candidate = path.join(workspaceRoot, name);
     const eligible = directory => {
         const registered = resolveRegisteredPath(directory, { workspaceRoot });
-        return !registered?.robotEditable || registered.name === name;
+        return !registered?.robotEditable || registered.name.toLowerCase() === name.toLowerCase();
     };
     if (eligible(candidate) && accept(candidate)) return candidate;
     const identity = repositoryIdentity(url);

@@ -128,7 +128,10 @@ test('the update command routes update repo <registered> and the unregistered ch
     `);
     assert.equal(value.afterRegistered, '', 'update repo <registered> created a Git process');
     assert.deepEqual(value.registered.records, [['registered-repository', 'robo', 'skipped', CODE]]);
+    // AC0a-6: an explicit named skip. `complete-with-skips` exits 0 only because
+    // the skip is a named record (decideUpdateStatus); it is never a bare success.
     assert.equal(value.registered.status, 'complete-with-skips');
+    assert.equal(value.registered.exitCode, 0);
     // Control: the unregistered checkout still reaches Git (the shim fails it).
     assert.ok(git.length >= 1, 'negative control: the unregistered checkout creates Git processes');
     assert.ok(git.every(line => line.includes(path.join(f.root, 'plain'))), git.join('\n'));
@@ -163,4 +166,64 @@ test('update (all repositories) routes every registered checkout to the controll
     const plain = value.find(([, id]) => id === 'plain');
     assert.ok(plain, 'the unregistered checkout has an update record');
     assert.notEqual(plain[3], CODE);
+});
+
+// M12: a discovered registered checkout takes the controller route
+// (`updateControllerRepository`), never the generic workspace route, even
+// though both end in the same skip record today. A loader hook substitutes a
+// spy for `cli/utils/repos.js` that re-exports the one real module instance.
+test('update (all repositories) sends a discovered registered checkout through updateControllerRepository only', t => {
+    const f = fixture(t);
+    // Agent repositories are registered operations; the generic loop only sees
+    // discovered checkouts that are not, such as this registered one.
+    fs.mkdirSync(path.join(f.root, 'group/nested/.git'), { recursive: true });
+    const registry = JSON.parse(fs.readFileSync(path.join(f.root, '.ploinky/data/editable-repos.json'), 'utf8'));
+    registry.entries.push({ name: 'nested', path: 'group/nested', origin: 'https://github.com/example/nested.git',
+        branch: 'main', management: 'controller', robotEditable: true, state: 'active' });
+    fs.writeFileSync(path.join(f.root, '.ploinky/data/editable-repos.json'), JSON.stringify(registry));
+    const realRepos = url('cli/utils/repos.js');
+    const spy = path.join(f.base, 'reposSpy.mjs');
+    fs.writeFileSync(spy, `
+        import fs from 'node:fs';
+        import * as real from ${JSON.stringify(`${realRepos}?real`)};
+        export * from ${JSON.stringify(`${realRepos}?real`)};
+        const log = (route, target) => fs.appendFileSync(process.env.ROUTE_LOG, JSON.stringify([route, String(target)]) + '\\n');
+        export function updateControllerRepository(target, options) { log('controller', target); return real.updateControllerRepository(target, options); }
+        export function updateWorkspaceRepository(target, options) { log('workspace', target); return real.updateWorkspaceRepository(target, options); }
+    `);
+    const hooks = path.join(f.base, 'reposSpyHooks.mjs');
+    fs.writeFileSync(hooks, `
+        export async function resolve(specifier, context, next) {
+            const resolved = await next(specifier, context);
+            if (resolved.url === ${JSON.stringify(realRepos)} && !String(context.parentURL || '').endsWith('reposSpy.mjs')) {
+                return { ...resolved, url: ${JSON.stringify(pathToFileURL(spy).href)} };
+            }
+            return resolved;
+        }
+    `);
+    const register = path.join(f.base, 'reposSpyRegister.mjs');
+    fs.writeFileSync(register, `import { register } from 'node:module'; register(${JSON.stringify(pathToFileURL(hooks).href)});\n`);
+    const routeLog = path.join(f.base, 'routes.log');
+    fs.writeFileSync(routeLog, '');
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+    const resultFile = path.join(f.base, 'result.json');
+    const result = spawnSync(process.execPath, ['--import', register, ...(!process.env.PLOINKY_AGENTLIB_DIR
+        ? ['--import', path.join(sourceRoot, 'tests/helpers/agentlibTestContract.mjs')] : []),
+    '--input-type=module', '-e', `
+        import fs from 'node:fs';
+        const { updateAllRepos } = await import(${JSON.stringify(url('cli/commands/repoAgentCommands.js'))});
+        const result = await updateAllRepos(undefined, { hostManagedSelfUpdate: true });
+        fs.writeFileSync(process.env.RESULT_FILE, JSON.stringify(result.records.filter(r => /repository$/u.test(r.phase)).map(r => [r.id, r.outcome, r.code])));
+    `], { cwd: f.root, encoding: 'utf8', env: { ...env, HOME: path.join(f.base, 'home'), ROUTE_LOG: routeLog, RESULT_FILE: resultFile,
+        PATH: `${f.shim}${path.delimiter}${process.env.PATH}`, GIT_SHIM_LOG: f.log, PLOINKY_WORKSPACE_ROOT: f.root,
+        GIT_CEILING_DIRECTORIES: f.base, GIT_TERMINAL_PROMPT: '0' } });
+    assert.equal(result.status, 0, `${result.stderr}\n${result.stdout}`);
+    const routes = fs.readFileSync(routeLog, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line));
+    const byTarget = new Map(routes.map(([route, target]) => [target, route]));
+    for (const [route, target] of routes) assert.equal(byTarget.get(target), route, 'one route per checkout');
+    assert.equal(routes.some(([route, target]) => route === 'workspace' && ['robo', 'Library', 'legacy', 'group'].some(name => target.startsWith(path.join(f.root, name)))), false, JSON.stringify(routes));
+    // The spy sees the controller route (it intercepts), and the mutation that
+    // forces the generic route would log `workspace` for this checkout.
+    assert.ok(routes.some(([route, target]) => route === 'controller' && target === path.join(f.root, 'group/nested')), JSON.stringify(routes));
+    assert.deepEqual(fs.readFileSync(f.log, 'utf8').split('\n').filter(line => line.includes(path.join(f.root, 'group'))), []);
 });

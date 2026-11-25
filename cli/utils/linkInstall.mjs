@@ -3,7 +3,8 @@ import { workspaceRepositories } from './repositorySource.mjs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { withGitCredentialEnv } from './git/gitCredentials.js';
-import { resolveRegisteredPath } from './editableRepos/registry.mjs';
+import { readEditableRegistry, registeredCheckoutContaining, registeredRepositoryFor, repositoryNeutralCwd,
+    resolveRegisteredPath } from './editableRepos/registry.mjs';
 import { readCheckoutHead } from './editableRepos/gitData.mjs';
 
 function repository(value) {
@@ -42,17 +43,26 @@ export function linkInstallDeclarations(manifest) {
 // clone and is checked, never applied, against an existing workspace checkout.
 // Without it no remote is queried and no branch is inspected.
 export function prepareLinkedRepositories(manifest, { workspaceRoot, create = true, writable = false,
-    execFile = execFileSync, branchPolicy = null, log = console.log, editableConsumer = false } = {}) {
+    execFile = execFileSync, branchPolicy = null, log = console.log } = {}) {
     const declarations = linkInstallDeclarations(manifest);
     if (!declarations.length) return [];
     const requestedBranch = branchPolicy?.branch || null;
     const strict = branchPolicy?.fallback === 'fail';
     const root = fs.realpathSync(workspaceRoot);
+    // ls-remote and clone take no repository, but Git still applies the config
+    // of a repository found from its cwd; never let that be a registered one.
     const git = args => execFile('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: 120000, env: withGitCredentialEnv({ ...process.env, GIT_TERMINAL_PROMPT: '0' }) });
+        timeout: 120000, env: withGitCredentialEnv({ ...process.env, GIT_TERMINAL_PROMPT: '0' }),
+        cwd: repositoryNeutralCwd({ workspaceRoot: root }) });
+    // One registry snapshot for this preparation pass; the next pass re-reads it.
+    const entries = readEditableRegistry({ workspaceRoot: root });
+    const registeredExact = directory => resolveRegisteredPath(directory, { workspaceRoot: root, entries });
+    const reachesRegistered = directory => registeredRepositoryFor(directory, { workspaceRoot: root, entries });
     const origin = directory => {
-        const registered = resolveRegisteredPath(directory, { workspaceRoot: root });
+        const registered = registeredExact(directory);
         if (registered) return repository(registered.origin).identity;
+        // A `.git` leading into a registered repository is not its own identity.
+        if (reachesRegistered(directory)) return null;
         // Never inherit the workspace's own origin for a non-repository directory.
         if (!fs.existsSync(path.join(directory, '.git'))) return null;
         try { return repository(String(git(['-C', directory, 'config', '--get', 'remote.origin.url'])).trim()).identity; }
@@ -60,7 +70,10 @@ export function prepareLinkedRepositories(manifest, { workspaceRoot, create = tr
     };
     const known = workspaceRepositories(root).map(entry => ({ directory: entry.directory, identity: origin(entry.directory) }));
     const checkedOutBranch = directory => {
-        if (resolveRegisteredPath(directory, { workspaceRoot: root })) {
+        if (reachesRegistered(directory)) {
+            if (!registeredExact(directory)) {
+                throw new Error(`link-install repository ${path.basename(directory)} leads into a registered checkout; its branch is never read through Git`);
+            }
             // Data-only read; an uninspectable HEAD is refused, never read through Git.
             try {
                 const head = readCheckoutHead(directory);
@@ -102,7 +115,7 @@ export function prepareLinkedRepositories(manifest, { workspaceRoot, create = tr
         if (!source) {
             source = path.join(root, repo.name);
             // A registered path belongs to the controller even while its checkout is absent.
-            if (resolveRegisteredPath(source, { workspaceRoot: root })) {
+            if (registeredCheckoutContaining(source, { workspaceRoot: root, entries })) {
                 throw new Error(`link-install repository ${repo.name} is a registered checkout and is missing or does not match; it is never cloned here`);
             }
             if (fs.existsSync(source) || fs.lstatSync(source, { throwIfNoEntry: false })) {
@@ -135,10 +148,8 @@ export function prepareLinkedRepositories(manifest, { workspaceRoot, create = tr
         }
         // The checkout keeps its workspace path in the agent runtime, matching
         // the same-path project grant of global and development agents.
-        // A consumer whose own source is an editable checkout never gets a writable
-        // link, whether or not the linked checkout is registered.
         return { name: repo.name, source, target: source,
-            link: `linked/${repo.name}`, readOnly: !writable || Boolean(editableConsumer) };
+            link: `linked/${repo.name}`, readOnly: !writable };
     });
 }
 

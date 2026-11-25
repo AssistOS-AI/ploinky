@@ -13,7 +13,8 @@ import { createOperationRecord } from '../commands/updateOutcome.js';
 import { controllerPathRecord, throwUnlessVerified, updateCheckoutFastForward } from './git/verifiedUpdate.js';
 import { assessGeneratedCheckoutState } from './git/generatedState.js';
 import { withGitCredentialEnv } from './git/gitCredentials.js';
-import { resolveRegisteredPath } from './editableRepos/registry.mjs';
+import { assertNotRegisteredSource, localRepositorySource, readEditableRegistry, registeredCheckoutContaining,
+    registeredRepositoryFor, repositoryNeutralCwd, resolveRegisteredPath } from './editableRepos/registry.mjs';
 import { readCheckoutHead } from './editableRepos/gitData.mjs';
 
 export const REPO_SOURCES_FILE = path.join(PLOINKY_DIR, 'repo_sources.json');
@@ -351,6 +352,7 @@ export function addRepo(name, url, branch = null, { stdio = 'inherit' } = {}) {
         return { status: 'exists', path: repoPath, branch: actualBranch };
     }
     if (!actualUrl) throw new Error(`Missing repository URL for '${name}'.`);
+    assertNotRegisteredSource(actualUrl, { label: `The source of repository '${name}'` });
     const args = ['clone'];
     if (actualBranch) args.push('--branch', actualBranch);
     args.push(actualUrl, repoPath);
@@ -505,6 +507,7 @@ function recloneEmptyManagedRepo(name, repoPath, url, { branch = null, stdio = '
     const reposRoot = path.dirname(repoPath);
     const safeName = String(name || 'repo').replace(/[^a-zA-Z0-9_.-]+/g, '-');
     const tempPath = path.join(reposRoot, `.${safeName}.clone-${process.pid}-${Date.now()}`);
+    assertNotRegisteredSource(url, { label: `The source of repository '${name}'` });
     const args = ['clone', '--quiet'];
     if (branch) args.push('--branch', branch);
     args.push(url, tempPath);
@@ -603,7 +606,7 @@ export function updateRegisteredRepository(name, {
     }
     // A registered checkout (including a legacy copy without `.git`) is routed
     // to the controller path before any repair, probe, lock or Git command.
-    if (resolveRegisteredPath(repoPath)) return controllerPathRecord({ repoPath, phase: 'registered-repository', id: name });
+    if (registeredRepositoryFor(repoPath)) return controllerPathRecord({ repoPath, phase: 'registered-repository', id: name });
     if (!isGitRepository(repoPath)) {
         return repairNonGitManagedRepo(name, repoPath, { localPath, stdio });
     }
@@ -652,16 +655,32 @@ export function findWorkspaceGitRepos(workspaceRoot) {
         'globalDeps',
     ]);
 
+    // The registry belongs to the workspace; a search root below it
+    // (`update <folder>`, the current directory) has none of its own. One
+    // snapshot serves this discovery pass and is re-read by the next one.
+    const registry = readEditableRegistry();
+    const controller = new Set();
+    const addController = (entry, location) => {
+        if (controller.has(entry.name)) return;
+        controller.add(entry.name);
+        repos.push({ name: entry.name, path: location, management: 'controller' });
+    };
+
     function visit(dir) {
-        // The registry belongs to the workspace; a search root below it
-        // (`update <folder>`, the current directory) has none of its own.
-        const registered = resolveRegisteredPath(dir);
-        if (registered) {
-            repos.push({ name: registered.name, path: dir, management: 'controller' });
+        // A folder inside a registered checkout (a search root such as
+        // `robo/agent`, possibly holding a planted gitfile) is that checkout.
+        const containing = registeredCheckoutContaining(dir, { entries: registry });
+        if (containing) {
+            addController(containing, resolveRegisteredPath(dir, { entries: registry }) ? dir : containing.path);
             return;
         }
+        // A `.git` here that leads into a registered repository is never
+        // probed; the folders below are still visited.
+        const hasGitEntry = fs.existsSync(path.join(dir, '.git'));
+        const redirected = hasGitEntry ? registeredRepositoryFor(dir, { entries: registry }) : null;
+        if (redirected) addController(redirected, redirected.path);
         let validCheckout = false;
-        if (fs.existsSync(path.join(dir, '.git'))) {
+        if (hasGitEntry && !redirected) {
             try {
                 const topLevel = execFileSync('git', ['-C', dir, 'rev-parse', '--show-toplevel'], {
                     encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000,
@@ -695,7 +714,7 @@ export function findWorkspaceGitRepos(workspaceRoot) {
 
 export function checkGitRemoteReachable(repoPath, { remote = 'origin' } = {}) {
     const remoteName = String(remote || 'origin').trim() || 'origin';
-    if (resolveRegisteredPath(repoPath)) return { reachable: false, skipped: true,
+    if (registeredRepositoryFor(repoPath)) return { reachable: false, skipped: true,
         reason: 'editable-checkout-controller-path', remote: remoteName };
     let remoteUrl = '';
 
@@ -757,7 +776,7 @@ export function updateWorkspaceRepository(repoPath, {
     assessGeneratedState = assessGeneratedCheckoutState,
     checkoutOptions = {},
 } = {}) {
-    if (resolveRegisteredPath(repoPath)) return controllerPathRecord({ repoPath, phase: 'workspace-repository', id, aliases });
+    if (registeredRepositoryFor(repoPath)) return controllerPathRecord({ repoPath, phase: 'workspace-repository', id, aliases });
     return updateCheckoutFastForward({
         ...checkoutOptions,
         repoPath,
@@ -862,11 +881,17 @@ export function resolveBranchForRepo(repoName, source, branchPolicy) {
 
 export function remoteBranchExists(repoPathOrUrl, branch) {
     if (!branch) return false;
-    if (path.isAbsolute(repoPathOrUrl) && resolveRegisteredPath(repoPathOrUrl)) return false;
     try {
-        const output = execFileSync('git', ['ls-remote', '--heads', repoPathOrUrl, `refs/heads/${branch}`], {
+        // A local source (absolute, relative or file://) that is or reaches a
+        // registered checkout is refused; a relative one is made absolute
+        // because the command may run from a neutral directory.
+        assertNotRegisteredSource(repoPathOrUrl);
+        const local = localRepositorySource(repoPathOrUrl);
+        const source = local && !/^[A-Za-z][A-Za-z0-9+.-]*:\/\//u.test(String(repoPathOrUrl).trim()) ? local : repoPathOrUrl;
+        const output = execFileSync('git', ['ls-remote', '--heads', source, `refs/heads/${branch}`], {
             stdio: ['ignore', 'pipe', 'pipe'],
             env: withGitCredentialEnv(),
+            cwd: repositoryNeutralCwd(),
         });
         return String(output).trim().length > 0;
     } catch (_) {
@@ -875,7 +900,7 @@ export function remoteBranchExists(repoPathOrUrl, branch) {
 }
 
 function repoIsDirty(repoPath) {
-    if (resolveRegisteredPath(repoPath)) throw new Error('editable-checkout-controller-path');
+    if (registeredRepositoryFor(repoPath)) throw new Error('editable-checkout-controller-path');
     try {
         const status = String(execFileSync('git', ['-C', repoPath, 'status', '--porcelain'], {
             stdio: ['ignore', 'pipe', 'pipe'],
@@ -896,6 +921,9 @@ function currentBranch(repoPath) {
             return head.symbolicRef ? head.symbolicRef.slice('refs/heads/'.length) : 'HEAD';
         } catch { return null; }
     }
+    // A folder inside a registered checkout, or one whose `.git` leads into
+    // it, is not the entry: its branch is unknown and Git is never asked.
+    if (registeredRepositoryFor(repoPath)) return null;
     try {
         return String(execFileSync('git', ['-C', repoPath, 'rev-parse', '--abbrev-ref', 'HEAD'], {
             stdio: ['ignore', 'pipe', 'pipe'],
@@ -936,6 +964,7 @@ export function ensureRepoInstalled(name, url, { branchPolicy, branch, stdio = '
 
     if (!actualUrl) throw new Error(`Missing repository URL for '${name}'.`);
 
+    assertNotRegisteredSource(actualUrl, { label: `The source of repository '${name}'` });
     let cloneBranch = resolvedBranch;
     if (cloneBranch && !remoteBranchExists(actualUrl, cloneBranch)) {
         if (branchPolicy?.fallback === 'fail') {
