@@ -28,6 +28,7 @@ const rawCommands = {
     client: ['methods', 'status', 'list', 'task', 'task-status'],
     logs: ['tail', 'last'],
     cache: ['purge-config', 'clear', 'hold', 'release'],
+    'editable-repo': ['verify-protected'],
     expose: [],
     var: [],
     vars: [],

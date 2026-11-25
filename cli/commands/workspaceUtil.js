@@ -46,7 +46,7 @@ import { retireNoWaitRunMarkers } from './noWaitMarkerLifecycle.js';
 import { acquireSettledWorkspaceMutationLease, inspectLiveNoWaitWorkers } from './noWaitRunSettlement.js';
 import { prepareDefaultBootRepositories } from './ploinkyboot.js';
 import { prepareManifestRepositories, resolveWorkspaceGraphSsoConfig } from '../utils/runtime/bootstrapManifest.js';
-import { buildLifecycleHookEnv, executeHostHook, markPreinstallRunInProcess, resetPreinstallRunInProcess, isInlineCommand } from '../utils/runtime/lifecycleHooks.js';
+import { assertHostHooksAllowed, buildLifecycleHookEnv, executeHostHook, markPreinstallRunInProcess, resetPreinstallRunInProcess, isInlineCommand } from '../utils/runtime/lifecycleHooks.js';
 import { getActiveProfile, getProfileConfig, resolveManifestRuntimeProfile } from '../utils/runtime/profileService.js';
 import { loadEnvFile } from '../utils/security/secretInjector.js';
 import { REPOS_SOURCE_ENV } from '../utils/reposSource.mjs';
@@ -3211,6 +3211,15 @@ async function startWorkspace(staticAgentArg, portArg, {
           const activeProfile = getActiveProfile();
           const profileConfig = getProfileConfig(`${resolved.repo}/${resolved.shortAgentName}`, activeProfile);
           if (profileConfig?.preinstall) {
+            // M0c: a hook from a robot-editable source is refused before the
+            // hook environment reads any secret.
+            assertHostHooksAllowed({
+              agentName: resolved.shortAgentName,
+              repoName: resolved.repo,
+              agentPath,
+              profileConfig,
+              hooks: ['preinstall'],
+            });
             console.log(`[start] Running preinstall hook for ${resolved.shortAgentName} (profile: ${activeProfile})...`);
             const hookValue = isInlineCommand(profileConfig.preinstall)
               ? profileConfig.preinstall

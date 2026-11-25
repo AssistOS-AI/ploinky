@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { execSync, spawnSync } from 'child_process';
 import { getRuntime } from '../../sandbox/docker/common.js';
-import { debugLog } from '../utils.js';
+import { debugLog, findAgent } from '../utils.js';
 import { getProfileConfig, getProfileEnvVars, getHookNames, getActiveProfile } from './profileService.js';
 import { validateSecrets, getSecrets, createEnvWithSecrets, formatMissingSecretsError } from '../security/secretInjector.js';
 import { buildEnvMap } from '../security/secretVars.js';
@@ -14,6 +14,7 @@ import {
     createAgentWorkDir
 } from '../workspaceStructure.js';
 import { PLOINKY_WORKSPACE_ROOT } from '../config.js';
+import { assertHostHookSource, EDITABLE_HOST_HOOK_CODE, hasEditableSources } from '../editableRepos/protectedSources.mjs';
 
 const HOST_AGENT_LIB_DIR = path.resolve(import.meta.dirname, '../../../Agent');
 
@@ -126,6 +127,33 @@ export function isInlineCommand(hookValue) {
 }
 
 
+
+const HOST_HOOK_FIELDS = ['preinstall', 'hosthook_aftercreation', 'hosthook_postinstall'];
+
+/**
+ * M0c: refuse, before any host hook of this agent runs or any secret is read for
+ * it, when the manifest it comes from is in a registered `robotEditable`
+ * checkout. `hooks` names the host hook fields about to run. The agent directory
+ * checked is both `agentPath` and the manifest directory the profile was read
+ * from, plus the script each hook names. Throws an error whose `code` is
+ * `EDITABLE_HOST_HOOK_CODE`; with no registry it only reads the absent registry file.
+ */
+export function assertHostHooksAllowed({ agentName, repoName, agentPath, profileConfig, hooks = HOST_HOOK_FIELDS }) {
+    const present = hooks.filter((hook) => profileConfig?.[hook]);
+    if (!present.length) return;
+    // Before any agent or repository resolution: with no robotEditable entry
+    // there is nothing to decide and nothing may be read.
+    if (!hasEditableSources()) return;
+    let manifestDir = null;
+    try {
+        manifestDir = path.dirname(findAgent(`${repoName}/${agentName}`).manifestPath);
+    } catch (_) { /* the hook's own directory is still checked */ }
+    for (const hook of present) {
+        const value = profileConfig[hook];
+        const script = hook === 'preinstall' && isInlineCommand(value) ? null : path.join(agentPath || '', value);
+        assertHostHookSource({ hook, agent: `${repoName}/${agentName}`, agentPath, manifestDir, script });
+    }
+}
 
 /**
  * Execute a hook script on the host.
@@ -328,6 +356,18 @@ export function runProfileLifecycle(agentName, profileName, options = {}) {
     // Get profile configuration
     const profileConfig = getProfileConfig(`${repoName}/${agentName}`, profileName) || {};
 
+    // M0c: refused before any secret is read for the hooks and before any runs.
+    try {
+        assertHostHooksAllowed({
+            agentName, repoName, agentPath, profileConfig,
+            hooks: skipContainer ? [] : ['hosthook_aftercreation', 'hosthook_postinstall'],
+        });
+    } catch (err) {
+        if (err?.code !== EDITABLE_HOST_HOOK_CODE) throw err;
+        errors.push(err.message);
+        return { success: false, steps, errors, code: err.code };
+    }
+
     const containerInfo = {
         containerName,
         containerId: containerName // We use container name as ID for simplicity
@@ -512,6 +552,9 @@ export function runPreContainerLifecycle(agentName, repoName, agentPath, profile
     // files, such as WebMeet's LiveKit configs.
     try {
         const profileConfig = getProfileConfig(`${repoName}/${agentName}`, profileName) || {};
+        // M0c: every host hook of this agent is refused up front, before the
+        // preinstall hook runs and before the container exists for the later ones.
+        assertHostHooksAllowed({ agentName, repoName, agentPath, profileConfig });
         if (profileConfig.preinstall) {
             if (hasPreinstallRunInProcess(agentName, repoName, profileName)) {
                 debugLog(`[lifecycle] Skipping preinstall [HOST] for ${agentName} (already run)`);
@@ -541,6 +584,9 @@ export function runPreContainerLifecycle(agentName, repoName, agentPath, profile
         }
     } catch (err) {
         errors.push(`preinstall hook error: ${err.message}`);
+        if (err?.code === EDITABLE_HOST_HOOK_CODE) {
+            return { success: false, errors, code: err.code };
+        }
     }
 
     return {
@@ -568,6 +614,15 @@ export function runPostStartLifecycle(containerName, agentName, profileName, opt
 
     // Get profile configuration
     const profileConfig = getProfileConfig(`${repoName}/${agentName}`, profileName) || {};
+
+    // M0c: refused before any secret is read for the hooks and before any runs.
+    try {
+        assertHostHooksAllowed({ agentName, repoName, agentPath, profileConfig, hooks: ['hosthook_postinstall'] });
+    } catch (err) {
+        if (err?.code !== EDITABLE_HOST_HOOK_CODE) throw err;
+        errors.push(err.message);
+        return { success: false, errors, code: err.code };
+    }
 
     // Validate secrets
     if (profileConfig.secrets && profileConfig.secrets.length > 0) {

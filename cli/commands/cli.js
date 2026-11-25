@@ -271,6 +271,8 @@ async function dispatchCommand(args, { agentLibBranchPolicy = null } = {}) {
             break;
         case 'cache':
             return (await import('./cacheCommands.js')).runCacheCommand(options);
+        case 'editable-repo':
+            return (await import('./editableRepoCommands.js')).runEditableRepoCommand(options);
         case 'var':
             if (isVarStdinRequest(options)) await handleVarStdinCommand(options[0]);
             else handleVarCommand(options);

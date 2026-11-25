@@ -11,6 +11,7 @@ import { buildEnvMap, getManifestEnvSpecs } from '../utils/security/secretVars.j
 import { findAgent } from '../utils/utils.js';
 import { parseManifestDependencyRef } from '../utils/workspaceDependencyGraph.js';
 import { resolveAgentDataPath } from '../utils/runtime/agentDataPathPolicy.js';
+import { assertHostHookSource, hasEditableSources } from '../utils/editableRepos/protectedSources.mjs';
 
 const PROVIDER_SCHEMA_VERSION = 1;
 const METADATA_DIR = 'config-providers';
@@ -304,6 +305,23 @@ export async function applyStartupConfigProviders({
     const applied = [];
     const warnings = [];
     const providerResults = [];
+    // M0c: `providesConfig.command` is a host command taken from the provider's
+    // manifest. Every provider is checked before the first one runs and before
+    // any secret is read, so a provider from a robot-editable source stops the
+    // whole pass with nothing executed.
+    if (hasEditableSources()) {
+        for (const provider of providers) {
+            // A malformed declaration is reported by the loop below, in its usual order.
+            let declared = null;
+            try { declared = normalizeProvidesConfig(provider.manifest || {}); } catch { continue; }
+            if (!declared) continue;
+            assertHostHookSource({
+                hook: 'providesConfig',
+                agent: providerAgentRef(provider),
+                agentPath: provider.agentPath,
+            });
+        }
+    }
     let currentSecrets = readSecretsFile();
 
     for (const provider of providers) {

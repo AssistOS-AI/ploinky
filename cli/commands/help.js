@@ -53,6 +53,7 @@ function mainHelpText(surface) {
   network status [--json]        Show managed network topology (status schema 3)
   network prune                  Remove unused workspace-owned managed networks
   cache purge-config|clear|hold|release  Configure host purges or operate the running Router cache
+  editable-repo verify-protected [--json]  Check protected sources against robot-editable registered checkouts
   vars                           List all variable names (no values)
   var <VAR> <value>              Set a variable value
   echo <VAR|$VAR>                Print the resolved value of a variable
@@ -142,6 +143,11 @@ function showDetailedHelp(topic, subtopic, subsubtopic, { surface = 'core' } = {
             description: 'Configure host purges, clear a published host or hold and release application page caching.',
             syntax: 'cache purge-config --host <host> --zone <id> --secret <publication/handle> | cache clear --host <host> | cache hold|release --agent <repo/agent>',
             notes: 'Store the purge token with var <publication/handle> --stdin. Give purge-config its handle. Clear, hold and release require the active Router.'
+        },
+        'editable-repo': {
+            description: 'Check that protected sources do not overlap robot-editable registered checkouts.',
+            syntax: 'editable-repo verify-protected [--json]',
+            notes: 'Lists the static agent repository, the SSO provider repository, the link-install checkouts they declare, every .ploinky/repos entry, achillesAgentLib and Ploinky, with the registry attributes each resolves to. Exits non-zero when a principal other than a link-install checkout resolves into a robotEditable entry. Host lifecycle hooks and SSO provider modules from a robotEditable source are refused.'
         },
         'var': {
             description: 'Set a workspace variable (stored encrypted in .ploinky/data/.secrets)',

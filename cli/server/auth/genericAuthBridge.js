@@ -14,6 +14,7 @@ import { createProviderConfigReader, tryLoadActiveSnapshot } from './providerCon
 import { createProviderConfigInputs } from './providerConfigInputs.js';
 import { validateCanonicalLoginOrigin } from './canonicalLoginOrigin.mjs';
 import { ssoProviderUnavailableError } from './ssoAdmission.js';
+import { assertSsoProviderSource } from '../../utils/editableRepos/protectedSources.mjs';
 
 /**
  * genericAuthBridge.js
@@ -67,7 +68,7 @@ function readConfigValue(names, fallback, inputs) {
     return '';
 }
 
-function resolveProviderAgentPath(providerAgentRef, snapshot) {
+export function resolveProviderAgentPath(providerAgentRef, snapshot) {
     // One provider manifest, under the active route's hostPath when the
     // generation routes the provider; no installed-repository scan. Only its
     // location is needed here; the config reader parses it.
@@ -91,6 +92,11 @@ async function loadProviderModule(providerAgentRef, { snapshot, modules } = {}) 
         throw new Error(`genericAuthBridge: could not locate provider agent '${providerAgentRef}'`);
     }
     const entryPath = path.join(agentDir, 'runtime', 'index.mjs');
+    // M0c: runs on every call, before the module cache and before anything is
+    // imported, so a provider that now resolves into a robot-editable checkout
+    // (directly, through a symlink, or by its module file alone) is never loaded
+    // or reused. The decision follows registry identity, not the provider's name.
+    assertSsoProviderSource({ provider: providerAgentRef, agentDir, entryPath });
     if (!fs.existsSync(entryPath)) {
         throw new Error(`genericAuthBridge: provider '${providerAgentRef}' missing runtime/index.mjs at ${entryPath}`);
     }
