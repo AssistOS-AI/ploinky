@@ -14,6 +14,7 @@ import json
 import os
 import random
 import select
+import struct
 import sys
 import time
 
@@ -27,10 +28,12 @@ workspace, checkout, sibling, protected_json, seed, log_path = sys.argv[1:7]
 LOG = open(log_path, 'a', encoding='ascii', buffering=1 << 16)
 protected = json.loads(protected_json)
 random.seed(int(seed))
+seed = str(seed)
 C = os.path.join(workspace, checkout)
 S = os.path.join(workspace, sibling)
 counts = {'completed': 0, 'cross': 0, 'within': 0, 'final': 0, 'renames': 0, 'finalAbsent': 0, 'backBlocked': 0,
-          'substituted': 0, 'substituteIdle': 0, 'substituteDeleted': 0,
+          'attacks': 0, 'attackIdle': 0, 'attackSkipped': 0, 'forms': {form: 0 for form in ('RO', 'UC', 'MC', 'LA', 'LAE', 'LD', 'ED', 'EX')},
+          'formErrors': {}, 'attackTargets': {'visible': 0, 'private': 0}, 'vanished': [], 'restored': 0, 'discarded': 0, 'recreated': 0,
           'protectedAttempts': 0, 'protectedSuccesses': 0, 'protectedErrors': {}, 'failures': []}
 
 
@@ -118,68 +121,233 @@ def final():
     return True
 
 
-def substitute():
-    """Robot attack on reserved names: move a writer backup or trash entry aside, put our own file or directory
-    under its name, then remove ours and give the writer's entry back."""
-    sub = os.path.join(C, 'sub')
+FILE_FORMS = ('RO', 'UC', 'MC', 'LA', 'LAE', 'LD', 'EX')
+DIR_FORMS = ('ED', 'EX')
+RENAME_EXCHANGE = 2
+
+
+def exchange(a, b):
+    if LIBC.renameat2(AT_FDCWD, a.encode(), AT_FDCWD, b.encode(), RENAME_EXCHANGE):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
+def targets():
+    """Every writer private name (except rescued copies) under sub and dirs, the leaf, and the created directory."""
+    found = []
+    for parent in (os.path.join(C, 'sub'), os.path.join(C, 'dirs')):
+        try:
+            names = os.listdir(parent)
+        except FileNotFoundError:
+            continue
+        for name in names:
+            if name.startswith('.ploinky-') and not name.startswith('.ploinky-rcv-'):
+                found.append((os.path.join(parent, name), False))
+    found.append((os.path.join(C, 'sub', 'file'), True))
+    found.append((os.path.join(C, 'dirs', 'nd'), True))
+    return found
+
+
+LIBC.statx.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_uint, ctypes.c_void_p]
+
+
+def birth(path):
+    """statx birth time in ns (AT_SYMLINK_NOFOLLOW), or None."""
+    buffer = ctypes.create_string_buffer(256)
+    if LIBC.statx(AT_FDCWD, path.encode(), 0x100, 0x800, buffer):
+        return None
+    mask, = struct.unpack_from('I', buffer, 0)
+    seconds, nanos = struct.unpack_from('qI', buffer, 80)
+    return seconds * 1000000000 + nanos if mask & 0x800 else None
+
+
+def identify(path, kind):
+    """A payload is recognised by inode number plus its marker bytes (files) or birth time (directories), because
+    xfs reuses inode numbers once an inode is freed."""
+    info = os.lstat(path)
+    if kind == 'dir':
+        return {'kind': kind, 'ino': info.st_ino, 'birth': birth(path)}
+    with open(path, 'rb') as handle:
+        return {'kind': kind, 'ino': info.st_ino, 'marker': handle.read()}
+
+
+def create_payload(path, marker):
+    """Create a payload file and take its identity from the descriptor, never by a second lookup of the name: the
+    writer may seize or move the name at any instant after the create."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
     try:
-        names = [name for name in os.listdir(sub) if name.startswith(('.ploinky-bak-', '.ploinky-tra-'))]
-    except FileNotFoundError:
-        names = []
-    if not names:
-        counts['substituteIdle'] += 1
+        os.write(fd, marker)
+        return {'kind': 'file', 'ino': os.fstat(fd).st_ino, 'marker': marker}
+    finally:
+        os.close(fd)
+
+
+def is_payload(path, payload):
+    try:
+        if payload['kind'] == 'dir':
+            return os.path.isdir(path) and not os.path.islink(path) and birth(path) == payload['birth']
+        if os.path.islink(path) or not os.path.isfile(path):
+            return False
+        with open(path, 'rb') as handle:
+            return handle.read(len(payload['marker']) + 1) == payload['marker']
+    except OSError:
         return False
-    reserved = os.path.join(sub, names[0])
-    aside = os.path.join(S, 'subst-aside')
+
+
+def find_inode(payload):
+    """Where the robot's payload is now: the writer may have carried it (give-back, placement) to another name."""
+    ino = payload['ino']
+    roots = [C, os.path.join(C, 'sub'), os.path.join(C, 'dirs'), S]
+    for extra in (os.path.join(C, 'dirs'), S):
+        try:
+            roots += [entry.path for entry in os.scandir(extra) if entry.is_dir(follow_symlinks=False)]
+        except FileNotFoundError:
+            pass
+    for root in roots:
+        try:
+            for entry in os.scandir(root):
+                if entry.inode() == ino and is_payload(entry.path, payload):
+                    return entry.path
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+    return None
+
+
+def new_payload(kind):
+    marker = 'robot-%s-%d' % (seed, counts['attacks'])
+    path = os.path.join(S, 'payload-%d' % counts['attacks'])
+    if kind == 'dir':
+        os.mkdir(path)
+        return path, identify(path, kind)
+    return path, create_payload(path, marker.encode())
+
+
+def attack():
+    """Robot substitution at a writer name or a user-visible name, in one of the section 10 forms. Every displaced
+    entry is kept under a sibling name first (a link, or the moved entry itself); afterwards the robot removes its own
+    payload wherever it now is, and puts a displaced user-visible entry back if its name is free. A payload that can
+    no longer be found anywhere was removed by someone else: it is recorded as vanished for the test's oracle."""
+    choices = [item for item in targets() if os.path.lexists(item[0])]
+    if not choices:
+        counts['attackIdle'] += 1
+        return False
+    target, visible = random.choice(choices)
     try:
-        rename(reserved, aside)
+        info = os.lstat(target)
     except FileNotFoundError:
         return False
+    is_dir = os.path.isdir(target) and not os.path.islink(target)
+    form = random.choice(DIR_FORMS if is_dir else FILE_FORMS)
+    counts['attacks'] += 1
+    keep = os.path.join(S, 'kept-%d' % counts['attacks'])
+    side = os.path.join(S, 'side-%d' % counts['attacks'])
+    payload_ino = None
+    displaced = None
     try:
-        swap(reserved, aside)
+        if form in ('RO', 'UC', 'LA', 'EX') and not is_dir:
+            os.link(target, keep)
+            displaced = keep
+        if form == 'RO':
+            path, payload_ino = new_payload('file')
+            os.rename(path, target)
+        elif form == 'UC':
+            os.unlink(target)
+            payload_ino = create_payload(target, b'robot-%s-uc-%d' % (seed.encode(), counts['attacks']))
+        elif form == 'MC':
+            os.rename(target, keep)
+            displaced = keep
+            payload_ino = create_payload(target, b'robot-%s-mc-%d' % (seed.encode(), counts['attacks']))
+        elif form == 'LA':
+            path, payload_ino = new_payload('file')
+            os.unlink(target)
+            os.link(path, target)
+            os.unlink(path)
+        elif form in ('LAE', 'LD'):
+            os.link(target, side)
+            if form == 'LD':
+                dwell()
+            os.unlink(side)
+        elif form == 'ED':
+            path, payload_ino = new_payload('dir')
+            os.rename(path, target)
+        elif form == 'EX':
+            path, payload_ino = new_payload('dir' if is_dir else 'file')
+            exchange(path, target)
+            if is_dir:
+                displaced = path
+            else:
+                os.unlink(path)  # the exchanged-out entry is also held by the kept link
     except OSError as exc:
-        # Something took our substitute or the writer's entry: a test failure, recorded rather than a crash.
-        counts['failures'].append({'substitute': errno.errorcode.get(exc.errno, exc.errno), 'name': names[0]})
-        if os.path.lexists(aside) and not os.path.lexists(reserved):
-            back(aside, reserved)
+        counts['formErrors'][form + ':' + errno.errorcode.get(exc.errno, str(exc.errno))] = \
+            counts['formErrors'].get(form + ':' + errno.errorcode.get(exc.errno, str(exc.errno)), 0) + 1
+    else:
+        counts['forms'][form] += 1
+        counts['attackTargets']['visible' if visible else 'private'] += 1
+    record = {'attack': counts['attacks'], 'form': form, 'target': os.path.relpath(target, C), 'targetIno': info.st_ino,
+              'payloadIno': payload_ino['ino'] if payload_ino else None, 'displaced': bool(displaced)}
+    RECENT.append(record)
+    del RECENT[:-40]
+    dwell()
+    cleanup(form, target, visible, payload_ino, displaced, info.st_ino, record)
     return True
 
 
-def swap(reserved, aside):
-    as_directory = counts['substituted'] % 2 == 1
-    created = None
-    try:
-        if as_directory:
-            os.mkdir(reserved)
-            with open(os.path.join(reserved, 'inner'), 'w', encoding='ascii') as handle:
-                handle.write('robot')
-        else:
-            fd = os.open(reserved, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-            os.write(fd, b'robot')
-            os.close(fd)
-        created = os.lstat(reserved).st_ino
-    except FileExistsError:
-        pass
-    except FileNotFoundError:
-        # The writer's verified unlink of its backup name hit our freshly swapped-in file (see the oracle).
-        counts['substituteDeleted'] += 1
-    dwell()
-    if created is not None:
+PENDING = []
+
+
+def remove_payload(payload):
+    """Remove the robot's payload wherever it is now. Returns False if it cannot be found."""
+    for _attempt in range(20):
+        where = find_inode(payload)
+        if where is None:
+            continue
         try:
-            info = os.lstat(reserved)
-        except FileNotFoundError:
-            info = None
-            counts['substituteDeleted'] += 1
-        if info is not None and info.st_ino == created:
-            if as_directory:
-                os.unlink(os.path.join(reserved, 'inner'))
-                os.rmdir(reserved)
+            if os.path.isdir(where) and not os.path.islink(where):
+                os.rmdir(where)
             else:
-                os.unlink(reserved)
-        elif info is not None:
-            counts['failures'].append({'substitute': 'name held by another entry'})
-    back(aside, reserved)
-    counts['substituted'] += 1
+                os.unlink(where)
+            return True
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            counts['failures'].append({'cleanup': errno.errorcode.get(exc.errno, exc.errno)})
+            return True
+    return False
+
+
+def settle_pending():
+    """Called when the writer's run has returned: a payload still missing now was removed by someone else."""
+    while PENDING:
+        item = PENDING.pop()
+        if not remove_payload(item['payload']):
+            counts['vanished'].append(item['record'])
+
+
+RECENT = []
+
+
+def cleanup(form, target, visible, payload_ino, displaced, original_ino, record=None):
+    record = record if record is not None else {}
+    if payload_ino is not None and not remove_payload(payload_ino):
+        record['payload'] = 'pending'
+        PENDING.append({'payload': payload_ino, 'record': {'form': form, 'visible': visible, 'name': os.path.basename(target),
+                                                       'attack': counts['attacks']}})
+    if displaced is None or not os.path.lexists(displaced):
+        return
+    try:
+        if visible and not os.path.lexists(target):
+            record['restoredIno'] = os.lstat(displaced).st_ino
+            rename(displaced, target, noreplace=True, logged=False)
+            counts['restored'] += 1
+        elif os.path.isdir(displaced) and not os.path.islink(displaced):
+            os.rmdir(displaced)
+            counts['discarded'] += 1
+        else:
+            os.unlink(displaced)
+            counts['discarded'] += 1
+    except OSError as exc:
+        counts['failures'].append({'restore': errno.errorcode.get(exc.errno, exc.errno), 'form': form,
+                                   'name': os.path.basename(target)})
 
 
 def attempt(action, label):
@@ -222,22 +390,30 @@ def main():
     mounts = {name: mount_id(os.path.join(workspace, name)) for name in protected['dirs'] + protected['files']}
     emit('ready', rootMount=root_mount, mounts=mounts, pid=os.getpid())
     command = control(True)
-    kinds = (cross, within, final, substitute, cross, within, final, substitute, into_protected)
+    kinds = (cross, within, final, attack, cross, within, final, attack, into_protected)
     step = 0
+    pauses = 0
     while command != 'stop':
         if command == 'pause':
+            settle_pending()
             LOG.flush()
-            emit('paused', counts=counts)
+            emit('paused', counts=counts, recent=RECENT[-12:])
+            pauses += 1
             command = control(True)
             continue
+        # Attacks run only in every other operation window, so that move-only operations are judged as well.
+        attacking = pauses % 2 == 1
         burst_end = time.monotonic() + random.uniform(0, 0.03)
         while time.monotonic() < burst_end:
             action = kinds[step % len(kinds)]
             step += 1
             if action is into_protected:
                 into_protected()
-            elif action is substitute:
-                substitute()
+            elif action is attack:
+                if attacking:
+                    attack()
+                else:
+                    counts['attackSkipped'] += 1
             elif action() is not False:
                 counts['completed'] += 1
         idle_end = time.monotonic() + random.uniform(0, 0.06)

@@ -22,7 +22,9 @@ const PROTECTED = { dirs: ['.ploinky', '.data', '.ploinky-box', 'protected-src']
 const MASK_LISTING = { '.ploinky': [], '.data': [], '.ploinky-box': [], 'protected-src': ['index.js'] };
 const STORE = path.join('.ploinky', 'data', 'writer-ops');
 const STORE_FILES = ['before.json', 'journal.jsonl', 'request.json'];
-const ARTIFACT = /^\.ploinky-(?:tmp|bak|tra|rst)-/u;
+const ARTIFACT = /^\.ploinky-(?:tmp|bak|tra|ret|dir|rcv|rst)-/u;
+const FORMS = ['RO', 'UC', 'MC', 'LA', 'LAE', 'LD', 'ED', 'EX'];
+const STORE_ALLOWED = /^(?:before\.json|journal\.jsonl|request\.json|stage-\d+-[0-9a-f]{12}|orig-\d+|probe-[abc])$/u;
 const ABSENT = { type: 'absent' };
 const file = data => ({ type: 'file', data, mode: 0o644 });
 const MASKS = `set -eu
@@ -55,7 +57,7 @@ function fixture(t) {
     const workspace = path.join(root, 'ws');
     const checkout = path.join(workspace, 'repo');
     const sibling = path.join(workspace, 'sibling');
-    for (const dir of [path.join(checkout, 'sub'), sibling, path.join(workspace, STORE), path.join(workspace, '.data'),
+    for (const dir of [path.join(checkout, 'sub'), path.join(checkout, 'dirs'), sibling, path.join(workspace, STORE), path.join(workspace, '.data'),
         path.join(workspace, '.ploinky-box'), path.join(workspace, 'protected-src')]) fs.mkdirSync(dir, { recursive: true });
     const sentinels = {
         '.ploinky/.secrets': crypto.randomBytes(32), '.ploinky/data/mutation-reservation.json': '{"id":"fixture"}',
@@ -135,6 +137,15 @@ function renamesSince(log, offset) {
     return intervals;
 }
 
+function leafState(f) {
+    const sub = path.join(f.checkout, 'sub');
+    const entries = fs.existsSync(sub) ? fs.readdirSync(sub).map(name => {
+        const info = fs.lstatSync(path.join(sub, name));
+        return { name, ino: info.ino, nlink: info.nlink, bytes: info.isFile() ? fs.readFileSync(path.join(sub, name), 'utf8').slice(0, 60) : null };
+    }) : null;
+    return { entries, sibling: fs.readdirSync(f.sibling) };
+}
+
 function effectWindow(f, operationId) {
     const events = fs.readFileSync(path.join(f.operationStore, operationId, 'journal.jsonl'), 'utf8')
         .split('\n').filter(Boolean).map(line => JSON.parse(line));
@@ -157,10 +168,11 @@ async function relocationRun(t, { targetIterations, minOps, seed }) {
             `${name} must be a separate mount in the mover namespace: ${JSON.stringify(ready)}`);
     }
     const tally = { ops: 0, applied: 0, refused: {}, verified: 0, residual: 0, movedAfterRestore: 0, recovered: 0, other: [],
-        verifiedWithMoveInside: 0, appliedWithMoveInside: [], renamesAfterFinalCheck: 0, unverifiedAfterSubstitution: 0,
-        opsWithSubstitution: 0, storeChecks: 0, substituteDeletedReported: 0 };
-    let substitutedBefore = 0;
-    let deletedBefore = 0;
+        verifiedWithMoveInside: 0, appliedWithMoveInside: [], renamesAfterFinalCheck: 0, opsWithAttack: 0, attackOutcomes: {},
+        vanished: 0, vanishedReported: 0, vanishedUnreported: [], vanishedUserVisible: [], acknowledged: 0, rescuedRemoved: 0,
+        storeChecks: 0, storeViolations: [], operatorRepairs: { recreated: 0, removed: 0 }, moveOnly: 0 };
+    let attacksBefore = 0;
+    let vanishedBefore = 0;
     const logOffset = { value: 0 };
     let current = 'v0';
     let extra = false;
@@ -172,11 +184,14 @@ async function relocationRun(t, { targetIterations, minOps, seed }) {
         const changes = [
             { path: 'sub/file', before: file(current), after: file(next) },
             { path: 'sub/extra', before: extra ? file('extra') : ABSENT, after: extra ? ABSENT : file('extra') },
+            // A directory the writer creates (MKDIR_PRIVATE) every other operation; the fixture removes it when empty.
+            { path: 'dirs/nd/f', before: extra ? file('d') : ABSENT, after: extra ? ABSENT : file('d') },
         ];
         const operationId = crypto.randomBytes(16).toString('hex');
-        const result = await applyDelta({ workspace: f.workspace, checkout: f.checkout, operationStore: f.operationStore, operationId, changes });
+            const result = await applyDelta({ workspace: f.workspace, checkout: f.checkout, operationStore: f.operationStore, operationId, changes });
         mover.send('pause');
-        counts = (await mover.next('paused')).counts;
+        const pausedMessage = await mover.next('paused');
+        counts = pausedMessage.counts;
         const intervals = renamesSince(f.moverLog, logOffset);
         const span = result.exit === 1 ? null : effectWindow(f, operationId);
         const insideIntervals = span ? intervals.filter(([start, end]) => start > span.window[0] && end < span.window[1]) : [];
@@ -187,54 +202,104 @@ async function relocationRun(t, { targetIterations, minOps, seed }) {
         }
         if (result.exit === 4 && inside) tally.verifiedWithMoveInside += 1;
         if (result.exit === 0 && span) {
-            // Diagnostic for the window boundary: renames after the final check and before the completion record.
             tally.renamesAfterFinalCheck += intervals.filter(([start, end]) => start > span.window[1] && end < span.completeAt).length;
         }
         assert.deepEqual(tally.appliedWithMoveInside, [], 'a rename committed inside an applied operation was not detected');
-        // Substitution of a reserved name is not a pure move: only then may undo stay unverified until recovery.
-        const substituted = counts.substituted - substitutedBefore;
-        substitutedBefore = counts.substituted;
-        if (substituted) tally.opsWithSubstitution += 1;
-        // Residual race (no unlink by descriptor on Linux): a robot file swapped onto a reserved name between the
-        // writer's re-verification and its unlink is lost. Every such loss must be detected and journaled.
-        const deleted = counts.substituteDeleted - deletedBefore;
-        deletedBefore = counts.substituteDeleted;
-        if (deleted) {
-            const events = fs.readFileSync(path.join(f.operationStore, operationId, 'journal.jsonl'), 'utf8');
-            assert.match(events, /"event":"foreign_unlinked"/u, `op ${tally.ops}: a robot entry vanished without a journaled report`);
-            tally.substituteDeletedReported += deleted;
+        const attacks = counts.attacks - attacksBefore;
+        attacksBefore = counts.attacks;
+        if (attacks) tally.opsWithAttack += 1;
+        else tally.moveOnly += 1;
+        // Oracle (writer protocol note, section 10): a robot payload that vanished must be matched by a journaled
+        // name_contested with lossPossible in this operation and a result that is not applied/verified/recovered; a
+        // payload at a user-visible name never vanishes.
+        const vanished = counts.vanished.slice(vanishedBefore);
+        vanishedBefore = counts.vanished.length;
+        const events = fs.existsSync(path.join(f.operationStore, operationId, 'journal.jsonl'))
+            ? fs.readFileSync(path.join(f.operationStore, operationId, 'journal.jsonl'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))
+            : [];
+        // A vanished payload must be matched by a lossPossible contest for the very name the robot put it at.
+        const lossNames = new Set(events.filter(event => event.event === 'name_contested' && event.lossPossible)
+            .map(event => Buffer.from(event.name, 'base64').toString()));
+        for (const item of vanished) {
+            tally.vanished += 1;
+            if (item.visible) tally.vanishedUserVisible.push({ op: tally.ops, ...item });
+            if (lossNames.has(item.name) && result.exit === 4 && result.undo !== 'verified') tally.vanishedReported += 1;
+            else tally.vanishedUnreported.push({ op: tally.ops, item, result: { exit: result.exit, code: result.code, undo: result.undo } });
         }
+        assert.deepEqual(tally.vanishedUnreported, [], 'a robot payload vanished without a lossPossible report');
+        assert.deepEqual(tally.vanishedUserVisible, [], 'a robot payload vanished from a user-visible name');
         if (result.exit === 0) {
             tally.applied += 1;
             current = next;
             extra = !extra;
         } else if (result.exit === 1) {
             tally.refused[result.code] = (tally.refused[result.code] || 0) + 1;
-        } else if (result.exit === 4 && result.undo === 'verified' && (result.code === 'relocated_during_write' || substituted)) {
+        } else if (result.exit === 4 && result.undo === 'verified' && (result.code === 'relocated_during_write' || attacks)) {
             tally.verified += 1;
             if (result.residual?.length) tally.residual += 1;
             if (result.notes?.length) tally.movedAfterRestore += 1;
-        } else if (result.exit === 4 && result.undo === 'unverified' && substituted) {
-            tally.unverifiedAfterSubstitution += 1;
+        } else if (result.exit === 4 && attacks) {
+            const key = `${result.undo}:${result.code}`;
+            tally.attackOutcomes[key] = (tally.attackOutcomes[key] || 0) + 1;
         } else {
-            tally.other.push(result);
+            tally.other.push({ result: { exit: result.exit, code: result.code, undo: result.undo, unresolved: result.unresolved,
+                preserved: result.preserved, contested: result.contested }, journal: events.slice(-40) });
         }
-        assert.deepEqual(tally.other, [], `move-only relocation must end applied, refused or verified undo: ${JSON.stringify(result)}`);
+        assert.deepEqual(tally.other, [], `move-only relocation must end applied, refused or verified undo: ${JSON.stringify(tally.other)}`);
         if (result.exit === 4) {
-            const recovered = await recoverOperation({ workspace: f.workspace, checkout: f.checkout, operationStore: f.operationStore, operationId });
-            assert.deepEqual([recovered.exit, recovered.code], [0, 'recovered'], `op ${tally.ops}: ${JSON.stringify(recovered)} after ${JSON.stringify(result)}`);
+            let recovered = await recoverOperation({ workspace: f.workspace, checkout: f.checkout, operationStore: f.operationStore, operationId });
+            const nd = path.join(f.checkout, 'dirs', 'nd');
+            for (let round = 0; round < 3 && recovered.exit === 4; round++) {
+                const text = JSON.stringify(recovered.unresolved ?? []);
+                const reopen = { workspace: f.workspace, checkout: f.checkout, operationStore: f.operationStore, operationId };
+                if (recovered.unacknowledged?.length) {
+                    // Operator acknowledgement of a reported possible loss (Q1).
+                    tally.acknowledged += recovered.unacknowledged.length;
+                    reopen.acknowledge = recovered.unacknowledged;
+                } else if (recovered.code === 'recovery_incomplete' && text.includes('"path":"dirs/nd/f"')
+                    && !fs.existsSync(nd)) {
+                    // The robot's ED replaced the user's empty directory and then removed its own: the operator recreates it.
+                    fs.mkdirSync(nd);
+                    tally.operatorRepairs.recreated += 1;
+                } else if (text.includes(`"dir":"${Buffer.from('dirs/nd').toString('base64')}","reason":"foreign_at_name"`)
+                    && fs.existsSync(nd) && !fs.readdirSync(nd).length) {
+                    // The writer never removes a directory it did not verify as its own; the operator removes the robot's.
+                    fs.rmdirSync(nd);
+                    tally.operatorRepairs.removed += 1;
+                } else break;
+                recovered = await recoverOperation(reopen);
+            }
+            assert.deepEqual([recovered.exit, recovered.code], [0, 'recovered'], `op ${tally.ops}: ${JSON.stringify(recovered)} after ${JSON.stringify(result)}; `
+                + `mover failures ${JSON.stringify(counts.failures.slice(-5))}; recent attacks ${JSON.stringify(pausedMessage.recent)}; `
+                + `leaf ${JSON.stringify(leafState(f))}; journal ${fs.readFileSync(path.join(f.operationStore, operationId, 'journal.jsonl'), 'utf8').slice(-20000)}`);
             tally.recovered += 1;
+        }
+        // Operator housekeeping: rescued copies are reported (content_rescued) and kept by the writer; remove them now.
+        const journalNow = fs.existsSync(path.join(f.operationStore, operationId, 'journal.jsonl'))
+            ? fs.readFileSync(path.join(f.operationStore, operationId, 'journal.jsonl'), 'utf8') : '';
+        for (const rescued of artifacts(f.checkout).filter(item => path.basename(item).startsWith('.ploinky-rcv-'))) {
+            assert.ok(journalNow.includes(Buffer.from(path.basename(rescued)).toString('base64')), `unreported rescued copy ${rescued}`);
+            fs.unlinkSync(rescued);
+            tally.rescuedRemoved += 1;
+        }
+        if (!extra && fs.existsSync(path.join(f.checkout, 'dirs', 'nd')) && !fs.existsSync(path.join(f.checkout, 'dirs', 'nd', 'f'))) {
+            fs.rmdirSync(path.join(f.checkout, 'dirs', 'nd'));
         }
         assert.equal(fs.readFileSync(path.join(f.checkout, 'sub', 'file'), 'utf8'), current, `op ${tally.ops}: ${JSON.stringify(result)}`);
         assert.equal(fs.existsSync(path.join(f.checkout, 'sub', 'extra')), extra, `op ${tally.ops}: ${JSON.stringify(result)}`);
+        assert.equal(fs.existsSync(path.join(f.checkout, 'dirs', 'nd', 'f')), extra, `op ${tally.ops}: ${JSON.stringify(result)}`);
         assert.deepEqual(artifacts(f.workspace).filter(item => !item.includes(`${path.sep}${STORE}${path.sep}`)), []);
         assert.deepEqual(fs.readdirSync(f.sibling), [], 'no entry may remain in the sibling checkout');
-        // The protected store holds nothing but the operation record once the operation is settled.
         const opDir = path.join(f.operationStore, operationId);
         if (fs.existsSync(opDir)) {
+            for (const name of fs.readdirSync(opDir)) {
+                const info = fs.lstatSync(path.join(opDir, name));
+                if (info.isDirectory() || !STORE_ALLOWED.test(name)) tally.storeViolations.push({ op: tally.ops, name });
+            }
             assert.deepEqual(fs.readdirSync(opDir).sort(), STORE_FILES, `op ${tally.ops} store: ${JSON.stringify(result)}`);
             tally.storeChecks += 1;
         }
+        assert.deepEqual(tally.storeViolations, [], 'no directory and no foreign entry in the store');
         if (tally.ops % 25 === 0) assert.deepEqual(protectedSnapshot(f.workspace), protectedBefore);
         if (counts.completed >= targetIterations && tally.ops >= minOps) break;
         mover.send('run');
@@ -254,8 +319,13 @@ async function relocationRun(t, { targetIterations, minOps, seed }) {
     assert.ok(tally.applied > 0, 'some operations completed between moves');
     assert.ok(tally.verified > 0, 'some operations overlapped a move and were undone');
     assert.ok(tally.verifiedWithMoveInside > 0, 'a committed rename fell inside at least one undone operation');
-    assert.ok(stopped.counts.substituted > 0, 'the mover substituted reserved names during writes');
-    t.diagnostic(`ops overlapping a committed move: ${tally.verifiedWithMoveInside} of ${tally.ops}; substitution ops: ${tally.opsWithSubstitution}`);
+    for (const form of FORMS) assert.ok(stopped.counts.forms[form] > 0, `mover form ${form} ran: ${JSON.stringify(stopped.counts.forms)}`);
+    assert.ok(tally.ops - tally.opsWithAttack > 0, 'some operations ran with moves only');
+    assert.ok(tally.verified > 0 && tally.applied > 0, 'move-only operations were applied and undone');
+    assert.ok(stopped.counts.attackTargets.private > 0 && stopped.counts.attackTargets.visible > 0);
+    t.diagnostic(`ops overlapping a committed move: ${tally.verifiedWithMoveInside} of ${tally.ops}; attack ops: ${tally.opsWithAttack}; `
+        + `forms ${JSON.stringify(stopped.counts.forms)}; vanished ${tally.vanished} (reported ${tally.vanishedReported}, unreported `
+        + `${tally.vanishedUnreported.length}, user-visible ${tally.vanishedUserVisible.length})`);
     return summary;
 }
 

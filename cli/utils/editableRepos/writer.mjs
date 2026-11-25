@@ -7,11 +7,15 @@ import { fileURLToPath } from 'node:url';
 // run in one fixed Linux helper that walks beneath the checkout root without
 // following symlinks, journals every step in the protected operation store,
 // watches the whole directory chain with inotify, and undoes the operation
-// when anything in that chain moves. The workspace and store are opened here,
-// before the helper starts; request data never selects a descriptor.
+// when anything in that chain moves. It removes only fresh private names it
+// moved an entry into and verified, and reports every possible loss
+// (`contested`, `rescued`, `unattributed`) and every foreign entry it left in
+// place (`preserved`). The workspace and store are opened here, before the
+// helper starts; request data never selects a descriptor.
 const HELPER = fileURLToPath(new URL('./writerLinux.py', import.meta.url));
 const PYTHON = '/usr/bin/python3';
 const OPERATION_ID = /^[a-f0-9]{32}$/u;
+const LOSS_ID = /^L[0-9]{1,9}$/u;
 const DIR_FLAGS = fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
 const HELPER_EXITS = new Set([0, 1, 4]);
 
@@ -53,9 +57,10 @@ function decodePaths(payload) {
     if (out.path !== undefined) out.path = decode(out.path);
     if (Array.isArray(out.paths)) out.paths = out.paths.map(decode);
     if (Array.isArray(out.deleted)) out.deleted = out.deleted.map(decode);
-    for (const key of ['inodes', 'unresolved', 'residual', 'notes']) {
+    for (const key of ['inodes', 'unresolved', 'residual', 'notes', 'contested', 'preserved', 'unattributed', 'rescued']) {
         if (Array.isArray(out[key])) out[key] = out[key].map(item => ({ ...item, path: decode(item.path) }));
     }
+    if (out.sticky && typeof out.sticky === 'object') out.sticky = decodePaths(out.sticky);
     return out;
 }
 
@@ -162,12 +167,20 @@ export async function applyDelta({ workspace, checkout, operationStore, operatio
  * Walks the checkout again from the workspace, restores unfinished paths from the
  * protected before-images and verifies them. Exit 0 recovered or already settled,
  * 1 unknown operation, 4 still recovery-required (state and journal retained).
+ * A possible loss (`contested` with lossPossible, `unattributed`, `rescued`) is
+ * sticky: every later recovery stays at exit 4 and lists its id in
+ * `unacknowledged` until an operator passes it in `acknowledge: ['L<n>', ...]`
+ * (journaled as loss_acknowledged). An unknown id is exit 4 `acknowledge_refused`.
  * The writer never creates or releases a reservation; the caller releases only
  * after exit 0.
  */
-export async function recoverOperation({ workspace, checkout, operationStore, operationId, stepBarrier }) {
+export async function recoverOperation({ workspace, checkout, operationStore, operationId, acknowledge, stepBarrier }) {
     assertLinux();
     checkOperationId(operationId);
     const request = { version: 2, operationId, kind: 'recover' };
+    if (acknowledge !== undefined) {
+        if (!Array.isArray(acknowledge) || acknowledge.length > 1000 || !acknowledge.every(id => LOSS_ID.test(id))) throw invalid();
+        request.acknowledge = [...acknowledge];
+    }
     return runHelper({ workspace, checkout, operationStore, request, stepBarrier });
 }
