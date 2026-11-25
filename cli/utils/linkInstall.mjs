@@ -3,9 +3,10 @@ import { workspaceRepositories } from './repositorySource.mjs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { withGitCredentialEnv } from './git/gitCredentials.js';
-import { readEditableRegistry, registeredCheckoutContaining, registeredRepositoryFor, repositoryNeutralCwd,
-    resolveRegisteredPath } from './editableRepos/registry.mjs';
-import { readCheckoutHead } from './editableRepos/gitData.mjs';
+import { readEditableRegistry, registeredCheckoutContaining, registeredRepositoryFor, registerLinkedEditableRepo,
+    repositoryNeutralCwd, resolveRegisteredPath, unregisterEditableRepo } from './editableRepos/registry.mjs';
+import { parseHead } from './editableRepos/gitData.mjs';
+import { publishNewCheckout } from './editableRepos/checkoutPublication.mjs';
 
 function repository(value) {
     if (typeof value !== 'string' || !value.trim()) throw new Error('link-install entries must be Git URLs');
@@ -49,12 +50,13 @@ export function prepareLinkedRepositories(manifest, { workspaceRoot, create = tr
     const requestedBranch = branchPolicy?.branch || null;
     const strict = branchPolicy?.fallback === 'fail';
     const root = fs.realpathSync(workspaceRoot);
+    const workspace = fs.lstatSync(root, { bigint: true });
     // ls-remote and clone take no repository, but Git still applies the config
     // of a repository found from its cwd; never let that be a registered one.
     const git = args => execFile('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
         timeout: 120000, env: withGitCredentialEnv({ ...process.env, GIT_TERMINAL_PROMPT: '0' }),
         cwd: repositoryNeutralCwd({ workspaceRoot: root }) });
-    // One registry snapshot for this preparation pass; the next pass re-reads it.
+    // Include checkouts registered in this pass before resolving the next one.
     const entries = readEditableRegistry({ workspaceRoot: root });
     const registeredExact = directory => resolveRegisteredPath(directory, { workspaceRoot: root, entries });
     const reachesRegistered = directory => registeredRepositoryFor(directory, { workspaceRoot: root, entries });
@@ -71,16 +73,7 @@ export function prepareLinkedRepositories(manifest, { workspaceRoot, create = tr
     const known = workspaceRepositories(root).map(entry => ({ directory: entry.directory, identity: origin(entry.directory) }));
     const checkedOutBranch = directory => {
         if (reachesRegistered(directory)) {
-            if (!registeredExact(directory)) {
-                throw new Error(`link-install repository ${path.basename(directory)} leads into a registered checkout; its branch is never read through Git`);
-            }
-            // Data-only read; an uninspectable HEAD is refused, never read through Git.
-            try {
-                const head = readCheckoutHead(directory);
-                return head.symbolicRef ? head.symbolicRef.slice('refs/heads/'.length) : null;
-            } catch (error) {
-                throw new Error(`link-install repository ${path.basename(directory)} has uninspectable Git metadata; its branch cannot be verified`, { cause: error });
-            }
+            throw new Error(`link-install repository ${path.basename(directory)} leads into a registered checkout; its branch is never read through Git`);
         }
         try { return String(git(['-C', directory, 'symbolic-ref', '--short', '-q', 'HEAD'])).trim() || null; }
         catch { return null; }
@@ -128,8 +121,26 @@ export function prepareLinkedRepositories(manifest, { workspaceRoot, create = tr
                 // A complete clone is published atomically. Existing checkouts are never fetched/reset.
                 git(['-c', 'core.hooksPath=/dev/null', 'clone', ...(cloneBranch ? ['--branch', cloneBranch] : []), '--', repo.url, temporary]);
                 if (origin(temporary) !== repo.identity) throw new Error('Cloned repository origin does not match');
-                if (fs.existsSync(source)) throw new Error('link-install destination appeared during clone');
-                fs.renameSync(temporary, source);
+                const { symbolicRef } = parseHead(fs.readFileSync(path.join(temporary, '.git/HEAD')));
+                if (!symbolicRef) throw new Error('Cloned repository has no branch');
+                const branch = symbolicRef.slice('refs/heads/'.length);
+                if (fs.lstatSync(source, { throwIfNoEntry: false })) {
+                    throw new Error('link-install destination appeared during clone');
+                }
+                const staged = fs.lstatSync(temporary, { bigint: true });
+                const newEntry = registerLinkedEditableRepo({ name: repo.name, path: source, origin: repo.url, branch },
+                    { workspaceRoot: root });
+                try {
+                    if (fs.lstatSync(source, { throwIfNoEntry: false })) throw new Error('link-install target appeared');
+                    publishNewCheckout(temporary, source, { staged, workspace });
+                } catch (error) {
+                    const remaining = fs.lstatSync(temporary, { bigint: true, throwIfNoEntry: false });
+                    if (remaining?.dev === staged.dev && remaining.ino === staged.ino) {
+                        unregisterEditableRepo(repo.name, { workspaceRoot: root });
+                    }
+                    throw error;
+                }
+                entries.push(newEntry);
             } catch {
                 throw new Error(`Could not clone link-install repository ${repo.name}; check Git access and the workspace destination`);
             } finally { fs.rmSync(temporary, { recursive: true, force: true }); }
@@ -139,11 +150,19 @@ export function prepareLinkedRepositories(manifest, { workspaceRoot, create = tr
             throw new Error(`link-install repository identity changed: ${repo.name}`);
         }
         if (requestedBranch && matches.length) {
-            // An adopted checkout belongs to the developer: report, never switch.
-            const branch = branchFor(repo, 'keeping the existing checkout');
-            const current = branch && checkedOutBranch(source);
-            if (branch && current !== branch) {
-                throw new Error(`link-install repository ${repo.name} is on '${current || 'detached HEAD'}', not requested branch '${branch}'; switch it yourself (Ploinky never modifies workspace checkouts)`);
+            const registered = registeredExact(source);
+            if (registered) {
+                // The registry pins the intended branch. Live HEAD drift is checked separately.
+                if (registered.branch !== requestedBranch) {
+                    throw new Error(`link-install repository ${repo.name} is registered on '${registered.branch}', not requested branch '${requestedBranch}'`);
+                }
+            } else {
+                // An adopted checkout belongs to the developer: report, never switch.
+                const branch = branchFor(repo, 'keeping the existing checkout');
+                const current = branch && checkedOutBranch(source);
+                if (branch && current !== branch) {
+                    throw new Error(`link-install repository ${repo.name} is on '${current || 'detached HEAD'}', not requested branch '${branch}'; switch it yourself (Ploinky never modifies workspace checkouts)`);
+                }
             }
         }
         // The checkout keeps its workspace path in the agent runtime, matching

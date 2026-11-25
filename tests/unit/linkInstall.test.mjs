@@ -22,6 +22,7 @@ function fixture(t) {
         if (args.includes('clone')) {
             fs.mkdirSync(path.join(args.at(-1), '.git'));
             fs.writeFileSync(path.join(args.at(-1), '.git/origin'), args.at(-2));
+            fs.writeFileSync(path.join(args.at(-1), '.git/HEAD'), 'ref: refs/heads/main\n');
             return '';
         }
         return fs.readFileSync(path.join(args[1], '.git/origin'), 'utf8');
@@ -101,25 +102,23 @@ test('a registered link-install checkout is never cloned over, even while it is 
     assert.deepEqual(fs.readdirSync(f.root).filter(name => name !== '.ploinky'), []);
 });
 
-test('a registered link-install branch comes from the data reader, never from Git', t => {
+test('a registered link-install branch comes from the registry without reading HEAD or running Git', t => {
     const f = fixture(t);
     const directory = f.repo('Library');
-    fs.writeFileSync(path.join(directory, '.git/HEAD'), 'ref: refs/heads/main\n');
+    fs.writeFileSync(path.join(directory, '.git/HEAD'), 'ref: refs/heads/other\n');
     register(f.root, 'Library', 'Library', url);
-    const calls = [];
-    const execFile = (command, args) => {
-        calls.push(args);
-        if (args.includes('ls-remote')) return 'abc\trefs/heads/main\n';
-        throw new Error('unexpected git');
-    };
-    const options = { ...f.options, execFile, writable: false };
-    const run = branch => prepareLinkedRepositories({ 'link-install': [url] }, { ...options, branchPolicy: { branch } });
-    if (process.platform === 'linux') {
-        assert.equal(run('main')[0].source, path.join(fs.realpathSync(f.root), 'Library'));
-        assert.throws(() => run('other'), /not requested branch 'other'|on 'main'/);
-    } else {
-        // No fd-relative metadata reads here: the branch is uninspectable and refused.
-        assert.throws(() => run('main'), /uninspectable Git metadata/);
+    const headReads = [];
+    for (const method of ['openSync', 'readFileSync']) {
+        const original = fs[method];
+        t.mock.method(fs, method, (file, ...args) => {
+            if (typeof file === 'string' && path.basename(file) === 'HEAD') headReads.push(file);
+            return original(file, ...args);
+        });
     }
-    assert.equal(calls.some(args => args.includes('config') || args.includes('symbolic-ref')), false);
+    const options = { ...f.options, writable: false };
+    const run = branch => prepareLinkedRepositories({ 'link-install': [url] }, { ...options, branchPolicy: { branch } });
+    assert.equal(run('main')[0].source, path.join(fs.realpathSync(f.root), 'Library'));
+    assert.throws(() => run('other'), /registered on 'main', not requested branch 'other'/);
+    assert.deepEqual(headReads, []);
+    assert.deepEqual(f.calls, []);
 });

@@ -336,20 +336,30 @@ export function refuseRegisteredGitCwd(run, options = {}) {
     };
 }
 
-// Called by the operator command while holding the workspace mutation lease.
-export function registerEditableRepo(entry, { workspaceRoot = PLOINKY_WORKSPACE_ROOT, trustedHosts = ['github.com'] } = {}) {
+export function validateEditableRepoRegistration(entry, {
+    workspaceRoot = PLOINKY_WORKSPACE_ROOT, trustedHosts = ['github.com'],
+} = {}) {
     const root = path.resolve(workspaceRoot);
+    const normalized = normalizeRegistration(entry, root);
+    let url;
+    try { url = new URL(normalized.origin); } catch { throw new Error('untrusted_origin'); }
+    if (url.protocol !== 'https:' || url.username || url.password || url.port || url.search || url.hash
+        || !trustedHosts.map(host => host.toLowerCase()).includes(url.hostname.toLowerCase())
+        || !/^\/[^/]+\/[^/]+$/u.test(url.pathname)) throw new Error('untrusted_origin');
+    return { normalized, entries: checkRegistrationConflict(normalized, root) };
+}
+
+function normalizeRegistration(entry, root) {
     const normalized = validateEntry(entry, root);
     if (!/^[A-Za-z0-9_][A-Za-z0-9_./-]*$/u.test(normalized.branch) || normalized.branch.includes('..')
         || normalized.branch.includes('//') || normalized.branch.endsWith('/') || normalized.branch.endsWith('.')
         || normalized.branch.split('/').some(part => part.startsWith('.') || part.endsWith('.lock'))) {
         throw new Error('invalid_editable_registry');
     }
-    let url;
-    try { url = new URL(normalized.origin); } catch { throw new Error('untrusted_origin'); }
-    if (url.protocol !== 'https:' || url.username || url.password || url.port || url.search || url.hash
-        || !trustedHosts.map(host => host.toLowerCase()).includes(url.hostname.toLowerCase())
-        || !/^\/[^/]+\/[^/]+$/u.test(url.pathname)) throw new Error('untrusted_origin');
+    return normalized;
+}
+
+function checkRegistrationConflict(normalized, root) {
     const entries = readEditableRegistry({ workspaceRoot: root });
     const lowerPath = normalized.path.toLowerCase();
     const projected = projectedPhysical(normalized.path).toLowerCase();
@@ -360,15 +370,54 @@ export function registerEditableRepo(entry, { workspaceRoot = PLOINKY_WORKSPACE_
         || projected.startsWith(`${projectedPhysical(item.path).toLowerCase()}${path.sep}`))) {
         throw new Error('editable_registry_conflict');
     }
-    const file = path.join(root, '.ploinky/data/editable-repos.json');
-    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    return entries;
+}
+
+function writeRegistry(entries, root) {
+    let directory = root;
+    for (const part of ['.ploinky', 'data']) {
+        directory = path.join(directory, part);
+        if (!fs.lstatSync(directory, { throwIfNoEntry: false })) fs.mkdirSync(directory, { mode: 0o700 });
+        if (!fs.lstatSync(directory).isDirectory()) throw new Error('invalid_editable_registry');
+    }
+    const file = path.join(directory, 'editable-repos.json');
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (stat && !stat.isFile()) throw new Error('invalid_editable_registry');
     const temporary = `${file}.${randomUUID()}.tmp`;
-    const stored = [...entries, normalized].map(item => ({ ...item, path: path.relative(root, item.path) }));
+    const stored = entries.map(item => ({ ...item, path: path.relative(root, item.path) }));
     try {
         const fd = fs.openSync(temporary, 'wx', 0o600);
         try { fs.writeFileSync(fd, `${JSON.stringify({ version: 1, entries: stored }, null, 2)}\n`); fs.fsyncSync(fd); }
         finally { fs.closeSync(fd); }
         fs.renameSync(temporary, file);
     } finally { fs.rmSync(temporary, { force: true }); }
+}
+
+// Registry mutations are called under the workspace mutation lease.
+export function registerEditableRepo(entry, { workspaceRoot = PLOINKY_WORKSPACE_ROOT, trustedHosts = ['github.com'] } = {}) {
+    const root = path.resolve(workspaceRoot);
+    const { normalized, entries } = validateEditableRepoRegistration(entry, { workspaceRoot: root, trustedHosts });
+    writeRegistry([...entries, normalized], root);
     return normalized;
+}
+
+// Link-install already validated the declaration for its own transport. The
+// registry establishes a no-Git boundary regardless of its fetch eligibility.
+export function registerLinkedEditableRepo(entry, { workspaceRoot }) {
+    const root = path.resolve(workspaceRoot);
+    const normalized = normalizeRegistration({ ...entry, management: 'controller', robotEditable: true,
+        state: 'active' }, root);
+    const entries = checkRegistrationConflict(normalized, root);
+    writeRegistry([...entries, normalized], root);
+    return normalized;
+}
+
+export function unregisterEditableRepo(name, { workspaceRoot = PLOINKY_WORKSPACE_ROOT } = {}) {
+    const root = path.resolve(workspaceRoot);
+    const entries = readEditableRegistry({ workspaceRoot: root });
+    const key = name.toLowerCase();
+    const entry = entries.find(item => item.name.toLowerCase() === key);
+    if (!entry) throw new Error('editable_repo_not_registered');
+    writeRegistry(entries.filter(item => item !== entry), root);
+    return entry;
 }

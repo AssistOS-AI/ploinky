@@ -7,8 +7,126 @@ import { findAgent } from '../utils/utils.js';
 import { resolveAgentRepositoryPath } from '../utils/agentRepositorySource.mjs';
 import { getConfigSnapshot } from '../utils/workspace.js';
 import { verifyProtectedSources } from '../utils/editableRepos/verifyProtected.mjs';
+import { assertCheckoutPath, cloneEditableCheckout } from '../utils/editableRepos/newCheckout.mjs';
+import { createPrivateStore } from '../utils/editableRepos/privateStore.mjs';
+import { createProjection } from '../utils/editableRepos/projection.mjs';
+import { readEditableRegistry, registerEditableRepo, unregisterEditableRepo,
+    validateEditableRepoRegistration } from '../utils/editableRepos/registry.mjs';
+import { resolveTrustedHosts, validateTrustedOrigin } from '../utils/editableRepos/trustedFetch.mjs';
+import { importVerifiedBundle } from '../utils/editableRepos/verifiedBundle.mjs';
+import { withHeldOrAcquiredWorkspaceMutationLease } from '../utils/runtime/maintenanceLocks.js';
 
 const USAGE = 'Usage: editable-repo verify-protected [--json]';
+const registrationUsage = '<name> [--path <dir>] --origin <url> --branch <branch>'
+    + ' [--sparse <dir>]… [--exclude <path>]… [--image-baked <glob>]…';
+const usages = {
+    register: registrationUsage,
+    clone: registrationUsage,
+    unregister: '<name>',
+    list: '[--json]',
+    'store-import': '<name> --expect <commit> [--bundle <file> | <file>]',
+};
+const registrationOptions = {
+    path: { type: 'string' }, origin: { type: 'string' }, branch: { type: 'string' },
+    sparse: { type: 'string', multiple: true }, exclude: { type: 'string', multiple: true },
+    'image-baked': { type: 'string', multiple: true },
+};
+
+function parseOperatorArgs(op, args) {
+    if (!Object.hasOwn(usages, op)) {
+        throw new Error([USAGE, ...Object.entries(usages).map(([name, usage]) =>
+            `       editable-repo ${name} ${usage}`)].join('\n'));
+    }
+    const usage = `Usage: editable-repo ${op} ${usages[op]}`;
+    const options = {
+        register: registrationOptions,
+        clone: registrationOptions,
+        list: { json: { type: 'boolean' } },
+        'store-import': { expect: { type: 'string' }, bundle: { type: 'string' } },
+    };
+    let parsed;
+    try {
+        parsed = parseArgs({ args, options: options[op] || {}, allowPositionals: op !== 'list', strict: true });
+    } catch { throw new Error(usage); }
+    const { positionals: [name, file], positionals, values } = parsed;
+    if (op === 'list') return parsed;
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/u.test(name || '') || positionals.length > (op === 'store-import' ? 2 : 1)
+        || (op === 'store-import' && (!values.expect || (values.bundle !== undefined && file !== undefined)))
+        || (options[op] === registrationOptions && (!values.origin || !values.branch))) {
+        throw new Error(usage);
+    }
+    return { name, file: values.bundle ?? file ?? '-', values };
+}
+
+function registrationEntry(name, values, workspaceRoot, trustedHosts) {
+    const checkout = values.path ?? name;
+    if (!checkout || /[\0\r\n]/u.test(checkout) || checkout.split(path.sep).includes('..')) {
+        throw new Error('invalid_editable_checkout_path');
+    }
+    const entry = {
+        name, path: path.resolve(workspaceRoot, checkout),
+        origin: validateTrustedOrigin(values.origin, trustedHosts), branch: values.branch,
+        sparse: values.sparse ?? null, excludes: values.exclude ?? [], imageBaked: values['image-baked'] ?? [],
+        management: 'controller', robotEditable: true, state: 'active',
+    };
+    const pathLists = [...(entry.sparse || []), ...entry.excludes, ...entry.imageBaked];
+    if (pathLists.some(value => !value || /[\0\r\n]/u.test(value))) throw new Error('invalid_projection_path');
+    createProjection(entry);
+    return entry;
+}
+
+async function runOperatorCommand(op, args, { workspaceRoot, write, testTransport }) {
+    const { name, file, values } = parseOperatorArgs(op, args);
+    const root = fs.realpathSync(workspaceRoot);
+    const options = { workspaceRoot: root };
+    if (op === 'list') {
+        const entries = readEditableRegistry(options);
+        if (values.json) write(`${JSON.stringify({ entries }, null, 2)}\n`);
+        else for (const entry of entries) write(`${entry.name}\t${entry.path}\t${entry.branch}\t${entry.state}\n`);
+        return 0;
+    }
+    if (root !== fs.realpathSync(PLOINKY_WORKSPACE_ROOT)) throw new Error('editable_repo_workspace_mismatch');
+    for (const directory of ['.ploinky', '.ploinky/data', '.ploinky/running']) {
+        assertCheckoutPath(root, path.join(root, directory));
+    }
+    return withHeldOrAcquiredWorkspaceMutationLease({ operation: `editable-repo-${op}` }, async () => {
+        if (op === 'unregister') {
+            unregisterEditableRepo(name, options);
+            write(`Unregistered ${name}\n`);
+        } else if (op === 'store-import') {
+            const existing = readEditableRegistry(options)
+                .find(entry => entry.name.toLowerCase() === name.toLowerCase());
+            const store = createPrivateStore(existing?.name ?? name, options);
+            await importVerifiedBundle(store, () => {
+                if (file === '-') return process.stdin;
+                if (!fs.statSync(file).isFile()) throw new Error('invalid_bundle_file');
+                return fs.createReadStream(file);
+            }, values.expect);
+            write(`Imported ${name} at ${values.expect}\n`);
+        } else {
+            const trustedHosts = await resolveTrustedHosts();
+            const registrationOptions = { ...options, trustedHosts };
+            const entry = registrationEntry(name, values, root, trustedHosts);
+            const validate = () => {
+                validateEditableRepoRegistration(entry, registrationOptions);
+                assertCheckoutPath(root, entry.path);
+            };
+            const register = () => registerEditableRepo(entry, registrationOptions);
+            validate();
+            if (op === 'clone') {
+                if (path.dirname(entry.path) !== root) throw new Error('invalid_editable_checkout_path');
+                const store = createPrivateStore(name, { ...options, testTransport });
+                const commit = await cloneEditableCheckout(store, entry, { trustedHosts, validate, register,
+                    unregister: () => unregisterEditableRepo(name, options) });
+                write(`Cloned ${name} at ${commit}\n`);
+            } else {
+                register();
+                write(`Registered ${name}\n`);
+            }
+        }
+        return 0;
+    });
+}
 
 function readManifest(directory) {
     try { return JSON.parse(fs.readFileSync(path.join(directory, 'manifest.json'), 'utf8')); }
@@ -74,9 +192,10 @@ export async function runEditableRepoCommand(args, {
     workspaceRoot = PLOINKY_WORKSPACE_ROOT,
     collect = collectProtectedFacts,
     write = text => process.stdout.write(text),
+    testTransport,
 } = {}) {
     const [op, ...rest] = args;
-    if (op !== 'verify-protected') throw new Error(USAGE);
+    if (op !== 'verify-protected') return runOperatorCommand(op, rest, { workspaceRoot, write, testTransport });
     let json;
     try {
         ({ values: { json } } = parseArgs({

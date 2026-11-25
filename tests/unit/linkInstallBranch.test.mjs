@@ -71,7 +71,7 @@ test('a missing repository is cloned at the requested branch when the remote has
     assert.equal(git(mount.source, 'rev-parse', '--abbrev-ref', 'HEAD'), 'feature');
     assert.equal(fs.readFileSync(path.join(mount.source, 'file.txt'), 'utf8'), 'feature\n');
     assert.equal(git(mount.source, 'config', '--get', 'remote.origin.url'), url);
-    assert.deepEqual(fs.readdirSync(w.workspace), ['Library']);
+    assert.deepEqual(fs.readdirSync(w.workspace).filter(name => name !== '.ploinky'), ['Library']);
 });
 
 test('fallback default clones the default branch and logs when the branch is absent on the remote', t => {
@@ -199,6 +199,9 @@ test('start preflight covers blocking and no-wait nodes, queries once and stops 
         preflight: manifests => { captured.push(...manifests); return []; },
     });
     assert.deepEqual(captured, [{}, manifest, manifest]);
+    // Fail policy aborts the start when the branch is absent from a remote needed for cloning.
+    assert.throws(() => preflightStartLinkedRepositories(admitted, { workspaceRoot: w.workspace,
+        branchPolicy: { ...policy, branch: 'nope', fallback: 'fail' } }), /Aborting \(--branch-fallback fail\)/);
     // Real preflight: the no-wait node's repository is cloned at the branch, queried once.
     const calls = [];
     const execFile = (command, args, opts) => { calls.push(args); return execFileSync(command, args, opts); };
@@ -207,15 +210,17 @@ test('start preflight covers blocking and no-wait nodes, queries once and stops 
     assert.equal(git(directory, 'rev-parse', '--abbrev-ref', 'HEAD'), 'feature');
     assert.equal(calls.filter(args => args.includes('ls-remote')).length, 1);
     assert.equal(calls.filter(args => args.includes('clone')).length, 1);
-    // A later mismatch on the same graph stops the start and leaves the checkout alone.
+    // The registry still pins feature after a worktree branch switch.
     git(directory, 'checkout', 'main');
     const before = w.snapshot(directory);
-    assert.throws(() => preflightStartLinkedRepositories(admitted, { workspaceRoot: w.workspace, branchPolicy: policy }),
-        /is on 'main', not requested branch 'feature'/);
+    const registeredOptions = { workspaceRoot: w.workspace, branchPolicy: policy, execFile };
+    const priorCalls = calls.length;
+    assert.equal(preflightStartLinkedRepositories(admitted, registeredOptions)[0].source, directory);
+    assert.throws(() => preflightStartLinkedRepositories(admitted, {
+        ...registeredOptions, branchPolicy: { ...policy, branch: 'main' },
+    }), /registered on 'feature', not requested branch 'main'/);
+    assert.equal(calls.length, priorCalls);
     assert.deepEqual(w.snapshot(directory), before);
-    // Fail policy aborts the start when the branch is absent.
-    assert.throws(() => preflightStartLinkedRepositories(admitted, { workspaceRoot: w.workspace,
-        branchPolicy: { ...policy, branch: 'nope', fallback: 'fail' } }), /Aborting \(--branch-fallback fail\)/);
     // Without --branch the preflight does nothing.
     assert.deepEqual(preflightStartLinkedRepositories(admitted, { workspaceRoot: w.workspace, branchPolicy: null, execFile }), []);
     assert.deepEqual(preflightLinkedRepositories([manifest], { workspaceRoot: w.workspace }), []);
