@@ -79,11 +79,27 @@ function isMarkerDirectory(directory, fsApi) {
 // the file cannot be read or is not the registry shape.
 function readRegisteredPaths(outer, fsApi) {
     const file = path.join(outer, EDITABLE_REGISTRY_RELATIVE_PATH);
+    // Only a regular file is read. A symlink, FIFO or device (which a robot
+    // that can write the outer workspace's subtree could plant, or which could
+    // block this read forever) is an unreadable registry, not an absent one.
     let text;
     try {
-        text = fsApi.readFileSync(file, 'utf8');
+        let stat;
+        try {
+            stat = fsApi.lstatSync(file);
+        } catch (error) {
+            if (error?.code === 'ENOENT') return null;
+            throw error;
+        }
+        if (!stat.isFile()) throw Object.assign(new Error('not a regular file'), { code: 'ENOTREGULAR' });
+        const fd = fsApi.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW);
+        try {
+            if (!fsApi.fstatSync(fd).isFile()) throw Object.assign(new Error('not a regular file'), { code: 'ENOTREGULAR' });
+            text = fsApi.readFileSync(fd, 'utf8');
+        } finally {
+            fsApi.closeSync(fd);
+        }
     } catch (error) {
-        if (error?.code === 'ENOENT') return null;
         throw new Error(`cannot read ${file} (${error?.code || error?.message})`);
     }
     let parsed;
@@ -135,6 +151,12 @@ export function assertNotInsideOuterEditableCheckout(workspaceRoot, { fsApi = fs
         if (isMarkerDirectory(directory, markerFs)) outers.push(directory);
     }
     if (!outers.length) return workspaceRoot;
+    // Farthest first. A registry nearer to the root may lie inside a checkout
+    // that the robot controls, so no registry is read before every farther one
+    // has been checked: the first match, or unreadable registry, ends the walk
+    // and names the outermost workspace, never a robot-planted one.
+    const depth = (value) => value.split(path.sep).length;
+    outers.sort((left, right) => depth(left) - depth(right));
 
     const identities = new Set([...lexicalChain, ...realChain].map((value) => identityOf(value, fsApi)).filter(Boolean));
     for (const outer of outers) {

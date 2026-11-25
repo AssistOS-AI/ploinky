@@ -296,3 +296,72 @@ test('the master key and git credential roots refuse the same planted workspace'
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, CONFLICT_CODE);
 });
+
+// The guard runs in a child with a timeout, so a registry that blocks a read
+// fails the test instead of hanging the run.
+function guardInChild(cwd) {
+    const identityUrl = pathToFileURL(path.join(repositoryRoot, 'ploinky-box/identity.mjs')).href;
+    const script = [
+        `import { resolveWorkspaceIdentity } from ${JSON.stringify(identityUrl)};`,
+        'try { process.stdout.write(JSON.stringify({ root: resolveWorkspaceIdentity({ env: {}, cwd: () => process.cwd() }).workspaceRoot })); }',
+        'catch (error) { process.stdout.write(JSON.stringify({ code: error.code, message: error.message,',
+        '  outer: error.cause?.outerWorkspace, checkout: error.cause?.checkout })); }',
+    ].join('\n');
+    const childEnv = { ...process.env };
+    delete childEnv.PLOINKY_WORKSPACE_ROOT;
+    const started = Date.now();
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+        cwd,
+        env: childEnv,
+        encoding: 'utf8',
+        timeout: 10000,
+    });
+    assert.equal(result.error, undefined, `the guard did not return promptly: ${result.error?.message}`);
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(Date.now() - started < 8000);
+    return JSON.parse(result.stdout);
+}
+
+function plantInnerRegistry(robo, content) {
+    fs.mkdirSync(path.join(robo, '.ploinky', 'data'), { recursive: true });
+    fs.mkdirSync(path.join(robo, 'sub', '.ploinky'), { recursive: true });
+    const file = path.join(robo, '.ploinky', 'data', 'editable-repos.json');
+    if (content === undefined) {
+        assert.equal(spawnSync('mkfifo', [file]).status, 0);
+    } else {
+        fs.writeFileSync(file, content);
+    }
+}
+
+test('a registry the robot plants inside the checkout is never read before the trusted outer one', (t) => {
+    const cases = [
+        ['malformed JSON', '{bad'],
+        ['a valid registry naming a decoy checkout', JSON.stringify({ version: 1, entries: [{ path: 'sub' }] })],
+        ['a FIFO in place of the registry', undefined],
+    ];
+    for (const [label, content] of cases) {
+        const { ws, robo, sub } = plantedFixture(t);
+        plantInnerRegistry(robo, content);
+        const outcome = guardInChild(sub);
+        assert.equal(outcome.code, CONFLICT_CODE, label);
+        assert.equal(outcome.outer, ws, label);
+        assert.equal(outcome.checkout, robo, label);
+        assert.ok(outcome.message.includes(ws) && outcome.message.includes(robo), label);
+        assert.ok(!outcome.message.includes('cannot be validated'), label);
+    }
+});
+
+test('a symlink, FIFO or directory in place of the outer registry is unreadable, not absent', (t) => {
+    for (const make of [
+        (file, ws) => { fs.rmSync(file); fs.symlinkSync(path.join(ws, 'real.json'), file); },
+        (file) => { fs.rmSync(file); assert.equal(spawnSync('mkfifo', [file]).status, 0); },
+    ]) {
+        const { ws, sub } = plantedFixture(t);
+        fs.writeFileSync(path.join(ws, 'real.json'), JSON.stringify({ version: 1, entries: [registryEntry('robo', 'robo')] }));
+        make(path.join(ws, '.ploinky', 'data', 'editable-repos.json'), ws);
+        const outcome = guardInChild(sub);
+        assert.equal(outcome.code, CONFLICT_CODE);
+        assert.equal(outcome.outer, ws);
+        assert.ok(outcome.message.includes('cannot be validated'), outcome.message);
+    }
+});
