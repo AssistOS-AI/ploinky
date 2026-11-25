@@ -56,8 +56,8 @@ export class McpPolicySetCommand extends McpPolicyCommand {
                 return state;
             });
             return this._ok(200, { agent, tool, access }, { agent, tool, access });
-        } catch {
-            return this._fail(500, 'POLICY_PERSISTENCE_ERROR', 'Failed to persist policy.', { agent, tool });
+        } catch (error) {
+            return this._persistenceFailure(error, { agent, tool });
         }
     }
 }

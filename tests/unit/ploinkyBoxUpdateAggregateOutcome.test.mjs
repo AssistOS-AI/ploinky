@@ -7,13 +7,15 @@ import test from 'node:test';
 import { runOuterCli } from '../../ploinky-box/bin/ploinky-box.mjs';
 import { BOX_LABELS } from '../../ploinky-box/constants.mjs';
 import { buildWorkspaceIdentity } from '../../ploinky-box/identity.mjs';
-import { createBoxSupervisor } from '../../ploinky-box/supervisor.mjs';
+import { createBoxSupervisor as createSupervisor } from '../../ploinky-box/supervisor.mjs';
 import {
     agentLibFixture,
     agentLibFixtureLabels,
     agentLibFixtureMounts,
 } from '../helpers/agentlibFixture.mjs';
-import { PERMISSIVE_HOST_STATE_GUARD } from '../helpers/hostStateFixture.mjs';
+import { withFakeBoxReservation, PERMISSIVE_HOST_STATE_GUARD } from '../helpers/hostStateFixture.mjs';
+
+const createBoxSupervisor = withFakeBoxReservation(createSupervisor);
 
 // Imports only modules that exist before and after the structured-outcome
 // change, and writes the report envelope inline, so it demonstrates on the

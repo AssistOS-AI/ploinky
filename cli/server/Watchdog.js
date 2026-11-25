@@ -8,9 +8,11 @@ import { createContainerMonitor, startContainerMonitor, stopContainerMonitor, cl
 import { appendLog } from './utils/logger.js';
 import { LOGS_DIR, PLOINKY_DIR } from '../utils/config.js';
 import { inspectWorkspaceStartLock } from '../utils/runtime/maintenanceLocks.js';
+import { assertMutationAdmitted } from '../utils/runtime/mutationAdmission.mjs';
 import { parseRouterPort } from '../sandbox/routerPort.js';
 import { isInsideBox } from '../../ploinky-box/lib/boxMarker.mjs';
 import { createRouterSupervisorId, routerSupervisorEnvironment } from './routerSupervisorIdentity.js';
+import { takeRouterBootstrapAuthority } from './routerPolicyBootstrap.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -98,6 +100,7 @@ function createInitialState() {
         containerMonitor: null,
         pendingHealthCheckRestart: false, // True when Watchdog initiated a restart via health check
         healthCheckWorkspaceStartDeferred: false,
+        restartReservationDeferred: false,
     };
 }
 
@@ -390,6 +393,7 @@ async function runHealthCheckTick({
     if (state.healthCheckFailures < CONFIG.HEALTH_CHECK_FAILURES_THRESHOLD) {
         return;
     }
+    if (routerRestartReserved()) return;
 
     state.pendingHealthCheckRestart = true;
     log('error', 'health_check_threshold_exceeded', {
@@ -452,8 +456,28 @@ function clearTestLogs() {
     testLogBuffer.length = 0;
 }
 
+function routerRestartReserved() {
+    try {
+        assertMutationAdmitted({ operation: 'watchdog-router-restart', callerClass: 'watchdog' });
+        state.restartReservationDeferred = false;
+        return false;
+    } catch (error) {
+        if (!['PLOINKY_WORKSPACE_MUTATION_RESERVED', 'PLOINKY_ADMISSION_LOCK_TIMEOUT'].includes(error?.code)) throw error;
+        if (!state.restartReservationDeferred) {
+            log('info', 'router_restart_deferred_reservation', { code: error.code, reason: error.reason });
+            state.restartReservationDeferred = true;
+        }
+        return true;
+    }
+}
+
 // Spawn the server process
-function spawnServer() {
+function spawnServer({ initial = false } = {}) {
+    if (state.isShuttingDown) return;
+    if (!initial && routerRestartReserved()) {
+        setTimeout(spawnServer, CONFIG.INITIAL_BACKOFF_MS);
+        return;
+    }
     if (state.circuitBreakerTripped) {
         log('fatal', 'spawn_blocked_circuit_breaker', {
             message: 'Circuit breaker is tripped. Manual intervention required.'
@@ -482,6 +506,7 @@ function spawnServer() {
         MANAGED_BY_PROCESS_MANAGER: 'true',
         PORT: String(CONFIG.PORT),
     };
+    takeRouterBootstrapAuthority();
     
     const nodeExecutable = getRouterNodeExecutable();
     const child = spawn(nodeExecutable, [CONFIG.SERVER_SCRIPT], {
@@ -768,7 +793,7 @@ function main() {
     
     // Start the server and monitoring
     ensureContainerMonitor();
-    spawnServer();
+    spawnServer({ initial: true });
     startContainerMonitor(state.containerMonitor);
 
     safeConsole('log', '\n========================================');

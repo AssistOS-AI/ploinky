@@ -37,7 +37,7 @@ import {
     waitForReadyLine,
 } from '../../ploinky-box/lifecycle/container.mjs';
 import { reconcileBoxContainer } from '../../ploinky-box/lifecycle/transactions.mjs';
-import { createBoxSupervisor } from '../../ploinky-box/supervisor.mjs';
+import { createBoxSupervisor as createSupervisor } from '../../ploinky-box/supervisor.mjs';
 import { assertExistingImageDependencies, DEPENDENCY_MARKER_NAME } from '../../ploinky-box/entrypoint/install-dependencies.mjs';
 import { hardwareStorePaths, initializeStore, readStoreSnapshot, setAgentLimits, assertGateOffStoreEmpty } from '../../cli/sandbox/hardwareLimits/store.mjs';
 import {
@@ -47,7 +47,9 @@ import {
     agentLibFixtureLabels,
     agentLibFixtureMounts,
 } from '../helpers/agentlibFixture.mjs';
-import { hostStateFixtureMounts, PERMISSIVE_HOST_STATE_GUARD, quiescentEngine } from '../helpers/hostStateFixture.mjs';
+import { withFakeBoxReservation, hostStateFixtureMounts, PERMISSIVE_HOST_STATE_GUARD, quiescentEngine } from '../helpers/hostStateFixture.mjs';
+
+const createBoxSupervisor = withFakeBoxReservation(createSupervisor);
 
 const DATA_FINGERPRINTS = Object.freeze({
     dependencies: 'd'.repeat(64),

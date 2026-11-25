@@ -58,15 +58,15 @@ test('openSessionStore is the first statement of the public listen callback and 
         'authService.openSessionStore()',
         "appendLog('sso_session_store_opened'",
         'catch (error) {',
-        'cloudflaredRouterIntegration.markPublicListenerReady();',
+        'cloudflaredRouterIntegration.markPublicListenerReady({ bootstrapAuthority })',
     ]);
-    const guarded = sliceBetween(callback, 'try {', 'cloudflaredRouterIntegration.markPublicListenerReady();');
+    const guarded = sliceBetween(callback, 'try {', 'cloudflaredRouterIntegration.markPublicListenerReady({ bootstrapAuthority })');
     assert.match(guarded, /sso_session_store_open_error/, 'an unexpected failure is logged, not rethrown');
     assert.doesNotMatch(guarded, /\bthrow\b/);
 });
 
 test('the opt-out branch discards the persisted file and never configures persistence', () => {
-    const callback = sliceBetween(routerSource, "server.listen(port, '0.0.0.0', () => {", 'cloudflaredRouterIntegration.markPublicListenerReady();');
+    const callback = sliceBetween(routerSource, "server.listen(port, '0.0.0.0', () => {", 'cloudflaredRouterIntegration.markPublicListenerReady({ bootstrapAuthority })');
     const elseBranch = callback.slice(callback.indexOf('} else {'));
     assert.match(elseBranch, /discardPersistedSessions\(\{ directory: ssoSessionDirectory, log: appendLog \}\)/);
     assert.doesNotMatch(elseBranch, /openSessionStore/);

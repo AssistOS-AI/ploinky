@@ -1,3 +1,5 @@
+import { routerMutationRefusal } from '../../workspaceMutationDispatch.mjs';
+
 export class PolicyCommand {
     constructor(deps = {}) {
         this._deps = deps;
@@ -21,6 +23,12 @@ export class PolicyCommand {
 
     _fail(status, code, message, audit) {
         return { ok: false, status, error: { code, message }, audit };
+    }
+
+    _persistenceFailure(error, audit) {
+        const refusal = routerMutationRefusal(error);
+        if (refusal) return this._fail(refusal.status, refusal.code, refusal.message, audit);
+        return this._fail(500, 'POLICY_PERSISTENCE_ERROR', 'Failed to persist policy.', audit);
     }
 
     _actorId(ctx) {

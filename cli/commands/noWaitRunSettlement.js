@@ -181,6 +181,7 @@ export async function waitForNoWaitRunsToSettle({
  */
 export async function acquireSettledWorkspaceMutationLease({
     operation,
+    instances,
     timeoutMs = resolveNoWaitSettleTimeoutMs(),
     pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
     inspect = inspectInFlightNoWaitWorkers,
@@ -195,7 +196,7 @@ export async function acquireSettledWorkspaceMutationLease({
         await waitForNoWaitRunsToSettle({
             operation, timeoutMs, deadlineMs, pollIntervalMs, inspect, log, sleepFn, nowFn,
         });
-        const lease = await acquireLease({ operation });
+        const lease = await acquireLease(instances ? { operation, instances } : { operation });
         let workers;
         try {
             workers = inspect();

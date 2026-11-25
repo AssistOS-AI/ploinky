@@ -10,14 +10,16 @@ import { writeGraphSkillScope } from '../../ploinky-box/graphSkillScope.mjs';
 import { buildWorkspaceIdentity } from '../../ploinky-box/identity.mjs';
 import { createMutationLockManager } from '../../ploinky-box/locks.mjs';
 import { buildHostSkillScope } from '../../ploinky-box/skillScope.mjs';
-import { createBoxSupervisor } from '../../ploinky-box/supervisor.mjs';
+import { createBoxSupervisor as createSupervisor } from '../../ploinky-box/supervisor.mjs';
 import { ADMISSION_JOURNAL_KIND } from '../../ploinky-box/update/admission.mjs';
 import { createMemoryUpdateHostState } from '../../ploinky-box/update/hostState.mjs';
 import { agentLibFixture } from '../helpers/agentlibFixture.mjs';
 import { fakeRestartCore, fakeUpdateCore, verifiedRecord } from '../helpers/fakeUpdateCore.mjs';
 import { createOperationRecord } from '../../cli/commands/updateOutcome.js';
 import { createUpdateCancellation } from '../../cli/commands/updateCancellation.js';
-import { PERMISSIVE_HOST_STATE_GUARD } from '../helpers/hostStateFixture.mjs';
+import { withFakeBoxReservation, PERMISSIVE_HOST_STATE_GUARD } from '../helpers/hostStateFixture.mjs';
+
+const createBoxSupervisor = withFakeBoxReservation(createSupervisor);
 
 const CONTAINER_ID = 'a'.repeat(64);
 

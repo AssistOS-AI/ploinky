@@ -10,7 +10,7 @@ if (!sourceRoot || !path.isAbsolute(sourceRoot)) {
     throw new Error('Set SKILLS_TEST_PLOINKY to the absolute Ploinky candidate checkout.');
 }
 const importSource = relative => import(pathToFileURL(path.join(sourceRoot, relative)).href);
-const { createBoxSupervisor } = await importSource('ploinky-box/supervisor.mjs');
+const { createBoxSupervisor: createSupervisor } = await importSource('ploinky-box/supervisor.mjs');
 const { buildWorkspaceIdentity } = await importSource('ploinky-box/identity.mjs');
 const { buildHostSkillScope } = await importSource('ploinky-box/skillScope.mjs');
 const { readGraphSkillScope } = await importSource('ploinky-box/graphSkillScope.mjs');
@@ -22,6 +22,8 @@ const { createHostStateGuard } = await importSource('ploinky-box/hostState/guard
 const { hostStateMaskMount } = await importSource('ploinky-box/hostState/root.mjs');
 const { createMutationLockManager } = await importSource('ploinky-box/locks.mjs');
 const { allowHostProcessesFromEnv } = await importSource('tests/helpers/allowHostProcesses.mjs');
+const { withFakeBoxReservation } = await importSource('tests/helpers/hostStateFixture.mjs');
+const createBoxSupervisor = withFakeBoxReservation(createSupervisor);
 
 // The workspace is adopted once, behind the real quiescence gate, as the start
 // that created its Box would have done. On a desktop Linux host whose helpers

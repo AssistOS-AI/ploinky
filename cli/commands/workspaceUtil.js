@@ -45,6 +45,8 @@ import {
 import { retireNoWaitRunMarkers } from './noWaitMarkerLifecycle.js';
 import { acquireSettledWorkspaceMutationLease, inspectLiveNoWaitWorkers } from './noWaitRunSettlement.js';
 import { prepareDefaultBootRepositories } from './ploinkyboot.js';
+import { MUTATION_AUTHORITY_ENV_NAMES } from '../utils/runtime/admission/environment.mjs';
+import { assertMutationAdmitted, requiresStartTargets, withMutationClaim } from '../utils/runtime/mutationAdmission.mjs';
 import { prepareManifestRepositories, resolveWorkspaceGraphSsoConfig } from '../utils/runtime/bootstrapManifest.js';
 import { assertHostHooksAllowed, buildLifecycleHookEnv, executeHostHook, markPreinstallRunInProcess, resetPreinstallRunInProcess, isInlineCommand } from '../utils/runtime/lifecycleHooks.js';
 import { getActiveProfile, getProfileConfig, resolveManifestRuntimeProfile } from '../utils/runtime/profileService.js';
@@ -297,6 +299,11 @@ export function buildRouterEnv({ managedBox } = {}) {
   // Likewise the repository source: only the process (Box) environment selects it.
   const { [PUBLIC_ROUTER_HOSTS_ENV]: _envFileHosts, [REPOS_SOURCE_ENV]: _envFileSource, ...fileEnvironment } = envFile;
   const { [PUBLIC_ROUTER_HOSTS_ENV]: _secretHosts, [REPOS_SOURCE_ENV]: _secretSource, ...secretEnvironment } = secrets;
+  // Only the launching operation can delegate admission to policy bootstrap.
+  for (const key of MUTATION_AUTHORITY_ENV_NAMES) {
+    delete fileEnvironment[key];
+    delete secretEnvironment[key];
+  }
   return sanitizeRouterEnvironment(
     { ...fileEnvironment, ...secretEnvironment, ...process.env },
     { managedBox },
@@ -2972,6 +2979,16 @@ export function printStartResultSummary(result, { log = console.log } = {}) {
   }
 }
 
+function workspaceStartTargets({ graph, registry, additionalNodes }) {
+  return [...graph.nodes.values(), ...(additionalNodes || [])].map(node => graphNodeRegistryKey(node, registry));
+}
+
+function sourcePreparationTargets(staticAgent) {
+  // A child can prepare an existing, scoped graph. Its owner must prepare any
+  // missing sources before delegating a start whose target set can be proved.
+  return requiresStartTargets() ? workspaceStartTargets(preflightWorkspaceStartRuntimeCapabilities(staticAgent)) : undefined;
+}
+
 async function startWorkspace(staticAgentArg, portArg, {
   killRouterIfRunning,
   branchPolicy,
@@ -2992,15 +3009,19 @@ async function startWorkspace(staticAgentArg, portArg, {
   }
   if (announce) console.log(`${restarting ? 'Restarting' : 'Starting'} workspace with static agent ${requestedStaticAgent}...`);
   try {
-    prepareDefaultBootRepositories({
-      branchPolicy,
-      staticAgent: requestedStaticAgent,
-    });
-    await prepareManifestRepositories(requestedStaticAgent, {
-      branchPolicy,
-      profile: getActiveProfile(),
+    const instances = sourcePreparationTargets(staticAgentArg);
+    await withMutationClaim({ operation: 'workspace-start', instances, requireQuiescenceOnOwnerDeath: true }, async () => {
+      prepareDefaultBootRepositories({
+        branchPolicy,
+        staticAgent: requestedStaticAgent,
+      }, { instances });
+      await prepareManifestRepositories(requestedStaticAgent, {
+        branchPolicy,
+        profile: getActiveProfile(),
+      });
     });
   } catch (err) {
+    if (err?.code === 'PLOINKY_WORKSPACE_MUTATION_RESERVED') throw err;
     throw new Error(`Failed to prepare manifest repositories for '${requestedStaticAgent}': ${err?.message || err}`);
   }
   const admittedStart = preflightWorkspaceStartRuntimeCapabilities(staticAgentArg);
@@ -3012,7 +3033,8 @@ async function startWorkspace(staticAgentArg, portArg, {
   // creating and activating runtimes. Wait until none can still make progress
   // (they need the lease, so the wait holds none), then revalidate the
   // admitted graph under the lease.
-  const workspaceStartLock = await acquireSettledWorkspaceMutationLease({ operation: 'workspace-start' });
+  const instances = requiresStartTargets() ? workspaceStartTargets(admittedStart) : undefined;
+  const workspaceStartLock = await acquireSettledWorkspaceMutationLease({ operation: 'workspace-start', instances });
   let workspacePreparationLease = null;
   const workspaceRuntimeCandidates = [];
   const workspaceMpsRuntimes = [];
@@ -3034,6 +3056,7 @@ async function startWorkspace(staticAgentArg, portArg, {
       .map(({ containerName, pid }) => `${containerName} (${pid ? `pid ${pid}` : 'pid not yet published'})`).join(', ')}`);
   }
   const lockedStart = preflightWorkspaceStartRuntimeCapabilities(staticAgentArg);
+  if (instances) assertMutationAdmitted({ operation: 'workspace-start', instances: workspaceStartTargets(lockedStart) });
   // A missing source is reported once and skipped; it never stops the restart.
   // The registry record of a skipped enabled agent is kept, so installing its
   // repository brings it back on the next restart.

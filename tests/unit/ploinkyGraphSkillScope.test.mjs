@@ -7,10 +7,12 @@ import test from 'node:test';
 import { buildWorkspaceIdentity } from '../../ploinky-box/identity.mjs';
 import { buildHostSkillScope } from '../../ploinky-box/skillScope.mjs';
 import { GRAPH_SKILL_SCOPE_FILE, readGraphSkillScope, validateGraphSkillScope, writeGraphSkillScope } from '../../ploinky-box/graphSkillScope.mjs';
-import { createBoxSupervisor } from '../../ploinky-box/supervisor.mjs';
+import { createBoxSupervisor as createSupervisor } from '../../ploinky-box/supervisor.mjs';
 import { agentLibFixture } from '../helpers/agentlibFixture.mjs';
 import { fakeUpdateCore, fakeRestartCore } from '../helpers/fakeUpdateCore.mjs';
-import { PERMISSIVE_HOST_STATE_GUARD } from '../helpers/hostStateFixture.mjs';
+import { withFakeBoxReservation, PERMISSIVE_HOST_STATE_GUARD } from '../helpers/hostStateFixture.mjs';
+
+const createBoxSupervisor = withFakeBoxReservation(createSupervisor);
 
 function fixture(t, { symlinkedState = false } = {}) {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ploinky-graph-scope-')));

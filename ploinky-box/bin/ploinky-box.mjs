@@ -26,6 +26,7 @@ import {
 import { BOX_IMAGE_OVERRIDE_ENV, BOX_IMAGE_REFERENCE, BOX_LABELS } from '../constants.mjs';
 import { BOX_EDGE_DESIRED_MAX_BYTES } from '../edgeDesired.mjs';
 import { buildEngineProcessEnvironment } from '../process.mjs';
+import { mutationExecEnvironment, reservationCarrier, workflowReservationRole } from '../hostMutationAdmission.mjs';
 import { isLoopbackRouterBinding } from '../routerBinding.mjs';
 import {
     createBoxSupervisor,
@@ -269,7 +270,9 @@ function executePrepared(prepared, coreArgv, {
     engineEnv,
     launchCwd,
     stdinValue,
+    admissionEnv,
 }) {
+    const env = mutationExecEnvironment(admissionEnv, engineEnv);
     return execute(prepared.engine.name, buildContainerExecArgs(
         prepared.containerId,
         coreArgv,
@@ -278,6 +281,7 @@ function executePrepared(prepared, coreArgv, {
             hostPort: prepared.hostPort,
             skillScopeEnv: prepared.identity && launchCwd ? buildHostSkillScope(prepared.identity.workspaceRoot, launchCwd) : {},
             mediaHostPort: prepared.mediaHostPort,
+            admissionEnv,
             shell,
             interactive,
             logStream,
@@ -286,7 +290,7 @@ function executePrepared(prepared, coreArgv, {
             inputIsTty: input.isTTY === true,
             outputIsTty: output.isTTY === true,
         },
-    ), stdinValue === undefined ? { env: engineEnv } : { env: engineEnv, input: stdinValue });
+    ), stdinValue === undefined ? { env } : { env, input: stdinValue });
 }
 
 const DEPLOYMENT_DIAGNOSTIC_HINT = 'Run ploinky diagnose from this workspace for prerequisite, storage, and security-profile diagnostics.';
@@ -571,7 +575,7 @@ async function runRoutedOuterCli(argv, parsed, route, launchDirectory, dispatch,
     }
     if (route.kind === 'restart') {
         const coreArgv = stripBranchPolicyArgs(route.coreArgv);
-        const targeted = stripBranchPolicyArgs(parsed.commandArgs)
+        const targeted = !route.recovery && stripBranchPolicyArgs(parsed.commandArgs)
             .some((argument) => !['--debug', '-d'].includes(argument));
         if (targeted) {
             await selectedSupervisor.runTargetedRestartTransaction(coreArgv);
@@ -579,6 +583,7 @@ async function runRoutedOuterCli(argv, parsed, route, launchDirectory, dispatch,
             try {
                 await selectedSupervisor.runRestartTransaction(coreArgv, {
                     branchPolicy: parseBranchPolicy(route.coreArgv),
+                    ...route.recovery,
                 });
             } catch (error) {
                 // A failed restart whose rollback rebuilt the prior graph and
@@ -596,15 +601,19 @@ async function runRoutedOuterCli(argv, parsed, route, launchDirectory, dispatch,
     // and forwards only into an already owned, running, initialized Box; it
     // never prepares, reconciles, installs dependencies, or takes a mutation
     // lock, so asking for logs can never create or repair a Box.
-    if (route.kind === 'logs') {
+    if (route.kind === 'logs' || route.kind === 'reservation-show') {
         const status = selectedSupervisor.inspectBoxStatus();
         const container = status.ownership?.handles?.container;
         const engine = status.ownership?.engine;
         if (status.state !== 'running-initialized' || !container?.id || !engine?.name) {
-            errorOutput.write(
-                `ploinky logs: the outer Box is not running and initialized (state: ${status.state}).\n`
-                + 'Logs never create or repair a Box; start the workspace first with `ploinky start AGENT`.\n',
-            );
+            if (route.kind === 'logs') {
+                errorOutput.write(
+                    `ploinky logs: the outer Box is not running and initialized (state: ${status.state}).\n`
+                    + 'Logs never create or repair a Box; start the workspace first with `ploinky start AGENT`.\n',
+                );
+            } else {
+                errorOutput.write(`ploinky reservation show: the outer Box is not running (state: ${status.state}).\n`);
+            }
             return 1;
         }
         return executePrepared({
@@ -614,12 +623,22 @@ async function runRoutedOuterCli(argv, parsed, route, launchDirectory, dispatch,
             hostPort: Number(container.labels?.[BOX_LABELS.routerHostPort]),
             mediaHostPort: Number(container.labels?.[BOX_LABELS.mediaHostPort]),
         }, route.coreArgv, {
-            execute: executeStreaming,
+            execute: route.kind === 'logs' ? executeStreaming : execute,
             input,
             output,
-            logStream: true,
+            logStream: route.kind === 'logs',
             engineEnv,
+            admissionEnv: route.workflowInspection ? workflowReservationRole(env) : undefined,
         });
+    }
+
+    if (route.kind === 'agent-update-recovery') {
+        if (typeof selectedSupervisor.runAgentUpdateTransaction !== 'function') {
+            throw new PloinkyBoxError('Agent update recovery requires the recovery implementation', {
+                code: 'PLOINKY_RECOVERY_UNAVAILABLE',
+            });
+        }
+        return selectedSupervisor.runAgentUpdateTransaction(route.coreArgv, { recovery: route.recovery });
     }
 
     if (route.kind === 'update') {
@@ -643,27 +662,22 @@ async function runRoutedOuterCli(argv, parsed, route, launchDirectory, dispatch,
         });
     }
 
-    const prepared = await selectedSupervisor.prepareBoxForCommand();
-    if (route.kind === 'bash') {
-        return executePrepared(prepared, [], {
-            execute,
-            input,
-            output,
-            shell: true,
-            interactive: true,
-            engineEnv,
-            launchCwd: launchDirectory,
+    const shell = route.kind === 'bash';
+    const interactive = shell || ['repl', 'agent-cli', 'coding-sessions'].includes(route.kind);
+    const runPrepared = (prepared, admissionEnv) => executePrepared(prepared, shell ? [] : route.coreArgv, {
+        execute, input, output, shell, interactive, launchCwd: launchDirectory, engineEnv, stdinValue, admissionEnv,
+    });
+    if (route.kind === 'reservation') {
+        return selectedSupervisor.runPreparedCommand(runPrepared, {
+            recovery: route.recovery, requireRunning: route.requireRunning,
         });
     }
-    return executePrepared(prepared, route.coreArgv, {
-        execute,
-        input,
-        output,
-        interactive: ['repl', 'agent-cli', 'coding-sessions'].includes(route.kind),
-        launchCwd: launchDirectory,
-        engineEnv,
-        stdinValue,
-    });
+    if (!interactive && typeof selectedSupervisor.runPreparedCommand === 'function') {
+        const waitOnReservation = parsed.command === 'enable' && parsed.commandArgs[0] === 'agent';
+        return selectedSupervisor.runPreparedCommand(runPrepared, { waitOnReservation });
+    }
+    const prepared = await selectedSupervisor.prepareBoxForCommand();
+    return runPrepared(prepared, reservationCarrier(env));
 }
 
 const UPDATE_ACTIVATION_WORDING = Object.freeze({
@@ -869,7 +883,10 @@ async function runHostUpdate({
         output.write(`Using Ploinky update folder ${updateScopeRoot}.\n`);
         let hostUpdate;
         try {
-            hostUpdate = await updateHostSource({ repositoryRoot, updateScopeRoot });
+            const update = () => updateHostSource({ repositoryRoot, updateScopeRoot });
+            hostUpdate = typeof supervisor.runHostSourceUpdate === 'function'
+                ? await supervisor.runHostSourceUpdate(identity, update)
+                : await update();
         } catch (error) {
             // A preserved or failed host checkout is reported and the update
             // continues: the in-Box graph does not run from the host checkout.

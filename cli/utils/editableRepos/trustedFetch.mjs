@@ -1,4 +1,5 @@
 import { createProjection } from './projection.mjs';
+import { withStorePreparationClaim } from '../runtime/mutationAdmission.mjs';
 import { GIT_CREDENTIALS_HOST, readGitCredentials, withGitCredentialEnv } from '../git/gitCredentials.js';
 
 // Credentialed fetch of a registered repository's URL into its private store.
@@ -95,7 +96,7 @@ async function prepare(store, entry, options) {
 /** The upstream commit of the registered branch, through ls-remote. */
 export async function lsRemoteUpstream(store, entry, options = {}) {
     const { branch, network } = await prepare(store, entry, options);
-    store.init();
+    withStorePreparationClaim(store, () => store.init());
     const ref = `refs/heads/${branch}`;
     const output = await network(['ls-remote', REMOTE, ref], 'trusted_ls_remote_failed');
     const lines = output.toString('latin1').split('\n').filter(Boolean);
@@ -112,6 +113,10 @@ export async function lsRemoteUpstream(store, entry, options = {}) {
  */
 export async function fetchUpstream(store, entry, options = {}) {
     const { branch, network } = await prepare(store, entry, options);
+    return withStorePreparationClaim(store, () => fetchIntoStore(store, entry, branch, network));
+}
+
+async function fetchIntoStore(store, entry, branch, network) {
     store.init();
     const sparse = entry.sparse ?? null;
     const project = createProjection({ sparse, excludes: entry.excludes || [],

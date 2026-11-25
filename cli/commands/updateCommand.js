@@ -7,7 +7,9 @@ import {
 } from '../utils/runtime/maintenanceLocks.js';
 import { isInsideBoxRuntime } from '../../agentlib/bootstrap.mjs';
 import { parseUpdateRequest } from './updateRequest.js';
-import { UPDATE_REPORT_CONTEXT_ENV, UPDATE_REPORT_NONCE_ENV, writeUpdateReport } from './updateOutcome.js';
+import {
+    createOperationRecord, UPDATE_REPORT_CONTEXT_ENV, UPDATE_REPORT_NONCE_ENV, writeUpdateReport,
+} from './updateOutcome.js';
 import { appendUpdateRecords, buildCoreUpdateResult, commandErrorRecord } from './updateRecords.js';
 import { printUpdateSummary } from './updateSummary.js';
 import { withUpdateSkillScopes } from './updateGraph.js';
@@ -77,6 +79,14 @@ const isCancelledResult = result => Boolean(result?.records?.some(record => reco
 
 function thrownRecord(error) {
     if (error instanceof UpdateCancelledError) return cancelledRecord(error);
+    if (error?.code === 'PLOINKY_WORKSPACE_MUTATION_RESERVED' || error?.reason === 'reserved') {
+        const record = commandErrorRecord(error, { outcome: 'uncertain' });
+        return createOperationRecord({
+            ...record,
+            reason: error.reservationId ? `${record.reason} Reservation ${error.reservationId}.` : record.reason,
+            details: { reason: error.reason, reservationId: error.reservationId },
+        });
+    }
     if (LOCK_BUSY_CODES.has(error?.code)) {
         return commandErrorRecord(error, { outcome: 'uncertain', code: 'lock-busy' });
     }
@@ -125,7 +135,9 @@ async function runUpdate(normalizedOptions, {
         if (workspaceMutationLease) {
             lease = assertWorkspaceMutationLease(workspaceMutationLease);
         } else {
-            lease = await acquireWorkspaceMutationLease({ operation: 'update', waitTimeoutMs: leaseWaitMs });
+            lease = await acquireWorkspaceMutationLease({
+                operation: 'update', waitTimeoutMs: leaseWaitMs, waitOnReservation: true,
+            });
             ownsLease = true;
         }
         cancellation.arm();

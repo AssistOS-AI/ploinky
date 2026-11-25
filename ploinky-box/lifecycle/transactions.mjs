@@ -386,6 +386,7 @@ export async function reconcileBoxContainer({
     // change a container's environment in place.
     reposSource = undefined,
     assertGateOffRestore = null,
+    admissionEnv = undefined,
     imageRef = BOX_IMAGE_REFERENCE,
     imagePolicy = 'pull',
     allowReplacement = true,
@@ -766,6 +767,7 @@ export async function reconcileBoxContainer({
                 oldStopAttempted = true;
                 dependencies.stopPloinkyLocal(engine, currentContainer.id, runner, {
                     workspaceRoot: identity.workspaceRoot,
+                    admissionEnv,
                 });
                 runner.run(engine.name, ['container', 'stop', '--time', '30', currentContainer.id]);
             }

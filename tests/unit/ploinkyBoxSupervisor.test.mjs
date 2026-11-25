@@ -18,7 +18,7 @@ import { readInboxStatus } from '../../ploinky-box/inbox/readStatus.mjs';
 import {
     captureConfiguredCoreStartArgv,
     checkBoxHealth,
-    createBoxSupervisor,
+    createBoxSupervisor as createSupervisor,
     formatBoxStatus,
     runBoundedCoreCommand,
     runBoundedCoreStart,
@@ -31,7 +31,9 @@ import {
     imageAgentLibFixture,
 } from '../helpers/agentlibFixture.mjs';
 import { fakeRestartCore, fakeUpdateCore } from '../helpers/fakeUpdateCore.mjs';
-import { PERMISSIVE_HOST_STATE_GUARD } from '../helpers/hostStateFixture.mjs';
+import { withFakeBoxReservation, PERMISSIVE_HOST_STATE_GUARD } from '../helpers/hostStateFixture.mjs';
+
+const createBoxSupervisor = withFakeBoxReservation(createSupervisor);
 
 function fixture(t) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ploinky-box-supervisor-'));

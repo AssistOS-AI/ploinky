@@ -110,7 +110,7 @@ test('start admits prepared repositories before persisting the fixed Router port
         'prepareDefaultBootRepositories',
         'prepareManifestRepositories',
         'const admittedStart = preflightWorkspaceStartRuntimeCapabilities',
-        "await acquireSettledWorkspaceMutationLease({ operation: 'workspace-start' })",
+        "await acquireSettledWorkspaceMutationLease({ operation: 'workspace-start', instances })",
         'assertWorkspaceGraphAdmissionsCurrent(admittedStart.admissions)',
         'retireAbandonedWorkspaceStartPreparation({',
         "inactivateEdgeRoutingGeneration('workspace-start-prepare'",

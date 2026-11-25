@@ -7,6 +7,7 @@ import { execFileSync } from 'child_process';
 
 import { readProcessStartIdentity } from '../../sandbox/processIdentity.js';
 import { assertHostLaunchLockOrder } from '../../sandbox/hostLaunchExclusionState.js';
+import { assertMutationAdmitted } from './mutationAdmission.mjs';
 
 import { RUNNING_DIR } from '../config.js';
 
@@ -181,9 +182,19 @@ function createWorkspaceMutationLease({
     ttlMs = WORKSPACE_START_TTL_MS,
     operation = 'workspace-mutation',
     requireQuiescenceOnOwnerDeath = false,
+    callerClass,
+    carrier,
+    hostToken,
+    instance,
+    instances,
+    afterLeaseWrite,
 } = {}) {
     assertHostLaunchLockOrder('The workspace mutation lease');
     const existing = inspectWorkspaceStartLock();
+    const admission = { operation, callerClass, carrier, instance, instances, hostToken };
+    if (existing.active && (callerClass === 'router-request' || callerClass === 'watchdog')) {
+        assertMutationAdmitted(admission);
+    }
     if (existing.recoveryRequired) {
         const error = new Error(existing.malformed
             ? `Workspace mutation lease ${WORKSPACE_START_LOCK_PATH} is unreadable or lacks a valid owner identity. `
@@ -215,6 +226,15 @@ function createWorkspaceMutationLease({
         }
         throw error;
     }
+    // Publication precedes admission. A reservation that wins this interval
+    // observes the lease in its drain, and this writer backs out before work.
+    try {
+        afterLeaseWrite?.();
+        assertMutationAdmitted({ ...admission, leaseToken: lock.token });
+    } catch (error) {
+        removeSnapshot(lockSnapshot(WORKSPACE_START_LOCK_PATH), lock.token);
+        throw error;
+    }
     OWNED_WORKSPACE_LEASES.add(lock);
     return lock;
 }
@@ -234,6 +254,7 @@ export function assertWorkspaceMutationLease(lease, { runningDir = RUNNING_DIR }
 async function acquireWorkspaceMutationLease({
     waitTimeoutMs = DEFAULT_WAIT_TIMEOUT_MS,
     retryIntervalMs = DEFAULT_RETRY_INTERVAL_MS,
+    waitOnReservation = false,
     ...lockOptions
 } = {}) {
     // Detached startup workers intentionally contend with their still-running
@@ -248,15 +269,30 @@ async function acquireWorkspaceMutationLease({
         ? Math.max(1, Math.min(MAX_WORKSPACE_MUTATION_RETRY_INTERVAL_MS, requestedRetryMs))
         : DEFAULT_RETRY_INTERVAL_MS;
     const deadline = Date.now() + boundedWaitMs;
+    const configuredWait = Number(process.env.PLOINKY_WORKSPACE_MUTATION_WAIT_MS ?? boundedWaitMs);
+    const reservationDeadline = Date.now() + (Number.isFinite(configuredWait) && configuredWait >= 0
+        ? Math.min(boundedWaitMs, configuredWait) : boundedWaitMs);
+    let reservationDelay = 250;
     while (true) {
         try {
             return createWorkspaceMutationLease(lockOptions);
         } catch (error) {
+            if (error?.code === 'PLOINKY_WORKSPACE_MUTATION_RESERVED') {
+                if (!waitOnReservation || lockOptions.callerClass === 'router-request') throw error;
+                const remaining = reservationDeadline - Date.now();
+                if (remaining <= 0) {
+                    throw Object.assign(new Error('workspace_mutation_lock_timeout (reason: reserved)'), {
+                        code: 'workspace_mutation_lock_timeout', reason: 'reserved', reservationId: error.reservationId,
+                    });
+                }
+                await wait(Math.min(reservationDelay, remaining));
+                reservationDelay = Math.min(reservationDelay * 2, 5_000);
+                continue;
+            }
             if (error?.code !== 'PLOINKY_WORKSPACE_MUTATION_BUSY') throw error;
         }
 
         const state = inspectWorkspaceStartLock();
-        if (!state.active && !fs.existsSync(WORKSPACE_START_LOCK_PATH)) continue;
         if (Date.now() >= deadline) {
             const error = new Error(
                 `Timed out waiting for ${state.lock?.operation || 'workspace mutation'} to release the workspace mutation lease.`
@@ -264,6 +300,7 @@ async function acquireWorkspaceMutationLease({
             error.code = 'workspace_mutation_lock_timeout';
             throw error;
         }
+        if (!state.active && !fs.existsSync(WORKSPACE_START_LOCK_PATH)) continue;
         await wait(boundedRetryMs);
     }
 }

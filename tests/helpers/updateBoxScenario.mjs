@@ -3,11 +3,13 @@ import path from 'node:path';
 
 import { buildWorkspaceIdentity } from '../../ploinky-box/identity.mjs';
 import { createRouterBindingStore } from '../../ploinky-box/routerBinding.mjs';
-import { createBoxSupervisor } from '../../ploinky-box/supervisor.mjs';
+import { createBoxSupervisor as createSupervisor } from '../../ploinky-box/supervisor.mjs';
 import { createMemoryUpdateHostState } from '../../ploinky-box/update/hostState.mjs';
 import { agentLibFixture } from './agentlibFixture.mjs';
 import { fakeRestartCore, fakeUpdateCore } from './fakeUpdateCore.mjs';
-import { PERMISSIVE_HOST_STATE_GUARD } from './hostStateFixture.mjs';
+import { PERMISSIVE_HOST_STATE_GUARD, withFakeBoxReservation } from './hostStateFixture.mjs';
+
+const createBoxSupervisor = withFakeBoxReservation(createSupervisor);
 
 export const SCENARIO_CONTAINER_ID = 'a'.repeat(64);
 

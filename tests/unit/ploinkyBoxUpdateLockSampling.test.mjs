@@ -7,13 +7,15 @@ import test from 'node:test';
 import { runOuterCli } from '../../ploinky-box/bin/ploinky-box.mjs';
 import { BOX_LABELS } from '../../ploinky-box/constants.mjs';
 import { buildWorkspaceIdentity } from '../../ploinky-box/identity.mjs';
-import { createBoxSupervisor } from '../../ploinky-box/supervisor.mjs';
+import { createBoxSupervisor as createSupervisor } from '../../ploinky-box/supervisor.mjs';
 import {
     agentLibFixture,
     agentLibFixtureLabels,
     agentLibFixtureMounts,
 } from '../helpers/agentlibFixture.mjs';
-import { PERMISSIVE_HOST_STATE_GUARD } from '../helpers/hostStateFixture.mjs';
+import { withFakeBoxReservation, PERMISSIVE_HOST_STATE_GUARD } from '../helpers/hostStateFixture.mjs';
+
+const createBoxSupervisor = withFakeBoxReservation(createSupervisor);
 
 // Uses only public entry points that exist before and after the lock-time
 // sampling change, so it demonstrates the defect on the unchanged baseline.
@@ -139,6 +141,6 @@ test('a graph started while update waited for the lock is restarted under that l
     assert.equal(code, 0);
     assert.equal(restarts(fixture.events).length, 1);
     const restart = fixture.events.findIndex(event => Array.isArray(event) && event[1][0] === 'restart');
-    assert.ok(fixture.events.indexOf('lock') < restart && restart < fixture.events.indexOf('release'));
+    assert.ok(fixture.events.lastIndexOf('lock') < restart && restart < fixture.events.lastIndexOf('release'));
     assert.match(output, /restarted/);
 });

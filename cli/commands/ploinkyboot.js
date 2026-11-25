@@ -4,6 +4,7 @@ import path from 'path';
 import { PLOINKY_DIR } from '../utils/config.js';
 import * as repos from '../utils/repos.js';
 import { findAgent } from '../utils/utils.js';
+import { withMutationClaim } from '../utils/runtime/mutationAdmission.mjs';
 
 function repoNameFromAgentRef(agentRef) {
     const ref = String(agentRef || '').trim();
@@ -28,7 +29,12 @@ function isStrictBranchPolicy(branchPolicy) {
         && (Boolean(branchPolicy.branch) || Object.keys(branchPolicy.repoBranches || {}).length > 0);
 }
 
-export function prepareDefaultBootRepositories({
+export function prepareDefaultBootRepositories(options, { instances } = {}) {
+    return withMutationClaim({ operation: 'workspace-start', instances, requireQuiescenceOnOwnerDeath: true },
+        () => prepareBootRepositories(options));
+}
+
+function prepareBootRepositories({
     branchPolicy,
     staticAgent,
     bootRepos = repos.getDefaultBootRepos(),

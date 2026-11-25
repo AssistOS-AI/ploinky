@@ -31,6 +31,7 @@ export function createCloudflaredRouterIntegration({
     }
     let publicListenerReady = false;
     let privateListenerReady = false;
+    let pendingBootstrapAuthority = null;
     let startAttempted = false;
     let runtime = null;
     let lastStatus = UNSTARTED_STATUS;
@@ -44,8 +45,10 @@ export function createCloudflaredRouterIntegration({
     function maybeStart() {
         if (stopped || startAttempted || !publicListenerReady || !privateListenerReady) return;
         startAttempted = true;
+        const bootstrapAuthority = pendingBootstrapAuthority;
+        pendingBootstrapAuthority = null;
         try {
-            const created = runtimeFactory({ audit });
+            const created = runtimeFactory({ audit, bootstrapAuthority });
             if (!created || typeof created.getStatus !== 'function' || typeof created.stop !== 'function') {
                 throw new TypeError('cloudflared runtime factory returned an invalid lifecycle');
             }
@@ -63,7 +66,9 @@ export function createCloudflaredRouterIntegration({
     }
 
     return Object.freeze({
-        markPublicListenerReady() {
+        markPublicListenerReady({ bootstrapAuthority = null } = {}) {
+            if (stopped || publicListenerReady) return;
+            pendingBootstrapAuthority = bootstrapAuthority;
             publicListenerReady = true;
             maybeStart();
         },
@@ -82,6 +87,7 @@ export function createCloudflaredRouterIntegration({
         stop() {
             if (stopPromise) return stopPromise;
             stopped = true;
+            pendingBootstrapAuthority = null;
             const activeRuntime = runtime;
             runtime = null;
             stopPromise = (async () => {

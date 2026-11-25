@@ -95,6 +95,7 @@ import {
 import { initializeTTYFactories, createServiceConfig } from './utils/ttyFactories.js';
 import { setupProcessLifecycle } from './utils/processLifecycle.js';
 import { policy } from './policy/index.js';
+import { bootstrapRouterPolicy, takeRouterBootstrapAuthority } from './routerPolicyBootstrap.mjs';
 import { createManifestRouteProvider } from './policy/HttpRouteProviders.js';
 import { hasInternalAgentSegment } from './internalAgentPath.js';
 import {
@@ -1269,7 +1270,13 @@ server.listen(port, '0.0.0.0', () => {
     } catch (error) {
         appendLog('sso_session_store_open_error', { error: String(error?.message || error) });
     }
-    cloudflaredRouterIntegration.markPublicListenerReady();
+    const bootstrapAuthority = takeRouterBootstrapAuthority();
+    // The owner may still hold the start lease. Give boot policy and the
+    // first Cloudflare publication explicit authority for the completed graph.
+    void bootstrapRouterPolicy({ toolPolicy: policy.mcpToolPolicy, loadRoutes: loadApiRoutes, authority: bootstrapAuthority })
+        .then(({ added }) => appendLog('mcp_policy_bootstrap', { added }))
+        .catch((err) => appendLog('mcp_policy_bootstrap_error', { error: err?.message || String(err) }))
+        .finally(() => cloudflaredRouterIntegration.markPublicListenerReady({ bootstrapAuthority }));
     console.log(`[RoutingServer] Ploinky server running on http://127.0.0.1:${port}`);
     console.log('  WebChat:         /webchat');
     console.log('  WebTTY:          /webtty');
@@ -1280,16 +1287,6 @@ server.listen(port, '0.0.0.0', () => {
     console.log('  Aggregate cards: /agent-card');
     appendLog('server_start', { port });
     logBootEvent('server_listening', { port });
-
-    // Bootstrap MCP tool policy from each enabled agent's mcp-config tags
-    // (persisted admin policy always wins). Without this, fail-closed
-    // enforcement would deny every tool call because no entries exist yet.
-    try {
-        const { added } = policy.mcpToolPolicy.bootstrap(loadApiRoutes());
-        appendLog('mcp_policy_bootstrap', { added });
-    } catch (err) {
-        appendLog('mcp_policy_bootstrap_error', { error: err?.message || String(err) });
-    }
 
     try {
         policy.httpRouteAccessPolicy.bindProviders({

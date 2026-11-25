@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { mutationExecArgs, reservationCarrier } from '../hostMutationAdmission.mjs';
+
 import {
     BOX_DATA_FINGERPRINT_LABELS,
     BOX_DATA_KEYS,
@@ -266,11 +268,12 @@ export function removeContainerById(engine, containerId, runner) {
     runner.run(engine.name, ['container', 'rm', '-f', id]);
 }
 
-export function stopPloinkyLocalByContainerId(engine, containerId, runner, { workspaceRoot } = {}) {
+export function stopPloinkyLocalByContainerId(engine, containerId, runner, { workspaceRoot, admissionEnv } = {}) {
     const id = assertImmutableContainerId(containerId, 'relay ploinky-local stop');
     const workdir = boxWorkspaceExecOptions(workspaceRoot);
     runner.run(engine.name, [
         'container', 'exec',
+        ...mutationExecArgs(reservationCarrier(admissionEnv)),
         '--user', 'podman',
         ...workdir,
         id,

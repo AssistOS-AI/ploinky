@@ -353,7 +353,7 @@ export async function applyHardwareLimits({ expectedToken, containers }, {
     readPolicy = defaultPolicy, policyCheck = assertHardwareApplyInputs, loadPlan = readPlan,
     isUnchanged = hardwareApplyIsUnchanged, reconcile = reconcileExactHardwareInstance,
     onPlan = () => {}, onResult = () => {}, operationTimeoutMs = 15 * 60 * 1000,
-    authorize = () => true, isCancelled = () => false, operationDeadline = null,
+    authorize = () => true, isCancelled = () => false, operationDeadline = null, callerClass,
 } = {}) {
     const token = validateStoreToken(expectedToken);
     const deadline = operationDeadline ?? Date.now() + operationTimeoutMs;
@@ -362,7 +362,7 @@ export async function applyHardwareLimits({ expectedToken, containers }, {
         if (authorize() !== true) throw failure('identity_changed', 'The authenticated routing authority changed before Apply.');
         return policyCheck(token, { readPolicy });
     };
-    return lease({ operation: 'hardware-apply', waitTimeoutMs: Math.min(operationTimeoutMs, 60_000) }, async () => {
+    return lease({ operation: 'hardware-apply', callerClass, waitTimeoutMs: Math.min(operationTimeoutMs, 60_000) }, async () => {
         check();
         const registry = loadRegistry();
         const requested = containers.length ? containers : Object.entries(registry).filter(([, record]) => record?.type === 'agent').map(([key]) => key);

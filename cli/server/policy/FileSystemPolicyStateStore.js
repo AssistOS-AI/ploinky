@@ -9,8 +9,10 @@ import {
 import { applyEdgeRoutingGeneration } from '../../sandbox/coordinatedEdgeApply.js';
 import {
     createWorkspaceMutationLease,
+    heldWorkspaceMutationLease,
     releaseWorkspaceMutationLease,
 } from '../../utils/runtime/maintenanceLocks.js';
+import { ROUTER_REQUEST_CALLER_CLASS } from '../workspaceMutationDispatch.mjs';
 
 import { PolicyStateStore } from './PolicyStateStore.js';
 
@@ -102,7 +104,7 @@ export class FileSystemPolicyStateStore extends PolicyStateStore {
         return { found: true, document };
     }
 
-    write(document) {
+    write(document, { operation = 'policy-write' } = {}) {
         const file = this._file();
         const bytes = Buffer.from(JSON.stringify(document, null, 2));
         const install = (applyLockCapability) => {
@@ -126,19 +128,24 @@ export class FileSystemPolicyStateStore extends PolicyStateStore {
             };
         };
         if (!this._coordinate) return install(undefined).version;
-        const workspaceLease = this._createWorkspaceLease({ operation: 'policy-write' });
+        const bootstrap = operation === 'policy-bootstrap';
+        const heldLease = bootstrap ? heldWorkspaceMutationLease() : null;
+        const workspaceLease = heldLease || this._createWorkspaceLease({
+            operation,
+            ...(bootstrap ? {} : { callerClass: ROUTER_REQUEST_CALLER_CLASS }),
+        });
         try {
             const installed = withEdgeGenerationApplyLock(install, {
                 workspaceRoot: PLOINKY_WORKSPACE_ROOT,
             });
             applyEdgeRoutingGeneration({
-                reason: 'policy-write',
+                reason: operation,
                 workspaceRoot: PLOINKY_WORKSPACE_ROOT,
                 expectedGeneration: installed.expectedGeneration,
             });
             return installed.version;
         } finally {
-            if (!this._releaseWorkspaceLease(workspaceLease)) {
+            if (!heldLease && !this._releaseWorkspaceLease(workspaceLease)) {
                 const error = new Error('policy write could not release the workspace mutation lease');
                 error.code = 'POLICY_COORDINATION_RELEASE_FAILED';
                 throw error;

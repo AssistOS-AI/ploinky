@@ -8,11 +8,13 @@ import { createOperationRecord } from '../../cli/commands/updateOutcome.js';
 import { skillsManifestRecord } from '../../cli/commands/updateRecords.js';
 import { runOuterCli } from '../../ploinky-box/bin/ploinky-box.mjs';
 import { buildWorkspaceIdentity } from '../../ploinky-box/identity.mjs';
-import { createBoxSupervisor } from '../../ploinky-box/supervisor.mjs';
+import { createBoxSupervisor as createSupervisor } from '../../ploinky-box/supervisor.mjs';
 import { createMemoryUpdateHostState } from '../../ploinky-box/update/hostState.mjs';
 import { agentLibFixture } from '../helpers/agentlibFixture.mjs';
 import { fakeUpdateCore, verifiedRecord, fakeRestartCore } from '../helpers/fakeUpdateCore.mjs';
-import { PERMISSIVE_HOST_STATE_GUARD } from '../helpers/hostStateFixture.mjs';
+import { withFakeBoxReservation, PERMISSIVE_HOST_STATE_GUARD } from '../helpers/hostStateFixture.mjs';
+
+const createBoxSupervisor = withFakeBoxReservation(createSupervisor);
 
 const CONTAINER_ID = 'a'.repeat(64);
 
@@ -526,12 +528,12 @@ test('a failed host self-update makes the final status nonzero but does not bloc
     assert.deepEqual(coreCalls(fixture.events), [['update'], ['restart']]);
 });
 
-test('a host self-update failure without an operation record still aborts before any Box work', async (t) => {
+test('a host self-update failure without an operation record releases admission before Box update', async (t) => {
     const fixture = scenario(t);
     await assert.rejects(dispatch(fixture, ['update'], {
         updateHostSource: async () => { throw new Error('source lock identity mismatch'); },
     }), /source lock identity mismatch/);
-    assert.deepEqual(fixture.events, []);
+    assert.deepEqual(fixture.events, ['lock', 'release']);
 });
 
 test('a thrown workspace Ploinky record still excludes that checkout from the in-Box pull', async (t) => {

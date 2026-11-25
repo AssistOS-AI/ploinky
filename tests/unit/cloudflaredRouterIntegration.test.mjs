@@ -150,7 +150,7 @@ test('RoutingServer is a thin facade consumer and stops publication before liste
     assert.doesNotMatch(source, /startCloudflarePublicationRuntime|maybeStartCloudflarePublicationRuntime/);
     assert.doesNotMatch(source, /publicListenerReady|privateListenerReady/);
     assert.equal(
-        source.match(/cloudflaredRouterIntegration\.markPublicListenerReady\(\)/g)?.length,
+        source.match(/cloudflaredRouterIntegration\.markPublicListenerReady\(\{ bootstrapAuthority \}\)/g)?.length,
         1,
     );
     assert.equal(

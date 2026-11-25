@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 
+import { MUTATION_AUTHORITY_ENV_NAMES } from '../runtime/admission/environment.mjs';
 import { sanitizeGitDiagnostic } from '../gitCommand.js';
 import { withGitCredentialEnv } from './gitCredentials.js';
 
@@ -11,7 +12,9 @@ import { withGitCredentialEnv } from './gitCredentials.js';
 export const DEFAULT_LOCAL_TIMEOUT_MS = 60_000;
 export const DEFAULT_NETWORK_TIMEOUT_MS = 180_000;
 const DEFAULT_MAX_BUFFER = 64 * 1024 * 1024;
+
 const SCRUBBED_GIT_ENV = [
+    ...MUTATION_AUTHORITY_ENV_NAMES,
     'GIT_DIR',
     'GIT_WORK_TREE',
     'GIT_INDEX_FILE',

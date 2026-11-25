@@ -33,12 +33,13 @@ const REMOVED_FILES = [
 
 const SEARCH_ROOTS = ['cli', 'ploinky-box', 'tests/unit', 'README.md'];
 
-// sha256 at 7ff252cb, except the reviewed authentication event wiring below.
+// sha256 at 7ff252cb, with the later authentication and reservation wiring noted below.
 const BASE_FILES = {
     // 8c0eec56 adds only the authenticated-request event import and publication;
     // the removed admission logic has not returned. Keep the exact-file guard.
     'cli/server/authHandlers/authContext.js': '3304ae9c746b1cec40c3525e9c69b877db4b62fef262496f6182406241877850',
-    'ploinky-box/cloudflared/runtime.mjs': 'bb50780910dfe09c237f1930eb034947752adc1bb701d6fd5126a5945f886a2a',
+    // Startup publication binds authority to the selected activation and its retries.
+    'ploinky-box/cloudflared/runtime.mjs': 'c0574e248cc08f7ee35c94f4b72fdf2cf8ba484b1ebf79e9746186ac6a824aa7',
     'ploinky-box/cloudflared/status.mjs': '34e5055dddf9073890e5643ada17176295014225b5a9d183439f4cb94636b2a0',
     'ploinky-box/cloudflared/journal.mjs': '4969c853c230668265cc05f7276d95e3ee677ae2e77de969881295de7622799a',
     'ploinky-box/cloudflared/managedTunnelRegistry.mjs': '6203d1e05581cac8f33b28f7c826562ac7309489681318a67ac62e53d60d2a26',

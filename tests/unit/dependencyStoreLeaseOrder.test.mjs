@@ -88,7 +88,11 @@ test('dependency store lease order: restart, enable and reinstall take the works
     assert.equal((cli.match(/withMaintenanceLock\(/g) || []).length, 1, 'no other maintenance lock is taken directly');
     const agents = fs.readFileSync(path.join(ROOT, 'cli/utils/agents.js'), 'utf8');
     const enable = agents.slice(agents.indexOf('export async function enableAgent('));
-    assert.match(enable, /^export async function enableAgent\([^)]*\) \{\s*(?:\/\/[^\n]*\n\s*)*return withHeldOrAcquiredWorkspaceMutationLease\(\{ operation: 'agent-enable' \}/);
+    const enableLease = enable.indexOf('return withHeldOrAcquiredWorkspaceMutationLease(');
+    const enableMps = enable.indexOf('return withMpsEnablePreparation(');
+    assert.ok(enableLease > 0 && enableMps > enableLease, 'enable holds the workspace lease before MPS preparation');
+    assert.match(enable.slice(enableLease, enableMps), /operation: 'agent-enable', callerClass, waitOnReservation, instance/);
+    assert.doesNotMatch(enable.slice(0, enableLease), /\b(?:withMaintenanceLock|withMpsEnablePreparation)\(/);
     const workspace = fs.readFileSync(path.join(ROOT, 'cli/commands/workspaceUtil.js'), 'utf8');
     const reinstall = workspace.slice(workspace.indexOf('async function reinstallAgent('));
     assert.ok(reinstall.indexOf("withWorkspaceMutationLease({ operation: 'reinstall' }") < reinstall.indexOf('withMaintenanceLock(containerName'));

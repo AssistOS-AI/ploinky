@@ -3,6 +3,7 @@ import { applyHardwareLimits } from '../sandbox/hardwareLimits/reconcile.mjs';
 import { serializeHardwareAwareError } from '../sandbox/hardwareLimits/errors.mjs';
 import { validateHardwareRequest } from './authHandlers/hardwareLimitsRequest.mjs';
 import { withEdgeSelectionObserver } from '../sandbox/edgeSelectionMutations.mjs';
+import { ROUTER_REQUEST_CALLER_CLASS } from './workspaceMutationDispatch.mjs';
 
 if (parentPort) {
     try {
@@ -25,6 +26,7 @@ if (parentPort) {
             (receipt) => parentPort.postMessage({ type: 'owned-selection', receipt }),
             () => applyHardwareLimits(input, {
                 operationDeadline: deadline, authorize, isCancelled: () => Atomics.load(control, 0) === 1,
+                callerClass: ROUTER_REQUEST_CALLER_CLASS,
                 onPlan: (plan) => parentPort.postMessage({ type: 'plan', plan }),
                 onResult: (value) => parentPort.postMessage({ type: 'result', result: value }),
             }),

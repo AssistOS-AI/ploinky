@@ -7,12 +7,14 @@ import test from 'node:test';
 
 import { createUpdateCancellation } from '../../cli/commands/updateCancellation.js';
 import { buildWorkspaceIdentity } from '../../ploinky-box/identity.mjs';
-import { createBoxSupervisor } from '../../ploinky-box/supervisor.mjs';
+import { createBoxSupervisor as createSupervisor } from '../../ploinky-box/supervisor.mjs';
 import { runUpdateExec } from '../../ploinky-box/update/coreRunner.mjs';
 import { createMemoryUpdateHostState } from '../../ploinky-box/update/hostState.mjs';
 import { agentLibFixture } from '../helpers/agentlibFixture.mjs';
 import { fakeRestartCore, fakeUpdateCore } from '../helpers/fakeUpdateCore.mjs';
-import { PERMISSIVE_HOST_STATE_GUARD } from '../helpers/hostStateFixture.mjs';
+import { withFakeBoxReservation, PERMISSIVE_HOST_STATE_GUARD } from '../helpers/hostStateFixture.mjs';
+
+const createBoxSupervisor = withFakeBoxReservation(createSupervisor);
 
 // A signal that reaches the host while it proves that an in-Box writer
 // stopped. The real update runner handed its SIGINT/SIGTERM listeners back

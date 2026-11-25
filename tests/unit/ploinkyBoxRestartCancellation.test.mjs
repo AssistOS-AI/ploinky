@@ -9,11 +9,13 @@ import { createUpdateCancellation } from '../../cli/commands/updateCancellation.
 import { writeGraphSkillScope } from '../../ploinky-box/graphSkillScope.mjs';
 import { buildWorkspaceIdentity } from '../../ploinky-box/identity.mjs';
 import { buildHostSkillScope } from '../../ploinky-box/skillScope.mjs';
-import { createBoxSupervisor } from '../../ploinky-box/supervisor.mjs';
+import { createBoxSupervisor as createSupervisor } from '../../ploinky-box/supervisor.mjs';
 import { runUpdateExec } from '../../ploinky-box/update/coreRunner.mjs';
 import { createMemoryUpdateHostState } from '../../ploinky-box/update/hostState.mjs';
 import { agentLibFixture } from '../helpers/agentlibFixture.mjs';
-import { PERMISSIVE_HOST_STATE_GUARD } from '../helpers/hostStateFixture.mjs';
+import { withFakeBoxReservation, PERMISSIVE_HOST_STATE_GUARD } from '../helpers/hostStateFixture.mjs';
+
+const createBoxSupervisor = withFakeBoxReservation(createSupervisor);
 
 // An operator Ctrl+C, or a lost engine connection, during an ordinary
 // workspace `ploinky restart`. The exec client ending never ends the in-Box

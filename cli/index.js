@@ -161,6 +161,11 @@ export async function launchCli(args = process.argv.slice(2), {
         return 0;
     }
     const { commandArgs, debug } = extractGlobalDebugFlag(args);
+    if (commandArgs[0] === 'reservation') {
+        // Host-enter must precede any bootstrap capable of preparing sources.
+        const { runReservationCommand } = await import('./commands/reservationCommand.js');
+        return runReservationCommand(commandArgs.slice(1));
+    }
     if (commandArgs[0] === 'status') {
         const statusOptions = parseStatusOptions(commandArgs.slice(1), { debug });
         // Status reports the selected AgentLib source, so it needs the runtime

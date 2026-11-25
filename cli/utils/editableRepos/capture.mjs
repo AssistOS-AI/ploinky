@@ -3,6 +3,7 @@ import path from 'node:path';
 import { once } from 'node:events';
 import { createHash } from 'node:crypto';
 import { createProjection, splitProjectionPath } from './projection.mjs';
+import { withStorePreparationClaim } from '../runtime/mutationAdmission.mjs';
 
 // Content capture of a registered checkout.
 //
@@ -232,6 +233,14 @@ export async function captureContent(entry, options = {}) {
     const ref = options.ref ?? 'refs/ploinky/capture';
     if (!/^refs\/ploinky\/[A-Za-z0-9._/-]+$/u.test(ref) || ref.includes('..')
         || ref.endsWith('/') || ref.endsWith('.lock')) throw fail('invalid_capture_ref');
+    if (mode === 'write') {
+        if (!options.store?.workspaceRoot) throw fail('invalid_capture_store');
+        return withStorePreparationClaim(options.store, () => capture(entry, options, mode, ref));
+    }
+    return capture(entry, options, mode, ref);
+}
+
+async function capture(entry, options, mode, ref) {
     const project = options.projection ?? createProjection({
         sparse: entry.sparse ?? null,
         excludes: entry.excludes ?? [],

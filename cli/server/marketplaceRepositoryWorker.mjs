@@ -9,6 +9,7 @@ import { createRepositoryProcessObserver, proveRepositoryQuiescence, REPOSITORY_
 import { appendLog } from './utils/logger.js';
 import { createRepositoryDiagnostics, diagnosticIdentity, diagnosticPayload, processDiagnostic } from './marketplaceRepositoryDiagnostics.mjs';
 import { createRepositoryNamespaceObserver } from './marketplaceRepositoryNamespace.mjs';
+import { routerMutationRefusal } from './workspaceMutationDispatch.mjs';
 
 const SUPERVISOR_PATH = fileURLToPath(new URL('./marketplaceRepositorySupervisor.mjs', import.meta.url));
 export const REPOSITORY_QUEUE_LIMITS = Object.freeze({ pending: 16, bytes: 8 * 1024 * 1024, admissionMs: 600_000 });
@@ -519,6 +520,7 @@ export function createMarketplaceRepositoryRunner({
         try {
             if (expired(ticket)) throw timeout();
             if (ticket.isClosed()) throw closed();
+            ticket.checkAdmission();
             const baseline = await observer.scan();
             if (ticket.finished) return;
             const baselineDetails = observationRecord(ticket, baseline, 'baseline');
@@ -533,6 +535,7 @@ export function createMarketplaceRepositoryRunner({
             if (ticket.finished) return;
             if (expired(ticket)) throw timeout();
             if (ticket.isClosed()) throw closed();
+            ticket.checkAdmission();
             ticket.state = 'launched';
             ticket.spawnAttempted = true;
             ticket.child = spawnProcess(executablePath, [SUPERVISOR_PATH], {
@@ -574,7 +577,8 @@ export function createMarketplaceRepositoryRunner({
                 try { diagnostics.emitRetryable(ticket.operationId, retry); } catch (_) { /* Diagnostics carry no authority. */ }
                 return;
             }
-            if (error.code === 'workspace_mutation_lock_timeout' || error.code === closed().code) finish(ticket, error);
+            if (error.code === 'workspace_mutation_lock_timeout' || error.code === closed().code
+                || (!ticket.spawnAttempted && routerMutationRefusal(error))) finish(ticket, error);
             else void cancel(ticket);
         }
     }
@@ -586,7 +590,10 @@ export function createMarketplaceRepositoryRunner({
         ticket.state = 'preparing';
         void launch(ticket);
     }
-    function run({ operation, rawBodyBytes, cwd, workspaceRoot, authorize = () => true, response, diagnosticContext = {} } = {}) {
+    function run({
+        operation, rawBodyBytes, cwd, workspaceRoot, authorize = () => true,
+        checkAdmission = () => {}, response, diagnosticContext = {},
+    } = {}) {
         const bytes = rawBodyBytes + Buffer.byteLength(JSON.stringify(operation), 'utf8');
         return new Promise((resolve, reject) => {
             if (!accepting) { reject(recovery()); diagnostics.emit(); return; }
@@ -595,7 +602,7 @@ export function createMarketplaceRepositoryRunner({
                 reject(failure('marketplace_repository_busy', 'Repository operation queue is full. Retry later.')); return;
             }
             let done;
-            const ticket = { operation, bytes, cwd, workspaceRoot, authorize, response, resolve, reject,
+            const ticket = { operation, bytes, cwd, workspaceRoot, authorize, checkAdmission, response, resolve, reject,
                 contained: operation?.action === 'install_repo',
                 started: time.monotonic(),
                 diagnosticContext: { ...(diagnosticPayload(diagnosticContext) || {}),

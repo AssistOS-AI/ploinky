@@ -217,16 +217,17 @@ export function planRuntimeDependencies(input, deps = {}) {
 
 /**
  * The held workspace mutation lease, or a transient one when this process
- * holds none. Never waits: a busy workspace fails closed with a named error
- * (waiting here could invert lock order with a caller's maintenance lock).
+ * holds none. Never waits: a busy workspace yields the dependency-specific
+ * lease error, and a reservation refusal keeps its original code and details.
+ * Waiting here could invert lock order with a caller's maintenance lock.
  */
-export function resolveDependencyLease(lease = null) {
+export function resolveDependencyLease(lease = null, { instance } = {}) {
     if (lease) return { lease: assertWorkspaceMutationLease(lease), release() {} };
     const held = heldWorkspaceMutationLease();
     if (held) return { lease: held, release() {} };
     let transient;
     try {
-        transient = createWorkspaceMutationLease({ operation: 'dependency-preparation' });
+        transient = createWorkspaceMutationLease({ operation: 'dependency-preparation', instance });
     } catch (error) {
         if (error?.code !== 'PLOINKY_WORKSPACE_MUTATION_BUSY') throw error;
         throw dependencyStoreError('PLOINKY_DEPS_WORKSPACE_LEASE_BUSY',
@@ -275,7 +276,8 @@ export function noCacheDependencyRecord(reason, { family, runtimeKey = null, ima
  */
 export function prepareRuntimeDependencies(input, { lease = null, consumer, reinstall = false, operation = 'runtime-start' } = {}, deps = {}) {
     const s = seams(deps);
-    const held = s.resolveLease(lease);
+    const scope = { instance: input.registration };
+    const held = s.resolveLease(lease, scope);
     try {
         const plan = planRuntimeDependencies(input, deps);
         const result = s.store.ensureAgentGeneration(held.lease, {
@@ -293,7 +295,7 @@ export function prepareRuntimeDependencies(input, { lease = null, consumer, rein
             readerReceipt: result.readerReceipt,
             status: result.status,
             updateConsumer(patch) {
-                const current = s.resolveLease(lease);
+                const current = s.resolveLease(lease, scope);
                 try { return s.store.updateReaderReceipt(current.lease, result.readerReceipt, patch); }
                 finally { current.release(); }
             },
@@ -323,7 +325,7 @@ export function issueDependencyRebuildRequest(registration, { lease = null } = {
     const s = seams(deps);
     const registrationId = registrationIdFor(registration);
     if (!registrationId) throw dependencyStoreError('PLOINKY_DEPS_REGISTRATION_REQUIRED', 'a rebuild request needs one exact registration');
-    const held = s.resolveLease(lease);
+    const held = s.resolveLease(lease, { instance: registration });
     try {
         let issued = null;
         s.store.updateRebuildState(held.lease, registrationId, (state) => {
@@ -355,7 +357,7 @@ export function issueDependencyRebuildRequest(registration, { lease = null } = {
 export function settleDependencyRebuildRequest(registration, token, { lease = null, outcome, error = null } = {}, deps = {}) {
     const s = seams(deps);
     const registrationId = registrationIdFor(registration);
-    const held = s.resolveLease(lease);
+    const held = s.resolveLease(lease, { instance: registration });
     try {
         return s.store.updateRebuildState(held.lease, registrationId, (state) => {
             if (state.desired?.token !== token) return state;
@@ -455,7 +457,7 @@ export function attachAdmittedDependencies(record, { consumer, lease = null }, d
     const s = seams(deps);
     const admitted = admittedDependencyRecord(record);
     if (admitted.mode === 'store') {
-        const held = s.resolveLease(lease);
+        const held = s.resolveLease(lease, { instance: consumer?.containerName || consumer?.registration });
         try {
             const handle = s.store.acquireAttachmentReceipt(held.lease, {
                 objectId: admitted.objectId,

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { createOperationRecord, sanitizeReason } from '../../commands/updateOutcome.js';
 import { DEFAULT_NETWORK_TIMEOUT_MS, describeGitFailure, runGit } from './gitExec.js';
 import { acquireCheckoutLock } from './checkoutLock.js';
+import { withMutationClaim } from '../runtime/mutationAdmission.mjs';
 import { registeredRepositoryFor } from '../editableRepos/registry.mjs';
 
 // One verified Git update contract for every `ploinky update` writer:
@@ -372,7 +373,18 @@ export function controllerPathRecord({ repoPath, phase, id, aliases = [], requir
  *   unreachable remote is a named skip (generic workspace behavior)
  * @returns {object} frozen operation record from updateOutcome.createOperationRecord
  */
-export function updateCheckoutFastForward({
+export function updateCheckoutFastForward(options) {
+    return withMutationClaim({ operation: 'verified-update', requireQuiescenceOnOwnerDeath: true }, () => updateClaimedCheckout(options));
+}
+
+// The physical host owns its Ploinky source checkout. Its supervisor holds the
+// workspace lock (and enters the running Box), then locks this exact source.
+export function updateHostCheckoutFastForward(options, { lock, lockIdentity }) {
+    lock.assertHeld(lockIdentity);
+    return updateClaimedCheckout(options);
+}
+
+function updateClaimedCheckout({
     repoPath,
     phase,
     id,

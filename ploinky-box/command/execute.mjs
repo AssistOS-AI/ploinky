@@ -4,6 +4,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { boxWorkspaceExecOptions } from '../contract/workspace-root.mjs';
 import { buildEngineProcessEnvironment } from '../process.mjs';
 import { parseHostPort } from '../ports.mjs';
+import { mutationExecArgs } from '../hostMutationAdmission.mjs';
 
 function signalExitCode(signal) {
     const number = os.constants.signals[signal];
@@ -22,6 +23,7 @@ export function buildContainerExecArgs(containerId, commandArgv, {
     logStream = false,
     forwardStdin = false,
     colorOutput = false,
+    admissionEnv,
 } = {}) {
     const workdir = boxWorkspaceExecOptions(workspaceRoot);
     const args = ['container', 'exec'];
@@ -39,6 +41,7 @@ export function buildContainerExecArgs(containerId, commandArgv, {
         })}`,
         ...(logStream ? ['--env', 'PLOINKY_BOX_LOG_STREAM=1'] : []),
         ...(colorOutput === true ? ['--env', 'PLOINKY_COLOR=1'] : []),
+        ...mutationExecArgs(admissionEnv),
         ...Object.entries(skillScopeEnv).flatMap(([key, value]) => ['--env', `${key}=${value}`]),
         '--user', 'podman',
         ...workdir,

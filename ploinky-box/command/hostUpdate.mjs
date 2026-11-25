@@ -7,7 +7,7 @@ import {
     resolvePloinkyUpdateScope,
 } from '../../cli/commands/ploinkyUpdateScope.js';
 import { isGitRepo, updatePloinkySelf } from '../../cli/commands/updateService.js';
-import { GIT_UPDATE_STRATEGY } from '../../cli/utils/git/verifiedUpdate.js';
+import { GIT_UPDATE_STRATEGY, updateHostCheckoutFastForward } from '../../cli/utils/git/verifiedUpdate.js';
 import { acquireSourceLock, ploinkySourceLockIdentity } from '../../cli/utils/git/sourceLock.js';
 import { boxWorkspacePath } from '../contract/workspace-root.mjs';
 import { PloinkyBoxError } from '../errors.mjs';
@@ -116,6 +116,7 @@ export async function updateHostPloinkySource({
                 interactiveSession: false,
                 phase: 'host-ploinky',
                 heldSourceLock: { lockIdentity: source.lockIdentity, lock },
+                updateCheckout: options => updateHostCheckoutFastForward(options, { lock, lockIdentity: source.lockIdentity }),
                 ...(boxMarkerPath ? { boxMarkerPath } : {}),
             });
         } catch (error) {

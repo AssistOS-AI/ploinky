@@ -26,6 +26,7 @@ import { resolveLlmRuntimeAdmissionContext } from '../../sandbox/docker/llmRunti
 import { isSessionRevoked } from '../auth/sessionRevocations.js';
 import { createHardwareApplyAuthority } from '../hardwareLimitsApplyAuthority.mjs';
 import { readStoreAvailabilityProjections } from '../hardwareAvailabilityProjections.mjs';
+import { assertRouterMutationAdmitted, routerMutationRefusal } from '../workspaceMutationDispatch.mjs';
 
 export const HARDWARE_HELP = Object.freeze({
     authority: 'Workspace-capable agents may read the workspace master key and forge administrator cookie/CSRF requests. This exposure is accepted for v1.',
@@ -221,6 +222,10 @@ export function buildHardwareLimitsState({ context, installed, registry, routing
 }
 
 export function hardwareHttpError(error) {
+    const refusal = routerMutationRefusal(error);
+    if (refusal) {
+        return { status: refusal.status, body: { ok: false, error: refusal.code, message: refusal.message } };
+    }
     const hardwareOutcome = findHardwareOutcome(error);
     if (hardwareOutcome) return { status: hardwareOutcome.state === 'blocked' ? 424 : 422, body: { ok: false, error: hardwareOutcome.code, message: hardwareOutcome.state === 'blocked' ? hardwareOutcome.rootCause.reason : hardwareOutcome.reason, fix: hardwareOutcome.rootCause.fix, hardwareOutcome } };
     const allowed = new Set(['not_in_box', 'invalid_json', 'invalid_limits', 'unknown_action', 'unknown_agent', 'unknown_container', 'revision_conflict', 'identity_changed', 'identity_unrepresentable', 'store_busy', 'hardware_limits_transition', 'apply_in_progress', 'apply_timeout', 'hardware_cleanup_failed', 'apply_recovery_required', 'hardware_limits_off', 'controller_unavailable', 'gpu_sharing_unavailable', 'image_preparation_required', 'exceeds_envelope', 'store_unreadable', 'audit_pending']);
@@ -292,6 +297,7 @@ export async function handleHardwareLimitsRoutes(req, res, parsedUrl, {
             return (authority ? authority.isCurrent() : verifyLease() === true) && verifyMutation(req)?.ok === true;
         };
         if (body.action === 'apply') {
+            assertRouterMutationAdmitted('hardware-apply');
             const result = await apply({ expectedToken: body.expectedToken, containers: body.containers }, {
                 onOwnedSelection: (receipt) => authority?.accept(receipt) === true,
                 authorize: async () => {

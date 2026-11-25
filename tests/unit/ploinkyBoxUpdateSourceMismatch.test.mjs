@@ -11,10 +11,12 @@ import { runOuterCli } from '../../ploinky-box/bin/ploinky-box.mjs';
 import { updateHostPloinkySource } from '../../ploinky-box/command/hostUpdate.mjs';
 import { BOX_SOURCE_MISMATCH, validateContainerConfiguration } from '../../ploinky-box/contract/container.mjs';
 import { buildWorkspaceIdentity } from '../../ploinky-box/identity.mjs';
-import { createBoxSupervisor } from '../../ploinky-box/supervisor.mjs';
+import { createBoxSupervisor as createSupervisor } from '../../ploinky-box/supervisor.mjs';
 import { createMemoryUpdateHostState, UPDATE_STATE_KINDS } from '../../ploinky-box/update/hostState.mjs';
 import { writeAgentLibCheckout } from '../helpers/agentlibFixture.mjs';
-import { PERMISSIVE_HOST_STATE_GUARD } from '../helpers/hostStateFixture.mjs';
+import { withFakeBoxReservation, PERMISSIVE_HOST_STATE_GUARD } from '../helpers/hostStateFixture.mjs';
+
+const createBoxSupervisor = withFakeBoxReservation(createSupervisor);
 
 // Never read the global, system or XDG Git policy of the machine running this.
 const isolation = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ploinky-source-mismatch-env-')));
@@ -105,6 +107,8 @@ function fixture(t) {
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const workspace = path.join(root, 'workspace');
     fs.mkdirSync(path.join(workspace, '.ploinky'), { recursive: true });
+    fs.mkdirSync(path.join(workspace, '.data'));
+    fs.writeFileSync(path.join(workspace, '.data', '.layout.json'), '{"version":4}');
     const identity = buildWorkspaceIdentity(workspace, { markerFound: true });
     // The executing checkout sits inside the update folder, so a full update
     // would self-update it; the Box was created by a sibling checkout.
@@ -131,7 +135,15 @@ function hostCli(f, discover) {
         launchCwd: f.workspace,
         repositoryRoot: f.host,
         discover() { events.push('discover'); return discover(); },
-        lockManager: { async acquire() { events.push('workspace-lock'); throw new Error('no workspace lock expected'); } },
+        lockManager: {
+            async acquire() {
+                events.push('workspace-lock');
+                return {
+                    assertHeld() { assert.equal(events.at(-1) === 'workspace-unlock', false); },
+                    release() { events.push('workspace-unlock'); },
+                };
+            },
+        },
         updateHostState: store,
         env: {},
         stdout: { write() {} },
@@ -184,12 +196,10 @@ test('a full update from another checkout refuses before pulling its in-folder c
     assert.equal(run.reports[0].result.exitCode, 1);
 });
 
-test('a matching, absent or undiscoverable Box still lets the host self-update pull', async (t) => {
+test('a matching or absent Box lets the host self-update under the workspace lock, then relaunch', async (t) => {
     const cases = [
         ['matching Box', f => () => ownedBox(f.host)],
         ['absent Box', () => () => ({ state: 'absent', handles: null })],
-        ['foreign Box', f => () => ({ ...ownedBox(f.creator), state: 'foreign' })],
-        ['discovery error', () => () => { throw new Error('engine unavailable'); }],
     ];
     for (const [name, discover] of cases) {
         const f = fixture(t);
@@ -197,7 +207,9 @@ test('a matching, absent or undiscoverable Box still lets the host self-update p
         assert.equal(await run.promise, 0, name);
         assert.equal(git(f.host, 'rev-parse', 'HEAD'), f.hostRemote.tip, `${name}: the host checkout fast-forwarded`);
         assert.equal(fs.readFileSync(path.join(f.host, 'version.txt'), 'utf8'), 'two\n', name);
-        assert.deepEqual(run.events, ['discover', 'host-update', 'relaunch'], name);
+        assert.deepEqual(run.events.filter(event => event !== 'discover'), [
+            'workspace-lock', 'host-update', 'workspace-unlock', 'relaunch',
+        ], name);
     }
 });
 

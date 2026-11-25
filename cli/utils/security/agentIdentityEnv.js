@@ -1,3 +1,4 @@
+import { MUTATION_AUTHORITY_ENV_NAMES } from '../runtime/admission/environment.mjs';
 import { SKILL_SCOPE_ENV_NAMES } from '../../../ploinky-box/skillScope.mjs';
 import { AGENTLIB_RESERVED_ENV_NAMES, BOX_IMAGE_ID_ENV } from '../../../agentlib/contract.mjs';
 import { PUBLIC_ROUTER_HOSTS_ENV } from '../publicRouterHosts.mjs';
@@ -118,6 +119,7 @@ export const GENERATED_RUNTIME_ENV_NAMES = Object.freeze([
 const GENERATED_RUNTIME_SOURCE_NAMES = GENERATED_RUNTIME_ENV_NAMES.map((name) => `PLOINKY_ENV_SOURCE_${name}`);
 
 export const RESERVED_AGENT_ENV_NAMES = Object.freeze([
+    ...MUTATION_AUTHORITY_ENV_NAMES,
     'PLOINKY_MASTER_KEY',
     'PLOINKY_DERIVED_MASTER_KEY',
     'PLOINKY_TURN_SHARED_SECRET',

@@ -73,6 +73,7 @@ import {
     withNetworkLifecycleLockAsync,
 } from '../sandbox/networkLifecycle.js';
 import { withHeldOrAcquiredWorkspaceMutationLease } from './runtime/maintenanceLocks.js';
+import { carrierFromEnvironment, showReservation } from './runtime/mutationAdmission.mjs';
 import {
     admitManifestRuntimeCapabilities,
     assertRuntimeAdmissionCurrent,
@@ -467,6 +468,54 @@ export function registeredEnableContainerName(map, { canonicalName, alias = '', 
     return staged || canonicalName;
 }
 
+function agentEnableContainerName(map, { repoName, shortAgentName, alias }) {
+    return registeredEnableContainerName(map, {
+        canonicalName: getAgentContainerName(alias || shortAgentName, repoName), alias, shortAgentName, repoName,
+    });
+}
+
+function matchesEnableSource(target, record) {
+    if (!record) return !target.alias;
+    return record.type === 'agent'
+        && record.repoName === target.repoName
+        && record.agentName === target.shortAgentName
+        && (record.alias || '') === target.alias;
+}
+
+function boundEnableTarget(target, registry) {
+    const containerName = agentEnableContainerName(registry, target);
+    const resolved = { ...target, containerName };
+    return matchesEnableSource(resolved, registry[containerName]) ? resolved : null;
+}
+
+function resolveEnableTarget(request) {
+    const normalized = normalizeEnableArgs(request.agentName, request.mode, request.repoNameParam);
+    const { manifestPath, repo: repoName, shortAgentName } = findAgent(normalized.agentName);
+    const target = { manifestPath, repoName, shortAgentName, alias: normalizeAlias(request.aliasParam) };
+    return boundEnableTarget(target, readAgentRegistrySnapshot());
+}
+
+function scopedEnableTarget(request, callerClass) {
+    if (callerClass === 'router-request') return null;
+    const carrier = carrierFromEnvironment();
+    if (!carrier?.reservationId) return null;
+    const reservation = showReservation();
+    if (reservation?.id !== carrier.reservationId || reservation.kind !== 'agent-update') return null;
+    try {
+        return resolveEnableTarget(request);
+    } catch (_) {
+        // A child needs a resolved target before the reservation can admit it.
+        return null;
+    }
+}
+
+function assertEnableTarget(expected, actual) {
+    if (!expected || (actual && Object.keys(expected).every(key => expected[key] === actual[key]))) return;
+    throw Object.assign(new Error('The reserved agent enable target changed before launch.'), {
+        code: 'PLOINKY_RUNTIME_INPUT_CHANGED',
+    });
+}
+
 function planAgentEnable({
     agentName,
     mode,
@@ -499,15 +548,12 @@ function planAgentEnable({
             throw new Error('alias already exists');
         }
     }
-    const containerBaseName = alias || shortAgentName;
     // A staged runtime replacement keeps running under NAME__candidate_<12 hex> (see
     // replacementCandidateContainerName), and the registry keeps that key. Re-enabling the agent,
     // for example in another mode, must name that registered runtime as its predecessor: a fresh
     // canonical name would leave it running on the route's host port and the new container could
     // not bind it.
-    const containerName = registeredEnableContainerName(map, {
-        canonicalName: getAgentContainerName(containerBaseName, repoName), alias, shortAgentName, repoName,
-    });
+    const containerName = agentEnableContainerName(map, { repoName, shortAgentName, alias });
     const routeKey = alias || shortAgentName;
     const instanceName = alias || shortAgentName;
     const manifestAuthMode = resolveManifestAuthMode(manifest);
@@ -788,6 +834,7 @@ export function prepareAgentEnableBatch(requests, {
     hardwareAdmission = 'strict',
     hardwareContext,
     boxMarkerOptions,
+    expectedTarget,
 } = {}) {
     if (!Array.isArray(requests)) {
         throw new Error('prepare agent enable batch: requests must be an array');
@@ -808,6 +855,11 @@ export function prepareAgentEnableBatch(requests, {
             ...(hardwareContext !== undefined ? { hardwareContext } : {}),
             ...(boxMarkerOptions !== undefined ? { boxMarkerOptions } : {}),
         });
+    }
+    if (expectedTarget) {
+        const [{ request, input }] = resolvedRequests;
+        const target = { ...input, alias: normalizeAlias(request.aliasParam) };
+        assertEnableTarget(expectedTarget, boundEnableTarget(target, readAgentRegistrySnapshot()));
     }
     const initialized = initializeFreshEdgeRoutingSources({ workspaceRoot: PLOINKY_WORKSPACE_ROOT });
     const generationFiles = (() => {
@@ -1020,9 +1072,11 @@ export async function withMpsEnablePreparation(request, stage, {
     network = withNetworkLifecycleLock, preview = previewAgentEnable,
     loadMps = () => import('../sandbox/hardwareLimits/mpsLifecycle.mjs'),
     assertNotDraining = assertAgentServiceNotDraining,
+    expectedTarget,
 } = {}) {
     return network(async (networkLifecycleCapability) => {
         const { plan, predecessor } = preview(request);
+        assertEnableTarget(expectedTarget, matchesEnableSource(plan, predecessor) ? plan : null);
         // The launch would refuse an operator drain anyway. Refuse before anything
         // is retired or inactivated, so the other routes stay served.
         assertNotDraining(plan.containerName, { expectedPredecessor: registeredRuntimeTuple(predecessor) });
@@ -1039,19 +1093,18 @@ export async function enableAgent(agentName, mode, repoNameParam, aliasParam, au
     // mutation lease (reusing one this process already holds) for the whole
     // operation, before any runtime lock. The GPU peers are coordinated (under
     // the network lifecycle lock) only after the lease is held.
-    return withHeldOrAcquiredWorkspaceMutationLease({ operation: 'agent-enable' }, async () => {
+    const { callerClass, waitOnReservation } = authOptions;
     const request = { agentName, mode, repoNameParam, aliasParam, authModeParam, authOptions };
+    const expectedTarget = scopedEnableTarget(request, callerClass);
+    const instance = expectedTarget?.containerName;
+    return withHeldOrAcquiredWorkspaceMutationLease({
+        operation: 'agent-enable', callerClass, waitOnReservation, instance,
+    }, async () => {
+    if (expectedTarget) assertEnableTarget(expectedTarget, resolveEnableTarget(request));
     return withMpsEnablePreparation(request, async ({ mps, mpsLaunch }) => {
     let prepared;
     try {
-        prepared = prepareAgentEnableBatch([{
-            agentName,
-            mode,
-            repoNameParam,
-            aliasParam,
-            authModeParam,
-            authOptions,
-        }], { reason: 'agent-enable-prelaunch' });
+        prepared = prepareAgentEnableBatch([request], { reason: 'agent-enable-prelaunch', expectedTarget });
     } catch (error) {
         throw wrapLifecycleError(
             `enable agent: candidate generation rejected: ${error?.message || error}`,
@@ -1191,7 +1244,7 @@ export async function enableAgent(agentName, mode, repoNameParam, aliasParam, au
             error,
         );
     }
-    });
+    }, { expectedTarget });
     });
 }
 
@@ -1229,9 +1282,11 @@ function removeDisabledRoutes(routing, disabledRecords) {
 function withAgentDisableLocks(operation, dependencies, callback) {
     const withWorkspaceLease = dependencies.withWorkspaceLeaseImpl || withHeldOrAcquiredWorkspaceMutationLease;
     const withNetworkLock = dependencies.withNetworkLockImpl || withNetworkLifecycleLockAsync;
-    const leaseOptions = dependencies.workspaceLeaseWaitMs === undefined
-        ? { operation }
-        : { operation, waitTimeoutMs: dependencies.workspaceLeaseWaitMs };
+    const leaseOptions = {
+        operation,
+        ...(dependencies.callerClass ? { callerClass: dependencies.callerClass } : {}),
+        ...(dependencies.workspaceLeaseWaitMs === undefined ? {} : { waitTimeoutMs: dependencies.workspaceLeaseWaitMs }),
+    };
     return withWorkspaceLease(leaseOptions, () => withNetworkLock(
         () => callback(),
         { waitMs: dependencies.networkLockWaitMs ?? NETWORK_LOCK_WAIT_MS },

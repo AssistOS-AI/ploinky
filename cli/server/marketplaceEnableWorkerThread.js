@@ -4,6 +4,7 @@ import { enableAgent } from '../utils/agents.js';
 import { findEnabledDirectiveRecord } from '../utils/runtime/bootstrapManifest.js';
 import { findHardwareOutcome } from '../sandbox/hardwareLimits/errors.mjs';
 import { withHeldOrAcquiredWorkspaceMutationLease } from '../utils/runtime/maintenanceLocks.js';
+import { ROUTER_REQUEST_CALLER_CLASS } from './workspaceMutationDispatch.mjs';
 
 function boundedString(value, fallback = '') {
     const text = String(value || '').trim();
@@ -43,18 +44,23 @@ export async function runMarketplaceEnableRequest(data, {
         agentRef,
         mode || undefined,
         mode === 'devel' ? repoName : undefined,
+        alias || undefined,
+        undefined,
+        { callerClass: ROUTER_REQUEST_CALLER_CLASS, ...(profile ? { profile } : {}) },
     ];
-    if (alias || profile) args.push(alias || undefined, undefined, { profile: profile || undefined });
     return enable(...args);
 }
 
 if (parentPort) try {
     const operationId = boundedString(workerData?.operationId);
     if (!/^[0-9a-f-]{36}$/.test(operationId)) throw new Error('Marketplace worker operation identity is missing.');
+    if (workerData.callerClass !== ROUTER_REQUEST_CALLER_CLASS) throw new Error('Marketplace worker caller class is invalid.');
     // An abnormal thread end cannot prove its subprocesses or installer
     // containers stopped. Such a lease survives owner death until Box recovery.
     const result = await withHeldOrAcquiredWorkspaceMutationLease({
-        operation: `marketplace-enable:${operationId}`, requireQuiescenceOnOwnerDeath: true,
+        operation: `marketplace-enable:${operationId}`,
+        callerClass: workerData.callerClass,
+        requireQuiescenceOnOwnerDeath: true,
     }, (lease) => {
         parentPort?.postMessage({ type: 'workspace-lease', token: lease.token });
         return runMarketplaceEnableRequest(workerData);

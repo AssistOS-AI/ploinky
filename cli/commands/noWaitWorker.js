@@ -1318,6 +1318,7 @@ export async function withActiveNoWaitWorkerLifecycleLease(identity, callback, {
         if (remainingMs <= 0) break;
         const result = await withLeaseFn({
             operation,
+            instance: identity.containerName,
             waitTimeoutMs: remainingMs,
             retryIntervalMs: Math.min(1000, boundedPollIntervalMs),
         }, async () => {

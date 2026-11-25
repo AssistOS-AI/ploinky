@@ -44,7 +44,7 @@ import {
 } from '../../ploinky-box/seccomp.mjs';
 import { buildHostSkillScope } from '../../ploinky-box/skillScope.mjs';
 import {
-    createBoxSupervisor,
+    createBoxSupervisor as createSupervisor,
     formatGpuGrantResult,
     formatGpuGrantStatus,
 } from '../../ploinky-box/supervisor.mjs';
@@ -63,8 +63,10 @@ import {
 import { fakeRestartCore, fakeUpdateCore } from '../helpers/fakeUpdateCore.mjs';
 import { discoverVulkanRenderNode } from '../../ploinky-box/gpuVulkan.mjs';
 import { makeTree } from './fixtures/render-query/make-trees.mjs';
-import { PERMISSIVE_HOST_STATE_GUARD } from '../helpers/hostStateFixture.mjs';
+import { withFakeBoxReservation, PERMISSIVE_HOST_STATE_GUARD } from '../helpers/hostStateFixture.mjs';
 import { hostStateFixtureMounts } from '../helpers/hostStateFixture.mjs';
+
+const createBoxSupervisor = withFakeBoxReservation(createSupervisor);
 
 test('contract: container device set accepts the render-node wiring', (t) => {
     const state = boxFixture(t);

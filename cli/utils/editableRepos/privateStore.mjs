@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { createProjection } from './projection.mjs';
+import { withStorePreparationClaim } from '../runtime/mutationAdmission.mjs';
 
 // The controller-owned bare store for one registered repository. Every git
 // process here runs with an environment built from nothing, against this store
@@ -301,6 +302,10 @@ export function createPrivateStore(name, options = {}) {
     // tip and that tip is the expected commit.
     async function importBundle(stream, expectCommit) {
         if (!validOid.test(expectCommit || '')) throw new Error('invalid_expected_commit');
+        return withStorePreparationClaim({ workspaceRoot: root }, () => importIntoStore(stream, expectCommit));
+    }
+
+    async function importIntoStore(stream, expectCommit) {
         init();
         const temporary = fs.mkdtempSync(path.join(parent, '.bundle-'));
         const file = path.join(temporary, 'input.bundle');
@@ -344,6 +349,10 @@ export function createPrivateStore(name, options = {}) {
 
     function projectTree(commit, options = {}) {
         if (!validOid.test(commit || '')) throw new Error('invalid_commit');
+        return withStorePreparationClaim({ workspaceRoot: root }, () => writeProjection(commit, options));
+    }
+
+    function writeProjection(commit, options) {
         init();
         const project = createProjection(options);
         const root = new Map();

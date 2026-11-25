@@ -570,19 +570,23 @@ test('the enable worker request skips an existing dependency record and keeps th
         { status: 'already-enabled' },
         'a replay reports already-enabled and creates nothing',
     );
-    assert.deepEqual(calls, [['webmeet/liveKitServerAgent', undefined, undefined]]);
+    const routerRequest = { callerClass: 'router-request' };
+    assert.deepEqual(calls, [['webmeet/liveKitServerAgent', undefined, undefined, undefined, undefined, routerRequest]]);
 
     // A request without ifMissing never looks for a record, and its root arguments are unchanged.
     calls.length = 0; found.length = 0;
     await runMarketplaceEnableRequest({ agentRef: 'webmeet/webmeetAgent', mode: 'global' }, { enableAgent, findEnabledRecord });
     await runMarketplaceEnableRequest({ agentRef: 'repo/agent', mode: 'devel' }, { enableAgent, findEnabledRecord });
-    assert.deepEqual(calls, [['webmeet/webmeetAgent', 'global', undefined], ['repo/agent', 'devel', 'repo']]);
+    assert.deepEqual(calls, [
+        ['webmeet/webmeetAgent', 'global', undefined, undefined, undefined, routerRequest],
+        ['repo/agent', 'devel', 'repo', undefined, undefined, routerRequest],
+    ]);
     assert.deepEqual(found, []);
 
     // A dependency carries its own alias and profile.
     calls.length = 0;
     await runMarketplaceEnableRequest({ agentRef: 'repo/dep', alias: 'primary', profile: 'dev', ifMissing: true }, { enableAgent, findEnabledRecord });
-    assert.deepEqual(calls, [['repo/dep', undefined, undefined, 'primary', undefined, { profile: 'dev' }]]);
+    assert.deepEqual(calls, [['repo/dep', undefined, undefined, 'primary', undefined, { ...routerRequest, profile: 'dev' }]]);
     assert.deepEqual(found.at(-1), { spec: 'repo/dep', alias: 'primary' });
 });
 
@@ -613,6 +617,7 @@ test('the worker forwards alias, profile and ifMissing in its worker data', asyn
     assert.equal(received.alias, 'primary');
     assert.equal(received.profile, 'dev');
     assert.equal(received.ifMissing, true);
+    assert.equal(received.callerClass, 'router-request');
     await runMarketplaceEnableWorker({ agentRef: 'repo/root', mode: 'global' }, { WorkerClass: CapturingWorker });
     assert.equal(received.alias, '');
     assert.equal(received.ifMissing, false);

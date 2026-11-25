@@ -8,7 +8,7 @@ import test from 'node:test';
 import { BOX_IMAGE_REFERENCE, BOX_LABELS } from '../../ploinky-box/constants.mjs';
 import { createGpuGrantStore } from '../../ploinky-box/gpuGrant.mjs';
 import { buildWorkspaceIdentity } from '../../ploinky-box/identity.mjs';
-import { createBoxSupervisor } from '../../ploinky-box/supervisor.mjs';
+import { createBoxSupervisor as createSupervisor } from '../../ploinky-box/supervisor.mjs';
 import {
     createHardwareGateStore,
     formatLimitsStatus,
@@ -326,8 +326,10 @@ import {
     nestedPodmanSeccompProfileContract,
     nestedPodmanSeccompProfilePath,
 } from '../../ploinky-box/seccomp.mjs';
-import { PERMISSIVE_HOST_STATE_GUARD } from '../helpers/hostStateFixture.mjs';
+import { withFakeBoxReservation, PERMISSIVE_HOST_STATE_GUARD } from '../helpers/hostStateFixture.mjs';
 import { hostStateFixtureMounts } from '../helpers/hostStateFixture.mjs';
+
+const createBoxSupervisor = withFakeBoxReservation(createSupervisor);
 
 const INBOX_READY = JSON.stringify({ state: 'running', initialized: true, routingConfigured: true, trackedAgents: 1, runningAgents: 1, warnings: [] });
 

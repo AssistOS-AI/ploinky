@@ -1,3 +1,4 @@
+import { MUTATION_AUTHORITY_ENV_NAMES } from '../runtime/admission/environment.mjs';
 import path from 'path';
 import { SECRETS_FILE } from '../config.js';
 import { readSecretsFile } from './encryptedSecretsFile.js';
@@ -7,6 +8,10 @@ import { REPOS_SOURCE_ENV } from '../reposSource.mjs';
 
 export function isPublicationHandle(name) {
     return String(name).startsWith('publication/');
+}
+
+export function isControllerOnlySecret(name) {
+    return isPublicationHandle(name) || MUTATION_AUTHORITY_ENV_NAMES.includes(name);
 }
 
 /**
@@ -30,7 +35,7 @@ export function loadSecretsFile() {
  * @returns {string|undefined} The secret value or undefined
  */
 export function getSecret(secretName) {
-    if (isPublicationHandle(secretName)) return undefined;
+    if (isControllerOnlySecret(secretName)) return undefined;
     // First check environment
     if (process.env[secretName] !== undefined) {
         return process.env[secretName];
@@ -58,7 +63,7 @@ export function getSecrets(secretNames) {
     const envSecrets = loadEnvFile();
 
     for (const name of secretNames) {
-        if (isPublicationHandle(name)) continue;
+        if (isControllerOnlySecret(name)) continue;
         // Environment takes precedence
         if (process.env[name] !== undefined) {
             secrets[name] = process.env[name];
@@ -88,7 +93,7 @@ export function validateSecrets(requiredSecrets) {
     const envSecrets = loadEnvFile();
 
     for (const name of requiredSecrets) {
-        if (isPublicationHandle(name)) {
+        if (isControllerOnlySecret(name)) {
             missing.push(name);
         } else if (process.env[name] !== undefined) {
             source[name] = 'environment';

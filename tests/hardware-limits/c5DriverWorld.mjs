@@ -276,6 +276,17 @@ export function createDowngradeWorld({
         query(command, args, options = {}) {
             const id = args[args.length - 1];
             const ok = (stdout = '') => ({ ok: true, status: 0, stdout, stderr: '', error: null, signal: null });
+            const core = args.indexOf('/opt/ploinky/bin/ploinky-local');
+            if (core >= 0 && args[core + 1] === 'reservation') {
+                const target = args[core - 1];
+                if (!running(target)) return { ok: false, status: 125, stdout: '', stderr: 'Error: container is not running' };
+                const markerId = args[args.indexOf('--marker') + 1];
+                if (args[core + 2] === 'host-enter' && args[args.indexOf('--generation') + 1] === target) {
+                    return ok(JSON.stringify({ status: 'marker', markerId }));
+                }
+                if (args[core + 2] === 'host-exit') return ok(JSON.stringify({ removed: true }));
+                throw new Error('Unexpected reservation exec in the offline hardware driver');
+            }
             if (args[0] === 'info') return ok(JSON.stringify(info));
             if (args[0] === 'container' && args[1] === 'inspect' && args.includes('--format') && args[args.indexOf('--format') + 1] === INSPECT) {
                 const entry = containers.get(id);

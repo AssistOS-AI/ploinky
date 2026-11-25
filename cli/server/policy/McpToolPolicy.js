@@ -90,6 +90,10 @@ export class McpToolPolicy {
     // persisted entry (e.g. admin-edited) always wins and is never overwritten.
     bootstrapDefaults(defaults = []) {
         if (!Array.isArray(defaults) || !defaults.length) return { added: 0 };
+        const current = this._repo.snapshot();
+        if (current.ok && defaults.every(({ agent, tool }) => current.index.mcp.has(`${agent} ${tool}`))) {
+            return { added: 0 };
+        }
         let added = 0;
         try {
             this._repo.mutate((state) => {
@@ -113,9 +117,10 @@ export class McpToolPolicy {
                     added += 1;
                 }
                 return state;
-            });
+            }, { operation: 'policy-bootstrap' });
         } catch (err) {
             console.error(`[ploinky] MCP policy bootstrap skipped: ${err?.message || err}`);
+            added = 0;
         }
         return { added };
     }

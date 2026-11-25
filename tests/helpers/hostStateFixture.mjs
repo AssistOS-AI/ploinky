@@ -17,6 +17,23 @@ export const PERMISSIVE_HOST_STATE_GUARD = Object.freeze({
     retireUnmaskedHostState() { return null; },
 });
 
+// Legacy lifecycle fixtures model uncontended Box admission. Dedicated
+// admission tests exercise the exact execs and refusal behavior separately.
+function fakeBoxReservationQuery(_engine, args) {
+    const action = args[args.indexOf('reservation') + 1];
+    if (action === 'host-enter') {
+        const markerId = args[args.indexOf('--marker') + 1];
+        return { ok: true, stdout: JSON.stringify({ status: 'marker', markerId }) };
+    }
+    if (action === 'host-exit') return { ok: true, stdout: '{"removed":true}' };
+    if (action === 'mark-recovery') return { ok: true, stdout: '{"marked":false}' };
+    throw new Error(`Unexpected Box reservation fixture command ${action}`);
+}
+
+export function withFakeBoxReservation(createSupervisor) {
+    return options => createSupervisor({ queryReservation: fakeBoxReservationQuery, ...options });
+}
+
 /** A quiescence seam for direct `reconcileBoxContainer` calls: nothing runs. */
 export function quiescentEngine() {
     return [];

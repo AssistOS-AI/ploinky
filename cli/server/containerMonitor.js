@@ -18,6 +18,7 @@ import {
     releaseWorkspaceMutationLease,
     runWithWorkspaceMutationLease,
 } from '../utils/runtime/maintenanceLocks.js';
+import { assertMutationAdmitted } from '../utils/runtime/mutationAdmission.mjs';
 import {
     cleanupExactAgentRuntimeCandidate,
     ensureAgentService,
@@ -473,6 +474,10 @@ function withdrawFailedRuntime(monitor, target) {
             reason: 'probe-failure',
         })
         : null;
+    if (deferRestartForReservation(monitor, target, `watchdog-restart:${target.containerName}`)) {
+        target.pendingScopedDrain = owner;
+        return 'deferred';
+    }
     if (owner) {
         const commitWithdrawal = monitor.commitWithdrawalEdgeRoutingGeneration || commitWithdrawalEdgeRoutingGeneration;
         const withApplyLock = monitor.withEdgeGenerationApplyLock || withEdgeGenerationApplyLock;
@@ -1452,10 +1457,34 @@ export function syncManagedContainers(monitor) {
     }
 }
 
+function deferRestartForReservation(monitor, target, operation, admissionError = null) {
+    const state = target || monitor;
+    try {
+        if (admissionError) throw admissionError;
+        assertMutationAdmitted({ operation, callerClass: 'watchdog' });
+        state.reservationDeferred = false;
+        return false;
+    } catch (error) {
+        if (!['PLOINKY_WORKSPACE_MUTATION_RESERVED', 'PLOINKY_ADMISSION_LOCK_TIMEOUT'].includes(error?.code)) throw error;
+        if (!state.reservationDeferred) {
+            state.reservationDeferred = true;
+            logEvent(monitor, 'info', 'container_restart_deferred_reservation', {
+                container: target?.containerName,
+                agent: target?.agentName,
+                repo: target?.repoName,
+                code: error.code,
+                reason: error.reason,
+            });
+        }
+        return true;
+    }
+}
+
 function scheduleContainerRestart(monitor, target, reason) {
     if (!monitor || !target) return;
     if (monitor.isShuttingDown()) return;
     if (target.circuitBreakerTripped || target.isRestarting || target.pendingRestartTimer) return;
+    if (deferRestartForReservation(monitor, target, `watchdog-restart:${target.containerName}`)) return;
 
     cleanRestartHistory(monitor, target);
     const maxRestarts = monitor?.config?.MAX_RESTARTS_IN_WINDOW ?? 5;
@@ -2190,11 +2219,16 @@ export async function performContainerRestart(monitor, target, reason, attempt =
             snapshot: target.restartSnapshot,
         });
     }
-    assertRestartAttemptCurrent(monitor, target, attempt, 'pre-mutation-lock');
     if (monitor.isShuttingDown()) {
         target.isRestarting = false;
         return;
     }
+    const operation = `watchdog-restart:${target.containerName}`;
+    if (deferRestartForReservation(monitor, target, operation)) {
+        target.isRestarting = false;
+        return;
+    }
+    assertRestartAttemptCurrent(monitor, target, attempt, 'pre-mutation-lock');
     if (inspectWorkspaceStartLock().active) {
         target.isRestarting = false;
         logEvent(monitor, 'info', 'container_restart_deferred_workspace_start', {
@@ -2226,7 +2260,7 @@ export async function performContainerRestart(monitor, target, reason, attempt =
     const releaseWorkspaceLease = monitor.releaseWorkspaceMutationLease || releaseWorkspaceMutationLease;
     let workspaceLease;
     try {
-        workspaceLease = acquireWorkspaceLease({ operation: `watchdog-restart:${target.containerName}` });
+        workspaceLease = acquireWorkspaceLease({ operation, callerClass: 'watchdog' });
     } catch (error) {
         if (error?.code === 'PLOINKY_WORKSPACE_MUTATION_BUSY') {
             target.isRestarting = false;
@@ -2238,7 +2272,8 @@ export async function performContainerRestart(monitor, target, reason, attempt =
             return;
         }
         target.isRestarting = false;
-        throw error;
+        deferRestartForReservation(monitor, target, operation, error);
+        return;
     }
 
     const runNetworkLifecycle = monitor.withNetworkLifecycleLock || withNetworkLifecycleLock;
@@ -2681,6 +2716,7 @@ export function snapshotRunningContainerNames(monitor) {
 
 export function monitorTick(monitor) {
     if (!monitor || monitor.isShuttingDown()) return;
+    if (deferRestartForReservation(monitor, null, 'watchdog-monitor')) return;
 
     const inspectStartLock = monitor.inspectWorkspaceStartLock || inspectWorkspaceStartLock;
     const workspaceStart = inspectStartLock();

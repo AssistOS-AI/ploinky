@@ -3,6 +3,7 @@ import { installRepo } from '../utils/repos.js';
 import { uninstallRepositoryUnderLease } from '../utils/repositoryUninstall.mjs';
 import { assertWorkspaceMutationLease, withWorkspaceMutationLease } from '../utils/runtime/maintenanceLocks.js';
 import { sanitizeGitDiagnostic } from '../utils/gitCommand.js';
+import { ROUTER_REQUEST_CALLER_CLASS } from './workspaceMutationDispatch.mjs';
 
 export function repositoryAdmissionTimeout() {
     return Object.assign(new Error('Timed out waiting for repository operation admission.'), {
@@ -51,6 +52,7 @@ export async function executeRepositoryTransaction(data, {
         const remaining = data.deadline - Date.now();
         if (remaining <= 0) throw repositoryAdmissionTimeout();
         await withLease({ operation: `marketplace-repository:${data.operationId}`,
+            callerClass: ROUTER_REQUEST_CALLER_CLASS,
             requireQuiescenceOnOwnerDeath: true, waitTimeoutMs: remaining }, async (lease) => {
             send({ type: 'lease', token: lease.token });
             let prepared = false;

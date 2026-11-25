@@ -28,7 +28,7 @@ import {
 import { buildHostSkillScope } from '../../ploinky-box/skillScope.mjs';
 import {
     checkBoxHealth,
-    createBoxSupervisor,
+    createBoxSupervisor as createSupervisor,
     formatBindResult,
     formatBoxStatus,
     runBoundedCoreStart,
@@ -40,8 +40,10 @@ import {
     agentLibFixtureLabels,
     agentLibFixtureMounts,
 } from '../helpers/agentlibFixture.mjs';
-import { PERMISSIVE_HOST_STATE_GUARD } from '../helpers/hostStateFixture.mjs';
+import { withFakeBoxReservation, PERMISSIVE_HOST_STATE_GUARD } from '../helpers/hostStateFixture.mjs';
 import { hostStateFixtureMounts } from '../helpers/hostStateFixture.mjs';
+
+const createBoxSupervisor = withFakeBoxReservation(createSupervisor);
 
 const DATA_FINGERPRINTS = Object.freeze({ dependencies: 'd'.repeat(64), images: 'f'.repeat(64) });
 const TMPFS_CREATE_ARGUMENT = `${BOX_TMPFS.destination}:${BOX_TMPFS.options.join(',')}`;

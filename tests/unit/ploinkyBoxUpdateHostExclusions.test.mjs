@@ -9,7 +9,7 @@ import { createOperationRecord } from '../../cli/commands/updateOutcome.js';
 import { createSkillExclusionPlanner } from '../../cli/utils/skills/exportExclusions.mjs';
 import * as tx from '../../cli/utils/skills/exportTransaction.mjs';
 import { buildWorkspaceIdentity } from '../../ploinky-box/identity.mjs';
-import { createBoxSupervisor } from '../../ploinky-box/supervisor.mjs';
+import { createBoxSupervisor as createSupervisor } from '../../ploinky-box/supervisor.mjs';
 import {
     HOST_EXCLUSIONS_AUTHORITY,
     HOST_EXCLUSIONS_INTENT_KIND,
@@ -19,7 +19,9 @@ import {
 import { createMemoryUpdateHostState, createUpdateHostState } from '../../ploinky-box/update/hostState.mjs';
 import { agentLibFixture } from '../helpers/agentlibFixture.mjs';
 import { fakeRestartCore, fakeUpdateCore, verifiedRecord } from '../helpers/fakeUpdateCore.mjs';
-import { PERMISSIVE_HOST_STATE_GUARD } from '../helpers/hostStateFixture.mjs';
+import { withFakeBoxReservation, PERMISSIVE_HOST_STATE_GUARD } from '../helpers/hostStateFixture.mjs';
+
+const createBoxSupervisor = withFakeBoxReservation(createSupervisor);
 
 // Never read the global, system or XDG Git policy of the machine running this.
 const isolation = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ploinky-host-exclusions-env-')));

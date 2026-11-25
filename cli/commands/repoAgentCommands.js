@@ -806,7 +806,9 @@ function resolveUpdateProjectsRoot(folderPath) {
 
 async function enableAgent(agentName, mode, repoNameParam, alias, authMode) {
     if (!agentName) throw new Error('Usage: enable agent <name|repo/name> [isolated|global|devel [repoName]] [--auth none|guest|sso] [as <alias>]');
-    const { shortAgentName, repoName, alias: resolvedAlias, auth } = await agentsSvc.enableAgent(agentName, mode, repoNameParam, alias, authMode);
+    const { shortAgentName, repoName, alias: resolvedAlias, auth } = await agentsSvc.enableAgent(
+        agentName, mode, repoNameParam, alias, authMode, { waitOnReservation: true },
+    );
     const aliasNote = resolvedAlias ? ` as '${resolvedAlias}'` : '';
     const authLabel = auth?.mode || 'none';
     console.log(`✓ Agent '${shortAgentName}' from repo '${repoName}' enabled and started${aliasNote} with auth '${authLabel}'.`);

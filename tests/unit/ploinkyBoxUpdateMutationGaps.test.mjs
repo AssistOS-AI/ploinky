@@ -9,13 +9,15 @@ import { UPDATE_REPORT_NONCE_ENV } from '../../cli/commands/updateOutcome.js';
 import { buildWorkspaceIdentity } from '../../ploinky-box/identity.mjs';
 import { createMutationLockManager } from '../../ploinky-box/locks.mjs';
 import { createRouterBindingStore } from '../../ploinky-box/routerBinding.mjs';
-import { createBoxSupervisor } from '../../ploinky-box/supervisor.mjs';
+import { createBoxSupervisor as createSupervisor } from '../../ploinky-box/supervisor.mjs';
 import { ADMISSION_JOURNAL_KIND, runJournaledAdmission } from '../../ploinky-box/update/admission.mjs';
 import { createMemoryUpdateHostState } from '../../ploinky-box/update/hostState.mjs';
 import { agentLibFixture } from '../helpers/agentlibFixture.mjs';
 import { verifiedRecord } from '../helpers/fakeUpdateCore.mjs';
 import { createUpdateBoxScenario, SCENARIO_CONTAINER_ID, scenarioCoreCalls } from '../helpers/updateBoxScenario.mjs';
-import { PERMISSIVE_HOST_STATE_GUARD } from '../helpers/hostStateFixture.mjs';
+import { withFakeBoxReservation, PERMISSIVE_HOST_STATE_GUARD } from '../helpers/hostStateFixture.mjs';
+
+const createBoxSupervisor = withFakeBoxReservation(createSupervisor);
 
 // Mutation-gap regressions for the Box update transaction:
 // - the supervisor wired to the production bounded update runner probes for

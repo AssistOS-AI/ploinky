@@ -52,7 +52,9 @@ export const LATCH_POLL_MS = 10_000;
 // A lock held by someone else (or a lease that needs recovery) is never an error: the attempt defers.
 const DEFERRAL_CODES = Object.freeze([
     'PLOINKY_WORKSPACE_MUTATION_BUSY',
+    'PLOINKY_WORKSPACE_MUTATION_RESERVED',
     'PLOINKY_WORKSPACE_MUTATION_RECOVERY_REQUIRED',
+    'PLOINKY_ADMISSION_LOCK_TIMEOUT',
     'PLOINKY_NETWORK_LIFECYCLE_BUSY',
     'EDGE_GENERATION_BUSY',
     'EDGE_PREPARATION_BUSY',
@@ -203,7 +205,7 @@ export function createHardwareAvailabilityLatcher({
         try {
             let lease;
             try {
-                lease = locks.createLease({ operation: LATCH_OPERATION });
+                lease = locks.createLease({ operation: LATCH_OPERATION, callerClass: 'watchdog' });
             } catch (error) {
                 if (DEFERRAL_CODES.includes(error?.code)) return defer(error.code);
                 return fail(error);

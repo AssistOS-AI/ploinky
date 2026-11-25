@@ -155,7 +155,7 @@ export class PolicyStateRepository {
      * persisted state. Throws a `POLICY_PERSISTENCE_ERROR`-coded error on a
      * corrupt existing file so a bad state is never silently overwritten.
      */
-    mutate(updater) {
+    mutate(updater, options) {
         const loaded = this._load();
         if (!loaded.ok) {
             const err = new Error('policy-state is corrupt; refusing to overwrite');
@@ -165,7 +165,7 @@ export class PolicyStateRepository {
         const draft = cloneState(loaded.state);
         const result = updater(draft) || draft;
         const validated = validateState(result);
-        this._store.write(validated);
+        this._store.write(validated, options);
         this.invalidate();
         return validated;
     }

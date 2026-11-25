@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { parseArgs } from 'node:util';
 
 import { PloinkyBoxError } from '../errors.mjs';
 import { stripBranchPolicyArgs } from '../../agentlib/branchPolicy.mjs';
@@ -90,6 +91,59 @@ function routeEdge(parsed) {
 }
 
 const DEBUG_TOKENS = new Set(['--debug', '-d']);
+const RECOVERY_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+function recoveryArgsError(usage) {
+    const code = 'PLOINKY_RECOVERY_ARGS_INVALID';
+    return new PloinkyBoxError(`${code}: ${usage}`, { code });
+}
+
+export function parseWholeRecoveryRequest(commandArgs) {
+    const args = commandArgs.filter(arg => !DEBUG_TOKENS.has(arg));
+    if (!args.some(arg => /^--(?:preserve-sources|recover-reservation)(?:=|$)/.test(arg))) return null;
+    const valid = args[0] === '--preserve-sources'
+        && (args.length === 1 || (args.length === 3 && args[1] === '--recover-reservation' && RECOVERY_ID.test(args[2])));
+    if (!valid) {
+        throw recoveryArgsError('Usage: ploinky restart --preserve-sources [--recover-reservation ID]');
+    }
+    return Object.freeze({ preserveSources: true, recoverReservation: args[2] ?? null });
+}
+
+function routeReservation(parsed) {
+    const [action, ...args] = parsed.commandArgs.filter(arg => !DEBUG_TOKENS.has(arg));
+    if (parsed.dryRun) throw routeError('reservation: --dry-run is not supported');
+    if (action === 'show') {
+        const usage = 'Usage: ploinky reservation show [--json] [--run-id RUN]';
+        let runId;
+        try {
+            const { values } = parseArgs({
+                args, options: { json: { type: 'boolean' }, 'run-id': { type: 'string' } },
+            });
+            runId = values['run-id'];
+        } catch {
+            throw routeError(usage);
+        }
+        if (runId !== undefined && !RECOVERY_ID.test(runId)) throw routeError(usage);
+        return Object.freeze({ kind: 'reservation-show', coreArgv: parsed.forwardingArgv, workflowInspection: Boolean(runId) });
+    }
+    if (['acquire', 'advance', 'release'].includes(action)) {
+        return Object.freeze({ kind: 'reservation', coreArgv: parsed.forwardingArgv, requireRunning: action !== 'acquire' });
+    }
+    if (action === 'recover') {
+        const flags = new Map([[args[0], args[1]], [args[2], args[3]]]);
+        const id = flags.get('--run-id');
+        if (args.length !== 4 || flags.get('--kind') !== 'workflow' || !id || !RECOVERY_ID.test(id)) {
+            throw recoveryArgsError('Usage: ploinky reservation recover --kind workflow --run-id RUN');
+        }
+        return Object.freeze({
+            kind: 'reservation',
+            coreArgv: parsed.forwardingArgv,
+            requireRunning: true,
+            recovery: Object.freeze({ kind: 'workflow', id }),
+        });
+    }
+    throw routeError('Usage: ploinky reservation show|acquire|advance|release|recover');
+}
 
 // Branch-policy options in their original spelling. Targeted forms forward
 // them unchanged to the in-Box core, as the generic route did before.
@@ -118,6 +172,17 @@ function branchPolicyArgs(args) {
 function routeUpdate(parsed, { cwd = process.cwd() } = {}) {
     if (parsed.dryRun) {
         return Object.freeze({ kind: 'dry-run' });
+    }
+    const agentArgs = parsed.commandArgs.filter(arg => !DEBUG_TOKENS.has(arg));
+    if (agentArgs[0] === 'agent' && agentArgs.some(arg => /^--recover(?:=|$)/.test(arg))) {
+        if (agentArgs.length !== 3 || agentArgs[1] !== '--recover' || !RECOVERY_ID.test(agentArgs[2])) {
+            throw recoveryArgsError('Usage: ploinky update agent --recover OPERATION');
+        }
+        return Object.freeze({
+            kind: 'agent-update-recovery',
+            coreArgv: parsed.forwardingArgv,
+            recovery: Object.freeze({ kind: 'agent-update', id: agentArgs[2] }),
+        });
     }
     const commandArgs = stripBranchPolicyArgs(parsed.commandArgs);
     const extraDebug = commandArgs.some(argument => DEBUG_TOKENS.has(argument));
@@ -215,6 +280,9 @@ export function routeOuterCommand(parsed, options = {}) {
     if (parsed.command === 'update') {
         return routeUpdate(parsed, options);
     }
+    if (parsed.command === 'reservation') {
+        return routeReservation(parsed);
+    }
     if (parsed.command === 'start') {
         return Object.freeze({
             kind: parsed.dryRun ? 'dry-run' : 'start',
@@ -224,9 +292,11 @@ export function routeOuterCommand(parsed, options = {}) {
         });
     }
     if (parsed.command === 'restart') {
+        const recovery = parseWholeRecoveryRequest(parsed.commandArgs);
         return Object.freeze({
             kind: parsed.dryRun ? 'dry-run' : 'restart',
             coreArgv: parsed.forwardingArgv,
+            ...(recovery ? { recovery } : {}),
         });
     }
     // Bind changes the host-owned outer publication; it is never forwarded to

@@ -165,6 +165,7 @@ function sleepForWithSignal(delayMs, signal) {
 export function createEdgePublicationRouteCoordinator({
     workspaceRoot = PLOINKY_WORKSPACE_ROOT,
     onCommit = () => {},
+    onInactivation = () => {},
     onStopInactivation = () => {},
     edgeApplyBusyRetryAttempts = DEFAULT_EDGE_APPLY_BUSY_RETRY_ATTEMPTS,
     edgeApplyBusyRetryDelayMs = DEFAULT_EDGE_APPLY_BUSY_RETRY_DELAY_MS,
@@ -281,7 +282,10 @@ export function createEdgePublicationRouteCoordinator({
                                 activationId: current.selector.activationId,
                             },
                         });
-                        if (inactivated) return { generation: current.selector.generation };
+                        if (inactivated) {
+                            onInactivation(inactivated);
+                            return { generation: current.selector.generation };
+                        }
                         try {
                             current = edgeOps.load({ workspaceRoot });
                         } catch (loadError) {
@@ -307,7 +311,7 @@ export function createEdgePublicationRouteCoordinator({
                     throw publicationRuntimeError('publication retry is not the exact selected inactive generation');
                 }
             }
-            edgeOps.inactivate(String(reason || 'publication-reconcile'), { workspaceRoot });
+            onInactivation(edgeOps.inactivate(String(reason || 'publication-reconcile'), { workspaceRoot }));
         },
 
         async inactivateForStop({
@@ -406,10 +410,10 @@ export function createEdgePublicationRouteCoordinator({
                     throw publicationRuntimeError('edge sources changed before publication commit');
                 }
             } catch (error) {
-                try { edgeOps.inactivate('publication-commit-failed', { workspaceRoot }); } catch (_) {}
+                try { onInactivation(edgeOps.inactivate('publication-commit-failed', { workspaceRoot })); } catch (_) {}
                 throw error;
             }
-            onCommit(result.selector.activationId);
+            onCommit(result.selector.activationId, result.selector);
             return result;
         },
     });
@@ -518,6 +522,7 @@ export function startCloudflarePublicationRuntime({
     readSelection = readEdgeRoutingSelection,
     routerSupervisorId = readRouterSupervisorId(),
     restartHandoffFile = routerRestartHandoffFile(workspaceRoot),
+    bootstrapAuthority = null,
 } = {}) {
     const handledActivations = new Set();
     let stopped = false;
@@ -525,7 +530,10 @@ export function startCloudflarePublicationRuntime({
     let scheduledRetry = null;
     let pendingRestart = null;
     let restartRestoreInFlight = false;
+    let bootstrapSelection = null;
+    let bootstrapReconciling = false;
     let controller;
+    if (!bootstrapAuthority?.carrier && !bootstrapAuthority?.hostToken) bootstrapAuthority = null;
     const initialRetryDelay = Math.max(1, Number(retryInitialDelayMs) || 1_000);
     const maximumRetryDelay = Math.max(initialRetryDelay, Number(retryMaximumDelayMs) || 30_000);
     const rememberActivation = (activationId) => {
@@ -536,6 +544,30 @@ export function startCloudflarePublicationRuntime({
             handledActivations.delete(handledActivations.values().next().value);
         }
     };
+    const selectionIdentity = (selector) => ({
+        activationId: selector?.activationId,
+        generation: selector?.generation || selector?.previousGeneration,
+    });
+    function clearBootstrapAuthority() {
+        bootstrapAuthority = null;
+        bootstrapSelection = null;
+    }
+    // Only transitions committed by this reconcile can extend its boot scope.
+    function recordBootstrapTransition(selector) {
+        const identity = selectionIdentity(selector);
+        if (bootstrapReconciling && identity.activationId && identity.generation === bootstrapSelection?.generation) {
+            bootstrapSelection = identity;
+        }
+    }
+    function authorityForSelection(selector, allowUnbound = false) {
+        if (!bootstrapAuthority) return null;
+        if (!bootstrapSelection) return allowUnbound ? bootstrapAuthority : null;
+        const identity = selectionIdentity(selector);
+        if (identity.activationId === bootstrapSelection.activationId
+            && identity.generation === bootstrapSelection.generation) return bootstrapAuthority;
+        clearBootstrapAuthority();
+        return null;
+    }
     const discardRestartHandoff = (reason, detail = {}) => {
         pendingRestart = null;
         try { removeRouterRestartHandoff(restartHandoffFile); } catch (_) {}
@@ -559,7 +591,11 @@ export function startCloudflarePublicationRuntime({
     };
     const routeCoordinator = routeCoordinatorFactory({
         workspaceRoot,
-        onCommit: rememberActivation,
+        onCommit: (activationId, selector) => {
+            rememberActivation(activationId);
+            recordBootstrapTransition(selector);
+        },
+        onInactivation: recordBootstrapTransition,
         onStopInactivation: recordRouterStop,
     });
     controller = controllerFactory({
@@ -657,13 +693,21 @@ export function startCloudflarePublicationRuntime({
         scheduledRetry = null;
     }
 
-    function acquirePublicationLease(activationId) {
+    function acquirePublicationLease(activationId, authority = null) {
         try {
             return createWorkspaceLease({
                 operation: `cloudflare-publication:${String(activationId || 'unknown')}`,
+                callerClass: authority ? undefined : 'router-request',
+                carrier: authority?.carrier ?? null,
+                hostToken: authority?.hostToken ?? null,
             });
         } catch (error) {
-            if (error?.code === 'PLOINKY_WORKSPACE_MUTATION_BUSY') return null;
+            if (['PLOINKY_WORKSPACE_MUTATION_BUSY', 'PLOINKY_ADMISSION_LOCK_TIMEOUT'].includes(error?.code)) return null;
+            if (error?.code === 'PLOINKY_WORKSPACE_MUTATION_RESERVED') {
+                if (authority && (!authority.carrier || error.reservationId !== authority.carrier.reservationId
+                    || error.reason === 'recovery-required')) clearBootstrapAuthority();
+                return null;
+            }
             throw error;
         }
     }
@@ -696,6 +740,22 @@ export function startCloudflarePublicationRuntime({
         return fallbackActivationId;
     }
 
+    function readInactiveBootstrapSelection() {
+        if (!bootstrapSelection) return null;
+        try { return readSelection({ workspaceRoot }).selector; } catch (_) { return null; }
+    }
+
+    async function reconcilePublication(input, reason, authority) {
+        if (authority) bootstrapReconciling = true;
+        try {
+            inFlight = controller.reconcile(input, { reason });
+            await inFlight;
+            if (authority) clearBootstrapAuthority();
+        } finally {
+            if (authority) bootstrapReconciling = false;
+        }
+    }
+
     function scheduleRetry({ activationId, input, attempt = 1 }) {
         if (stopped) return;
         if (scheduledRetry?.activationId === activationId) return;
@@ -712,12 +772,14 @@ export function startCloudflarePublicationRuntime({
         retry.timer = setTimeout(async () => {
             if (scheduledRetry !== retry || stopped) return;
             scheduledRetry = null;
+            let selector;
             try {
                 const selected = loadActive({ workspaceRoot });
                 if (selected.selector.activationId !== activationId) {
                     void scan();
                     return;
                 }
+                selector = selected.selector;
             } catch (error) {
                 if (error?.code !== 'EDGE_GENERATION_INACTIVE') {
                     audit('cloudflare-generation-load-error', {
@@ -726,8 +788,10 @@ export function startCloudflarePublicationRuntime({
                     });
                     return;
                 }
+                selector = readInactiveBootstrapSelection();
             }
-            const workspaceLease = acquirePublicationLease(activationId);
+            const authority = authorityForSelection(selector);
+            const workspaceLease = acquirePublicationLease(activationId, authority);
             if (!workspaceLease) {
                 scheduleRetry({ activationId, input: retry.input, attempt });
                 return;
@@ -741,6 +805,7 @@ export function startCloudflarePublicationRuntime({
                         superseded = true;
                         return;
                     }
+                    selector = selected.selector;
                 } catch (error) {
                     if (error?.code !== 'EDGE_GENERATION_INACTIVE') {
                         audit('cloudflare-generation-load-error', {
@@ -752,9 +817,13 @@ export function startCloudflarePublicationRuntime({
                         } catch (_) {}
                         return;
                     }
+                    selector = readInactiveBootstrapSelection();
                 }
-                inFlight = controller.reconcile(retry.input, { reason: 'selected-edge-generation-retry' });
-                await inFlight;
+                if (authority && !authorityForSelection(selector)) {
+                    superseded = true;
+                    return;
+                }
+                await reconcilePublication(retry.input, 'selected-edge-generation-retry', authority);
             } catch (error) {
                 audit('cloudflare-publication-runtime-error', {
                     code: error?.code || 'CLOUDFLARE_PUBLICATION_ERROR',
@@ -776,7 +845,7 @@ export function startCloudflarePublicationRuntime({
     }
 
     async function scan() {
-        if (stopped) return;
+        if (stopped || inFlight) return;
         if (pendingRestart && await restorePredecessorGeneration()) return;
         if (stopped) return;
         let active;
@@ -807,6 +876,7 @@ export function startCloudflarePublicationRuntime({
             if (!active) return;
         }
         const observedActivationId = active.selector.activationId;
+        const authority = authorityForSelection(active.selector, true);
         // The polling loop is deliberately frequent, but a generation that
         // already reconciled must not keep taking the global workspace
         // mutation lease. Besides needless filesystem churn, a poll interval
@@ -815,7 +885,7 @@ export function startCloudflarePublicationRuntime({
         // again after acquisition below, so a new activation that races this
         // fast path is picked up by the next bounded poll.
         if (handledActivations.has(observedActivationId)) return;
-        const workspaceLease = acquirePublicationLease(observedActivationId);
+        const workspaceLease = acquirePublicationLease(observedActivationId, authority);
         if (!workspaceLease) return;
         try {
             try {
@@ -833,8 +903,10 @@ export function startCloudflarePublicationRuntime({
                 return;
             }
             const activationId = active.selector.activationId;
+            if (authority && !authorityForSelection(active.selector, true)) return;
             if (scheduledRetry && scheduledRetry.activationId !== activationId) clearScheduledRetry();
             if (handledActivations.has(activationId)) return;
+            if (authority && !bootstrapSelection) bootstrapSelection = selectionIdentity(active.selector);
             rememberActivation(activationId);
             const input = {
                 configurationGeneration: active.selector.generation,
@@ -843,8 +915,7 @@ export function startCloudflarePublicationRuntime({
                 hosts: active.generation.desired.hosts,
                 hostRouteKeys: edgeGenerationPublicationSemantics(active.generation).hostRouteKeys,
             };
-            inFlight = controller.reconcile(input, { reason: 'selected-edge-generation' });
-            await inFlight;
+            await reconcilePublication(input, 'selected-edge-generation', authority);
         } catch (error) {
             audit('cloudflare-publication-runtime-error', {
                 code: error?.code || 'CLOUDFLARE_PUBLICATION_ERROR',
@@ -880,6 +951,7 @@ export function startCloudflarePublicationRuntime({
         async stop() {
             if (stopped) return;
             stopped = true;
+            clearBootstrapAuthority();
             clearInterval(timer);
             clearScheduledRetry();
             await controller.stop();

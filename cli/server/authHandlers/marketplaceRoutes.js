@@ -53,6 +53,9 @@ import { handleHardwareLimitsRoutes } from './hardwareLimitsRoutes.mjs';
 import { handleCacheRoutes } from './cacheRoutes.mjs';
 import { readEdgeRoutingSelection } from '../../sandbox/edgeGeneration.js';
 import { planManifestDependencyEnables } from '../../utils/workspaceDependencyGraph.js';
+import {
+    ROUTER_REQUEST_CALLER_CLASS, assertRouterMutationAdmitted, routerMutationRefusal,
+} from '../workspaceMutationDispatch.mjs';
 
 export const MARKETPLACE_PATH = '/api/marketplace';
 export const MARKETPLACE_AGENT_TARGET = 'ploinky-router';
@@ -214,6 +217,10 @@ function activationFailure(error) {
         .map(item => ({ ref: item.ref.slice(0, 256),
             phase: item.phase === 'after' ? 'after' : 'before',
             status: ['enabled', 'already-enabled', 'failed', 'queued', 'unavailable'].includes(item.status) ? item.status : 'failed' }));
+    const refusal = routerMutationRefusal(error);
+    if (refusal) {
+        return { code: refusal.code, message: refusal.message, ...(dependencies.length ? { dependencies } : {}) };
+    }
     const hardwareOutcome = findHardwareOutcome(error);
     if (hardwareOutcome) {
         return { code: hardwareOutcome.code, message: formatHardwareOutcome(hardwareOutcome), hardwareOutcome,
@@ -234,6 +241,11 @@ function dependencyDetail(error) {
 }
 
 function sendLifecycleError(res, error) {
+    const refusal = routerMutationRefusal(error);
+    if (refusal) {
+        sendMarketplaceError(res, refusal.status, refusal.code, refusal.message, dependencyDetail(error));
+        return true;
+    }
     // A hardware refusal (422) or dependency block (424) carries its bounded
     // typed outcome; no stack, body or environment is returned.
     const hardwareOutcome = findHardwareOutcome(error);
@@ -535,7 +547,9 @@ export async function uninstallMarketplaceRepository(body, {
 } = {}) {
     const target = String(body?.target || body?.name || '').trim();
     return uninstallRepositoryUnderLease(target, {
-        withLease: withWorkspaceMutationLease,
+        withLease: (options, fn) => withWorkspaceMutationLease({
+            ...options, callerClass: ROUTER_REQUEST_CALLER_CLASS,
+        }, fn),
         workspaceLeaseWaitMs,
         agentDisableDependencies,
         stdio: 'pipe',
@@ -877,6 +891,7 @@ async function ensureMarketplaceUser(req, res, { routePlan = null } = {}) {
 function createMarketplaceEnableAction(lease) {
     return (body) => enableMarketplaceAgent(body, {
         beforeEnable: () => {
+            assertRouterMutationAdmitted('agent-enable');
             if (lease?.commit && lease.commit() !== true) {
                 const error = new Error('The routing generation changed before agent activation.');
                 error.code = 'EDGE_GENERATION_CHANGED';
@@ -894,7 +909,7 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
     routePlan = null,
     ensureAdmin = ensureMarketplaceAdmin,
     enableAgentAction = createMarketplaceEnableAction(routePlan?.lease),
-    disableAgentAction = (ref) => agentsSvc.disableAgent(ref),
+    disableAgentAction = (ref) => agentsSvc.disableAgent(ref, { callerClass: ROUTER_REQUEST_CALLER_CLASS }),
     agentListOptions = {}, // a test's listing observes its own live containers
     collectContainers = collectLiveAgentContainersAsync,
     uninstallRepositoryAction = (body) => uninstallMarketplaceRepository(body),
@@ -1083,17 +1098,23 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
             let result;
             let dependencies;
             if (action === 'install') {
-                result = await withWorkspaceMutationLease({ operation: 'repositories-install' }, () => {
+                result = await withWorkspaceMutationLease({
+                    operation: 'repositories-install', callerClass: ROUTER_REQUEST_CALLER_CLASS,
+                }, () => {
                     const repositories = new Map(reposSvc.listRepositorySources().filter(repo => repo.origin !== 'remote').map(repo => [repo.name, repo]));
                     return installRepositoryLinks(body, { resolveRepository: name => repositories.get(name) });
                 });
             } else if (action === 'remove') {
-                result = await withWorkspaceMutationLease({ operation: 'repositories-remove' }, () => removeRepositoryLinks(body?.paths));
+                result = await withWorkspaceMutationLease({
+                    operation: 'repositories-remove', callerClass: ROUTER_REQUEST_CALLER_CLASS,
+                }, () => removeRepositoryLinks(body?.paths));
             } else if (action === 'install_repo' || action === 'uninstall_repo') {
                 const operation = action === 'install_repo'
                     ? { action, url: normalizeMarketplaceUrl(body?.url), name: normalizeOptionalMarketplaceRepoName(body?.name),
                         branch: String(body?.branch || '').trim() || null }
                     : { action, target: String(body?.target || body?.name || '').trim() };
+                const operationName = action === 'install_repo' ? 'repositories-prepare' : 'repositories-uninstall';
+                assertRouterMutationAdmitted(operationName);
                 if (repositoryWorkerEligibility()) {
                     mutationWatch = watchResponseClose(res);
                     if (mutationWatch.isClosed()) return true;
@@ -1109,13 +1130,17 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
                             graphReadiness: 'unavailable',
                             ...(diagnosticIdentity(originalLease?.id) ? { generation: diagnosticIdentity(originalLease.id) } : {}),
                         },
+                        checkAdmission: () => assertRouterMutationAdmitted(operationName),
                         authorize: () => !originalLease?.commit || originalLease.commit() === true });
                 } else if (action === 'install_repo') {
-                    result = await withWorkspaceMutationLease({ operation: 'repositories-prepare' }, () => (
+                    result = await withWorkspaceMutationLease({
+                        operation: operationName, callerClass: ROUTER_REQUEST_CALLER_CLASS,
+                    }, () => (
                         reposSvc.installRepo(operation.url, operation.name, operation.branch, { stdio: 'pipe' })
                     ));
                 } else result = await uninstallRepositoryAction(body);
             } else if (action === 'enable_agent') {
+                assertRouterMutationAdmitted('agent-enable');
                 const prefersAsync = String(req.headers?.prefer || '').split(',').some(value => value.trim().toLowerCase() === 'respond-async');
                 if (!agentRequest && prefersAsync) {
                     res.setHeader('Cache-Control', 'no-store');
@@ -1141,6 +1166,7 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
                 ({ result, dependencies } = await enableAgentAction(body));
             } else if (action === 'disable_agent') {
                 const ref = normalizeMarketplaceAgentRef(body?.agentRef);
+                assertRouterMutationAdmitted('agent-disable');
                 result = await disableAgentAction(ref);
                 if (result?.status && result.status !== 'removed' && result.status !== 'static-removed') {
                     sendMarketplaceError(res, 409, 'agent_disable_blocked', result.status);

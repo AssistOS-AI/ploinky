@@ -1,5 +1,6 @@
 import fs from 'fs';
 import { withDependencyRefresh } from '../utils/dependencies/dependencyRefresh.mjs';
+import { markBeforeTeardown, runReservationCommand } from './reservationCommand.js';
 import path from 'path';
 import { spawn } from 'child_process';
 import { debugLog, findAgent } from '../utils/utils.js';
@@ -271,6 +272,8 @@ async function dispatchCommand(args, { agentLibBranchPolicy = null } = {}) {
             break;
         case 'cache':
             return (await import('./cacheCommands.js')).runCacheCommand(options);
+        case 'reservation':
+            return runReservationCommand(options);
         case 'editable-repo':
             return (await import('./editableRepoCommands.js')).runEditableRepoCommand(options);
         case 'var':
@@ -705,6 +708,7 @@ async function dispatchCommand(args, { agentLibBranchPolicy = null } = {}) {
             break;
         }
         case 'shutdown': {
+            markBeforeTeardown('shutdown');
             inactivateEdgeRoutingGeneration('cli-workspace-shutdown');
             console.log('[shutdown] Stopping RoutingServer...');
             killRouterIfRunning();
@@ -724,6 +728,7 @@ async function dispatchCommand(args, { agentLibBranchPolicy = null } = {}) {
             }
             // Stop is the documented recovery, so this retirement never
             // refuses it; it only runs before the selector rewrite below.
+            markBeforeTeardown('stop');
             retireAbandonedStartPreparationBeforeStop();
             const stopSelection = inactivateEdgeRoutingGenerationForStop('cli-workspace-stop');
             if (stopSelection.preserved) {
@@ -741,6 +746,7 @@ async function dispatchCommand(args, { agentLibBranchPolicy = null } = {}) {
             break;
         }
         case 'destroy':
+            markBeforeTeardown('destroy');
             inactivateEdgeRoutingGeneration('cli-workspace-destroy');
             console.log('[destroy] Stopping RoutingServer...');
             killRouterIfRunning();
@@ -752,6 +758,7 @@ async function dispatchCommand(args, { agentLibBranchPolicy = null } = {}) {
             // lightweight one-shot entry point in cli/index.js.
             return runLogCommand(['logs', ...options], { signal: activeForegroundSignal() });
         case 'clean':
+            markBeforeTeardown('clean');
             inactivateEdgeRoutingGeneration('cli-workspace-clean');
             console.log('[clean] Removing all workspace containers...');
             await destroyAll();

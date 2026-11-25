@@ -73,8 +73,8 @@ export class HttpRouteSetCommand extends HttpRouteMutationCommand {
                 return state;
             });
             return this._ok(200, { path: norm.path, access }, { path: norm.path, access });
-        } catch {
-            return this._fail(500, 'POLICY_PERSISTENCE_ERROR', 'Failed to persist policy.', { path: norm.path });
+        } catch (error) {
+            return this._persistenceFailure(error, { path: norm.path });
         }
     }
 }
@@ -102,8 +102,8 @@ export class HttpRouteRemoveCommand extends HttpRouteMutationCommand {
             });
             if (!found) return this._fail(404, 'POLICY_ENTRY_NOT_FOUND', 'Route policy entry was not found.', { path: norm.path });
             return this._ok(200, { path: norm.path }, { path: norm.path });
-        } catch {
-            return this._fail(500, 'POLICY_PERSISTENCE_ERROR', 'Failed to persist policy.', { path: norm.path });
+        } catch (error) {
+            return this._persistenceFailure(error, { path: norm.path });
         }
     }
 }

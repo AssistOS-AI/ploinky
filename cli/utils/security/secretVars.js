@@ -2,7 +2,7 @@ import fs from 'fs';
 import { randomBytes } from 'crypto';
 import { getConfig } from '../workspace.js';
 import { findAgent } from '../utils.js';
-import { isPublicationHandle, loadSecretsFile, loadEnvFile } from './secretInjector.js';
+import { isControllerOnlySecret, isPublicationHandle, loadSecretsFile, loadEnvFile } from './secretInjector.js';
 import { deleteSecretValue, readSecretsFile, setSecretValue } from './encryptedSecretsFile.js';
 import { deriveAgentSecret, deriveWorkspaceSecret } from './masterKey.js';
 
@@ -36,7 +36,7 @@ const PUBLICATION_SECRET = Symbol('publication secret');
 function resolveStoredVariable(name, secrets) {
     const seen = new Set();
     while (name && !seen.has(name)) {
-        if (isPublicationHandle(name)) return PUBLICATION_SECRET;
+        if (isControllerOnlySecret(name)) return PUBLICATION_SECRET;
         if (!Object.hasOwn(secrets, name)) return '';
         const value = secrets[name];
         if (typeof value !== 'string' || !value.startsWith('$')) return value;
@@ -63,7 +63,7 @@ export function ensurePersistentSecret(name, { allowEnvFile = true, byteLength =
     if (!name) {
         throw new Error('Missing secret name.');
     }
-    if (isPublicationHandle(name)) return '';
+    if (isControllerOnlySecret(name)) return '';
     const stored = resolveStoredVariable(name, parseSecrets());
     if (stored === PUBLICATION_SECRET) return '';
 
@@ -293,7 +293,7 @@ function expandEnvWildcard(pattern) {
     const matches = [];
 
     for (const name of allNames) {
-        if (isPublicationHandle(name) || !regex.test(name)) {
+        if (isControllerOnlySecret(name) || !regex.test(name)) {
             continue;
         }
 
@@ -481,7 +481,7 @@ function isEmptyValue(value) {
 
 function resolveExplicitEnvSource(name, secrets, getEnvFile) {
     if (!name) return undefined;
-    if (isPublicationHandle(name)) return PUBLICATION_SECRET;
+    if (isControllerOnlySecret(name)) return PUBLICATION_SECRET;
     if (Object.prototype.hasOwnProperty.call(secrets, name)) {
         return resolveStoredVariable(name, secrets);
     }
@@ -574,7 +574,7 @@ function resolveManifestEnv(manifest, secrets, options = {}) {
         let usedDefault = false;
         let valueSource;
         const explicitValue = resolveExplicitEnvSource(spec.sourceName, secrets, getEnvFile);
-        if (isPublicationHandle(spec.insideName) || explicitValue === PUBLICATION_SECRET) {
+        if (isControllerOnlySecret(spec.insideName) || explicitValue === PUBLICATION_SECRET) {
             if (spec.required) missing.push(spec);
             continue;
         }
@@ -641,7 +641,7 @@ function resolveManifestEnv(manifest, secrets, options = {}) {
 
 export function getManifestEnvNames(manifest, profileConfig, options = {}) {
     return getManifestEnvSpecs(manifest, profileConfig)
-        .filter(spec => !isPublicationHandle(spec.insideName) && !isPublicationHandle(spec.sourceName))
+        .filter(spec => !isControllerOnlySecret(spec.insideName) && !isControllerOnlySecret(spec.sourceName))
         .filter(spec => options.forRuntime !== true || spec.runtime !== false)
         .map(spec => spec.insideName);
 }
@@ -668,7 +668,7 @@ export function getExposedNames(manifest, profileConfig, options = {}) {
             if (!runtimeExcludedNames.has(String(n))) names.add(String(n));
         });
     }
-    return Array.from(names).filter(name => !isPublicationHandle(name));
+    return Array.from(names).filter(name => !isControllerOnlySecret(name));
 }
 
 function quoteEnvValue(value) {
@@ -708,7 +708,7 @@ export function buildEnvFlags(manifest, profileConfig, options = {}) {
     const exp = manifest?.expose;
     if (Array.isArray(exp)) {
         for (const spec of exp) {
-            if (!spec || !spec.name || isPublicationHandle(spec.name)) continue;
+            if (!spec || !spec.name || isControllerOnlySecret(spec.name)) continue;
             if (runtimeExcludedNames.has(String(spec.name))) continue;
             if (Object.prototype.hasOwnProperty.call(spec, 'value')) {
                 out.push(formatEnvFlag(spec.name, spec.value));
@@ -719,7 +719,7 @@ export function buildEnvFlags(manifest, profileConfig, options = {}) {
         }
     } else if (exp && typeof exp === 'object') {
         for (const [name, val] of Object.entries(exp)) {
-            if (runtimeExcludedNames.has(String(name)) || isPublicationHandle(name)) continue;
+            if (runtimeExcludedNames.has(String(name)) || isControllerOnlySecret(name)) continue;
             if (typeof val === 'string' && val.startsWith('$')) {
                 const v = resolveStoredVariable(val.slice(1), secrets);
                 if (v !== PUBLICATION_SECRET) out.push(formatEnvFlag(name, v ?? ''));
@@ -758,7 +758,7 @@ export function buildEnvMap(manifest, profileConfig, options = {}) {
     const exp = manifest?.expose;
     if (Array.isArray(exp)) {
         for (const spec of exp) {
-            if (!spec || !spec.name || isPublicationHandle(spec.name)) continue;
+            if (!spec || !spec.name || isControllerOnlySecret(spec.name)) continue;
             if (runtimeExcludedNames.has(String(spec.name))) continue;
             if (Object.prototype.hasOwnProperty.call(spec, 'value')) {
                 out[spec.name] = String(spec.value);
@@ -769,7 +769,7 @@ export function buildEnvMap(manifest, profileConfig, options = {}) {
         }
     } else if (exp && typeof exp === 'object') {
         for (const [name, val] of Object.entries(exp)) {
-            if (runtimeExcludedNames.has(String(name)) || isPublicationHandle(name)) continue;
+            if (runtimeExcludedNames.has(String(name)) || isControllerOnlySecret(name)) continue;
             if (typeof val === 'string' && val.startsWith('$')) {
                 const value = resolveStoredVariable(val.slice(1), secrets);
                 if (value !== PUBLICATION_SECRET) out[name] = value ?? '';
@@ -805,7 +805,7 @@ export function resolveManifestImage(manifest, profileConfig, options = {}) {
     return raw.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (match, name) => {
         const fromMap = Object.prototype.hasOwnProperty.call(envMap, name) ? envMap[name] : undefined;
         if (fromMap !== undefined && fromMap !== '') return String(fromMap);
-        const fromProcess = process.env[name];
+        const fromProcess = isControllerOnlySecret(name) ? undefined : process.env[name];
         if (fromProcess !== undefined && fromProcess !== '') return String(fromProcess);
         const fromDefault = manifestDefaults[name];
         if (fromDefault !== undefined && fromDefault !== '') return fromDefault;
@@ -854,7 +854,7 @@ export function echoVar(nameOrAlias) {
     if (!nameOrAlias) return '';
     const isAlias = String(nameOrAlias).startsWith('$');
     const varName = isAlias ? String(nameOrAlias).slice(1) : String(nameOrAlias);
-    if (!varName || isPublicationHandle(varName)) return '';
+    if (!varName || isControllerOnlySecret(varName)) return '';
     try {
         if (isAlias) {
             return resolveVarValue(varName) ?? '';

@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { resolveNoWaitBarrierTimeouts } from '../commands/noWaitProtocol.js';
 import { validateHardwareOutcome } from '../sandbox/hardwareLimits/errors.mjs';
 import { retainWorkspaceMutationLeaseForRecovery } from '../utils/runtime/maintenanceLocks.js';
+import { ROUTER_REQUEST_CALLER_CLASS } from './workspaceMutationDispatch.mjs';
 
 const MARKETPLACE_ENABLE_WORKER_URL = new URL('./marketplaceEnableWorkerThread.js', import.meta.url);
 export const MARKETPLACE_ENABLE_RECOVERY_INSTRUCTION = 'Workspace recovery is required: child processes or installer runtimes may still run. '
@@ -71,6 +72,7 @@ export function runMarketplaceEnableWorker({ agentRef, mode, alias, profile, ifM
                 alias: String(alias || ''),
                 profile: String(profile || ''),
                 ifMissing: ifMissing === true,
+                callerClass: ROUTER_REQUEST_CALLER_CLASS,
                 operationId,
             },
             stdout: true,
