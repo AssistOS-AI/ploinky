@@ -1,10 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import childProcess from 'node:child_process';
 import { once } from 'node:events';
 import { createHash } from 'node:crypto';
 import { createProjection, splitProjectionPath } from './projection.mjs';
-import { STORE_GIT_CONFIG, storeGitEnvironment } from './privateStore.mjs';
 
 // Content capture of a registered checkout.
 //
@@ -128,20 +126,24 @@ function quote(bytes) {
 }
 
 // `fast-import` streams blobs as files are read, so it cannot go through `store.run` (buffered
-// input). It uses the store's own exported configuration and environment and `store.verify()`.
+// input). It runs through `store.spawn`, which verifies the store and applies the store's own
+// configuration and environment, and removes the crash report of a failed fast-import.
 function createSink(store, hooks) {
     const directory = store?.directory;
     if (typeof directory !== 'string' || !path.isAbsolute(directory)
-        || ['init', 'verify', 'run'].some(name => typeof store[name] !== 'function')) throw fail('invalid_capture_store');
-    try { store.init(); } catch { throw fail('capture_store_failed'); }
-    const parent = path.dirname(directory);
-    const env = storeGitEnvironment(path.join(parent, 'home'));
-    const args = [...STORE_GIT_CONFIG, `--git-dir=${directory}`];
-    try { store.verify(); } catch { throw fail('capture_store_failed'); }
-    // `--done`: a stream that ends without the final `done` (a crash, a cut pipe) is an error and
-    // moves no ref, even when it ends between two file lines of the commit.
-    const child = childProcess.spawn('git', [...args, 'fast-import', '--quiet', '--force', '--done', '--date-format=raw'], {
-        cwd: parent, env, stdio: ['pipe', 'ignore', 'pipe'] });
+        || ['init', 'run', 'spawn'].some(name => typeof store[name] !== 'function')) throw fail('invalid_capture_store');
+    let child;
+    try {
+        store.init();
+        // `--done`: a stream that ends without the final `done` (a crash, a cut pipe) is an error and
+        // moves no ref, even when it ends between two file lines of the commit.
+        child = store.spawn(['fast-import', '--quiet', '--force', '--done', '--date-format=raw'],
+            { stdio: ['pipe', 'ignore', 'pipe'] });
+    } catch (error) {
+        // A stale lock keeps its code and file name, so an operator can see which lock to inspect.
+        throw fail('capture_store_failed', error?.code === 'private_store_stale_lock'
+            ? { reason: error.code, file: error.file } : {});
+    }
     let failure = null;
     let diagnostics = '';
     child.stderr.on('data', chunk => { if (diagnostics.length < 4096) diagnostics += chunk.toString('latin1'); });
@@ -153,12 +155,6 @@ function createSink(store, hooks) {
         });
     });
     child.stdin.on('error', error => { failure ??= error; });
-    // A fatal `fast-import` leaves `fast_import_crash_<pid>` in the store, which `store.verify()`
-    // would then refuse as an unexpected entry. Remove exactly the report of this process.
-    const removeCrashReport = () => {
-        const report = path.join(directory, `fast_import_crash_${child.pid}`);
-        try { if (fs.lstatSync(report).isFile()) fs.unlinkSync(report); } catch { /* none was written */ }
-    };
     const storeFailure = () => (failure.code === 'capture_store_failed' ? failure : fail('capture_store_failed'));
     let marks = 0;
     const byOid = new Map();
@@ -190,14 +186,13 @@ function createSink(store, hooks) {
         async close() {
             child.stdin.end();
             await finished;
-            if (failure) { removeCrashReport(); throw storeFailure(); }
+            if (failure) throw storeFailure();
         },
         // Finish the stream without a commit, so the blobs are kept as unreferenced objects.
         async abort() {
             if (!failure) child.stdin.write('done\n');
             child.stdin.end();
             await finished;
-            if (failure) removeCrashReport();
         },
         async verify(ref) {
             try { return store.run(['rev-parse', '--verify', '--quiet', `${ref}^{tree}`]).toString('ascii').trim(); }

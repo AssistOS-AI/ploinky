@@ -534,6 +534,25 @@ linuxTest('write mode runs Git only on the private store, with the store\'s own 
     assert.ok(verifyCall.args[1].includes('rev-parse'));
 });
 
+linuxTest('write mode streams through store.spawn exactly once and reports a stale store lock by name', async t => {
+    const { checkout, store } = makeCheckout(t);
+    store.init();
+    const calls = [];
+    const counted = { ...store, spawn: (...args) => { calls.push(args); return store.spawn(...args); } };
+    await captureContent(entryOf(checkout), { store: counted });
+    assert.equal(calls.length, 1, 'fast-import goes through the store\'s verified spawn');
+    assert.deepEqual(calls[0][0], ['fast-import', '--quiet', '--force', '--done', '--date-format=raw']);
+    fs.writeFileSync(path.join(store.directory, 'packed-refs.lock'), '');
+    const spy = spySpawns();
+    try {
+        await assert.rejects(captureContent(entryOf(checkout), { store: counted }),
+            error => error.code === 'capture_store_failed' && error.reason === 'private_store_stale_lock'
+                && error.file === 'packed-refs.lock');
+    } finally { spy.restore(); }
+    assert.deepEqual(spy.calls, []);
+    assert.ok(fs.existsSync(path.join(store.directory, 'packed-refs.lock')), 'the lock is left for the operator');
+});
+
 linuxTest('a refused or tampered private store stops the capture before Git runs', async t => {
     const { checkout, store } = makeCheckout(t);
     store.init();

@@ -6,7 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { syncBuiltinESMExports } from 'node:module';
-import { createPrivateStore } from '../../cli/utils/editableRepos/privateStore.mjs';
+import { once } from 'node:events';
+import { STORE_GIT_CONFIG, createPrivateStore, storeGitEnvironment } from '../../cli/utils/editableRepos/privateStore.mjs';
 
 // AC0a-3 (private store isolation) and the store half of AC0a-4, adapted to
 // r4.2. A spy records every git process the store starts, with argv, cwd and
@@ -22,6 +23,11 @@ childProcess.execFile = function execFileSpy(file, args, options, callback) {
 childProcess.execFileSync = function execFileSyncSpy(file, args, options) {
     spawned.push({ file, args: [...(args || [])], cwd: options?.cwd, env: { ...(options?.env || {}) } });
     return realExecFileSync.call(this, file, args, options);
+};
+const realSpawn = childProcess.spawn;
+childProcess.spawn = function spawnSpy(file, args, options) {
+    spawned.push({ file, args: [...(args || [])], cwd: options?.cwd, env: { ...(options?.env || {}) } });
+    return realSpawn.call(this, file, args, options);
 };
 syncBuiltinESMExports();
 
@@ -144,6 +150,7 @@ test('planted hooks, alternates and configuration refuse every store operation',
         list: async () => store.listTree(f.oid),
         run: async () => store.run(['rev-parse', 'HEAD']),
         runAsync: () => store.runAsync(['rev-parse', 'HEAD']),
+        spawn: async () => store.spawn(['fast-import', '--quiet']),
     };
     const config = path.join(store.directory, 'config');
     const originalConfig = fs.readFileSync(config);
@@ -330,4 +337,78 @@ test('recovery material in the store survives removal of the source repository',
     const check = store.run(['cat-file', '--batch-check=%(objecttype)'], `${blobs.join('\n')}\n`).toString();
     assert.deepEqual(check.trim().split('\n'), blobs.map(() => 'blob'));
     assert.equal(fs.existsSync(path.join(store.directory, 'objects', 'info', 'alternates')), false);
+});
+
+test('store.spawn streams through the verified store and removes only its own crash report', async t => {
+    const f = fixture(t);
+    const store = createPrivateStore('fixture', { workspaceRoot: f.workspace });
+    store.init();
+    assert.equal(store.home, path.join(path.dirname(store.directory), 'home'));
+    const garbage = 'this is not a fast-import stream\n';
+    const crashReports = () => fs.readdirSync(store.directory).filter(name => name.startsWith('fast_import_crash_'));
+    // Control: a fast-import that fails outside store.spawn leaves its report, and the store refuses it.
+    const control = realSpawn('git', [`--git-dir=${store.directory}`, 'fast-import', '--quiet', '--done'],
+        { env: f.env, stdio: ['pipe', 'ignore', 'ignore'] });
+    control.stdin.end(garbage);
+    assert.notEqual((await once(control, 'close'))[0], 0);
+    assert.deepEqual(crashReports(), [`fast_import_crash_${control.pid}`]);
+    assert.throws(() => store.verify(), /private_store_tampered/);
+    fs.rmSync(path.join(store.directory, `fast_import_crash_${control.pid}`));
+
+    const first = spawned.length;
+    const child = store.spawn(['fast-import', '--quiet', '--done'], { stdio: ['pipe', 'ignore', 'ignore'] });
+    child.stdin.end(garbage);
+    assert.notEqual((await once(child, 'close'))[0], 0);
+    assert.deepEqual(crashReports(), []);
+    store.verify();
+    const call = spawned[first];
+    assert.equal(spawned.length, first + 1);
+    assert.deepEqual(call.args, [...STORE_GIT_CONFIG, `--git-dir=${store.directory}`, 'fast-import', '--quiet', '--done']);
+    assert.equal(call.cwd, path.dirname(store.directory));
+    assert.deepEqual(call.env, storeGitEnvironment(store.home));
+
+    // Only this child's own report is removed; any other stays and is refused.
+    fs.writeFileSync(path.join(store.directory, 'fast_import_crash_1'), 'not ours');
+    assert.throws(() => store.spawn(['fast-import', '--quiet']), /private_store_tampered/);
+    fs.rmSync(path.join(store.directory, 'fast_import_crash_1'));
+    const valid = store.spawn(['fast-import', '--quiet', '--done'], { stdio: ['pipe', 'ignore', 'ignore'] });
+    valid.stdin.end('done\n');
+    assert.equal((await once(valid, 'close'))[0], 0);
+    assert.throws(() => store.spawn(['-C', f.source, 'fast-import']), /invalid_private_store_args/);
+    assert.throws(() => store.spawn(['ls-remote', 'https://github.com/o/r.git']), /invalid_private_store_args/);
+});
+
+test('a lock left by an interrupted git process is refused by name and never removed', async t => {
+    const f = fixture(t);
+    const store = createPrivateStore('fixture', { workspaceRoot: f.workspace });
+    await store.importBundle(Readable.from([f.data]), f.oid);
+    const operations = {
+        run: async () => store.run(['rev-parse', 'HEAD']),
+        runAsync: () => store.runAsync(['rev-parse', 'HEAD']),
+        spawn: async () => store.spawn(['fast-import', '--quiet']),
+        import: () => store.importBundle(Readable.from([f.data]), f.oid),
+        project: async () => store.projectTree(f.oid),
+        verify: async () => store.verify(),
+    };
+    for (const lock of ['packed-refs.lock', 'HEAD.lock', 'config.lock', 'shallow.lock', 'refs/ploinky/import.lock',
+        'refs/heads/main.lock', 'refs/ploinky/deep/nested/ref.lock']) {
+        const file = path.join(store.directory, ...lock.split('/'));
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, '');
+        for (const [name, operation] of Object.entries(operations)) {
+            const before = spawned.length;
+            await assert.rejects(operation(), error => error.code === 'private_store_stale_lock' && error.file === lock
+                && error.message === `private_store_stale_lock: ${lock}`, `${lock}: ${name}`);
+            assert.equal(spawned.length, before, `${lock}: ${name} started no process`);
+        }
+        assert.ok(fs.existsSync(file), `${lock} is kept for the operator`);
+        fs.rmSync(file);
+    }
+    assert.equal(store.run(['rev-parse', 'refs/ploinky/import']).toString().trim(), f.oid);
+});
+
+test('records the git version the store runs with', t => {
+    const version = realExecFileSync('git', ['--version'], { env: { PATH: process.env.PATH } }).toString().trim();
+    t.diagnostic(`git-version: ${version}`);
+    assert.match(version, /^git version \d+\.\d+/u);
 });

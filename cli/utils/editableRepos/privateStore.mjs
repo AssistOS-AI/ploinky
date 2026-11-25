@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createProjection } from './projection.mjs';
 
 // The controller-owned bare store for one registered repository. Every git
@@ -8,7 +8,9 @@ import { createProjection } from './projection.mjs';
 // only (`--git-dir`, cwd = the store parent), and never against a checkout. The
 // store is verified before each process: a symlinked component, an unexpected
 // top-level entry (hooks, info, commondir, shallow, ...), an alternates file or
-// any configuration beyond what `git init` writes refuses the operation.
+// any configuration beyond what `git init` writes refuses the operation. A lock
+// file left by an interrupted git process is refused as a stale lock, by name,
+// and never removed automatically.
 export const STORE_GIT_CONFIG = Object.freeze(['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false',
     '-c', 'protocol.file.allow=never', '-c', 'http.followRedirects=false', '-c', 'gc.auto=0',
     '-c', 'maintenance.auto=false', '-c', 'credential.helper=']);
@@ -17,18 +19,74 @@ const validOid = /^[0-9a-f]{40}$/u;
 const storeEntries = new Set(['HEAD', 'config', 'objects', 'refs', 'packed-refs']);
 const configKeys = new Set(['repositoryformatversion', 'filemode', 'bare', 'ignorecase', 'precomposeunicode',
     'logallrefupdates']);
-// The only environment a caller may add: the GIT_CONFIG_* entries that
-// withGitCredentialEnv produces for a credentialed fetch or ls-remote.
-const extraEnvKey = /^GIT_CONFIG_(?:COUNT|KEY_\d+|VALUE_\d+)$/u;
+// Network processes (fetch and ls-remote, only through runAsync) also verify
+// every received object, which refuses `.git` case variants such as `.GIT` and
+// `.Git` in a tree, abort a transfer that stays under 1000 B/s for 60 s, and
+// are killed with their whole process group after NETWORK_TIMEOUT_MS.
+export const NETWORK_GIT_CONFIG = Object.freeze(['-c', 'transfer.fsckObjects=true', '-c', 'fetch.fsckObjects=true',
+    '-c', 'http.lowSpeedLimit=1000', '-c', 'http.lowSpeedTime=60']);
+export const NETWORK_TIMEOUT_MS = 30 * 60 * 1000;
+const networkCommands = new Set(['fetch', 'ls-remote']);
+// The only environment a caller may add: the single header entry that
+// withGitCredentialEnv (gitCredentials.js) produces for the workspace token.
+const CREDENTIAL_HEADER_KEY = 'http.https://github.com/.extraheader';
+const credentialHeader = /^Authorization: Basic [A-Za-z0-9+/]+={0,2}$/u;
 // The only `-c` settings a caller may put before the subcommand: the trusted
-// fetch's transient remote, and the routing a test uses to reach its local
-// server. Nothing can override the fixed settings above or name another
+// fetch's transient remote. Nothing can override the fixed settings above,
+// route the connection (proxy, CA, TLS checks, URL rewriting) or name another
 // repository (`--git-dir`, `-C`, `--work-tree`, `--exec-path`, ...).
 const callerSettings = new Set(['remote.upstream.url', 'remote.upstream.promisor', 'remote.upstream.partialclonefilter',
-    'protocol.version', 'fetch.negotiationalgorithm', 'http.proxy', 'http.sslcainfo']);
+    'protocol.version', 'fetch.negotiationalgorithm']);
+const transportKeys = new Set(['proxy', 'caFile', 'lowSpeedTime', 'timeoutMs', 'intercept']);
 const MAX_OUTPUT = 128 * 1024 * 1024;
+const KILL_GRACE_MS = 5000;
 
 function tampered() { return new Error('private_store_tampered'); }
+
+function staleLock(file) {
+    const error = new Error(`private_store_stale_lock: ${file}`);
+    error.code = 'private_store_stale_lock';
+    error.file = file;
+    return error;
+}
+
+function validExtraEnv(extraEnv) {
+    if (!extraEnv || typeof extraEnv !== 'object') return false;
+    const keys = Object.keys(extraEnv);
+    return keys.length === 0 || (keys.length === 3 && extraEnv.GIT_CONFIG_COUNT === '1'
+        && extraEnv.GIT_CONFIG_KEY_0 === CREDENTIAL_HEADER_KEY
+        && credentialHeader.test(extraEnv.GIT_CONFIG_VALUE_0 ?? ''));
+}
+
+// Tests only: reach a local fake server through a loopback proxy and a test
+// CA, shorten the network limits, or answer a call without git. Production
+// callers never pass it; nothing reads it from the environment or a file.
+function transportArgs(transport) {
+    if (transport === undefined) return null;
+    const positive = value => value === undefined || (Number.isInteger(value) && value > 0);
+    const caFile = transport?.caFile;
+    if (!transport || typeof transport !== 'object' || Object.keys(transport).some(key => !transportKeys.has(key))
+        || (transport.proxy !== undefined && !/^http:\/\/127\.0\.0\.1:\d{1,5}$/u.test(transport.proxy))
+        || (caFile !== undefined && (typeof caFile !== 'string' || !path.isAbsolute(caFile) || /[\0\n]/u.test(caFile)))
+        || !positive(transport.lowSpeedTime) || !positive(transport.timeoutMs)
+        || (transport.intercept !== undefined && typeof transport.intercept !== 'function')) {
+        throw new Error('invalid_private_store');
+    }
+    return [...(transport.proxy ? ['-c', `http.proxy=${transport.proxy}`] : []),
+        ...(transport.caFile ? ['-c', `http.sslCAInfo=${transport.caFile}`] : []),
+        ...(transport.lowSpeedTime ? ['-c', `http.lowSpeedTime=${transport.lowSpeedTime}`] : [])];
+}
+
+// Any `*.lock` under refs/ is a lock an interrupted git process left behind.
+function findRefLock(directory, relative, depth) {
+    if (depth > 32) throw tampered();
+    for (const item of fs.readdirSync(directory, { withFileTypes: true })) {
+        const name = `${relative}/${item.name}`;
+        if (item.name.endsWith('.lock')) throw staleLock(name);
+        if (item.isSymbolicLink()) throw tampered();
+        if (item.isDirectory()) findRefLock(path.join(directory, item.name), name, depth + 1);
+    }
+}
 
 function realDirectory(target, { create = false } = {}) {
     let stat;
@@ -71,8 +129,13 @@ export function storeGitEnvironment(home) {
         GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: 'https' };
 }
 
-export function createPrivateStore(name, { workspaceRoot } = {}) {
-    if (!validName.test(name || '') || !workspaceRoot) throw new Error('invalid_private_store');
+export function createPrivateStore(name, options = {}) {
+    const { workspaceRoot, testTransport } = options;
+    if (!validName.test(name || '') || !workspaceRoot
+        || Object.keys(options).some(key => key !== 'workspaceRoot' && key !== 'testTransport')) {
+        throw new Error('invalid_private_store');
+    }
+    const routing = transportArgs(testTransport);
     const root = path.resolve(workspaceRoot);
     const chain = ['.ploinky', 'data', 'agent-updates', 'store'];
     const parent = path.join(root, ...chain);
@@ -94,17 +157,25 @@ export function createPrivateStore(name, { workspaceRoot } = {}) {
         try {
             verifyParents();
             realDirectory(directory);
-            for (const entry of fs.readdirSync(directory)) {
+            const entries = fs.readdirSync(directory);
+            const lock = entries.find(entry => entry.endsWith('.lock'));
+            if (lock) throw staleLock(lock);
+            for (const entry of entries) {
                 if (!storeEntries.has(entry)) throw tampered();
             }
             for (const entry of ['objects', 'refs']) realDirectory(path.join(directory, entry));
+            findRefLock(path.join(directory, 'refs'), 'refs', 0);
             if (!fs.lstatSync(path.join(directory, 'HEAD')).isFile()) throw tampered();
             absent(path.join(directory, 'objects', 'info', 'alternates'));
             absent(path.join(directory, 'objects', 'info', 'http-alternates'));
             verifyConfig(path.join(directory, 'config'));
-        } catch { throw tampered(); }
+        } catch (error) {
+            if (error.code === 'private_store_stale_lock') throw error;
+            throw tampered();
+        }
     }
 
+    // The argv for `args`, and whether its subcommand reaches the network.
     function gitArgs(args) {
         let index = 0;
         while (args[index] === '-c') {
@@ -112,12 +183,21 @@ export function createPrivateStore(name, { workspaceRoot } = {}) {
             if (!callerSettings.has(key)) throw new Error('invalid_private_store_args');
             index += 2;
         }
-        if (!/^[a-z][a-z-]*$/u.test(String(args[index] ?? ''))) throw new Error('invalid_private_store_args');
-        return [...STORE_GIT_CONFIG, `--git-dir=${directory}`, ...args];
+        const command = String(args[index] ?? '');
+        if (!/^[a-z][a-z-]*$/u.test(command)) throw new Error('invalid_private_store_args');
+        const network = networkCommands.has(command);
+        const fixed = network ? [...STORE_GIT_CONFIG, ...NETWORK_GIT_CONFIG, ...(routing || [])] : STORE_GIT_CONFIG;
+        return { argv: [...fixed, `--git-dir=${directory}`, ...args], network };
+    }
+
+    function local(args) {
+        const { argv, network } = gitArgs(args);
+        if (network) throw new Error('invalid_private_store_args');
+        return argv;
     }
 
     function run(args, input) {
-        const argv = gitArgs(args);
+        const argv = local(args);
         verify();
         try {
             // Buffer input: Node rejects a string input under encoding 'buffer'.
@@ -128,25 +208,80 @@ export function createPrivateStore(name, { workspaceRoot } = {}) {
         } catch { throw new Error('private_store_git_failed'); }
     }
 
-    // Asynchronous runner for network operations. `extraEnv` may carry only
-    // GIT_CONFIG_* entries; stderr is never surfaced because Git may echo URLs
-    // and headers into it.
+    // Asynchronous runner, the only path for network operations. `extraEnv`
+    // may carry only the credential header, and only for fetch or ls-remote.
+    // stderr is never surfaced because Git may echo URLs and headers into it.
     function runAsync(args, { input, extraEnv = {}, errorCode = 'private_store_git_failed' } = {}) {
-        if (Object.keys(extraEnv).some(key => !extraEnvKey.test(key))) {
-            return Promise.reject(new Error('invalid_private_store_env'));
-        }
         let argv;
+        let network;
         try {
-            argv = gitArgs(args);
+            ({ argv, network } = gitArgs(args));
+            if (!validExtraEnv(extraEnv) || (!network && Object.keys(extraEnv).length)) {
+                throw new Error('invalid_private_store_env');
+            }
             verify();
         } catch (error) { return Promise.reject(error); }
+        if (testTransport?.intercept) {
+            const answer = testTransport.intercept([...args]);
+            if (answer !== undefined) return Promise.resolve(answer);
+        }
         return new Promise((resolve, reject) => {
-            const child = execFile('git', argv, {
-                cwd: parent, env: { ...env, ...extraEnv }, encoding: 'buffer', maxBuffer: MAX_OUTPUT,
-            }, (error, stdout) => (error ? reject(new Error(errorCode)) : resolve(stdout)));
+            // A network git runs in its own process group so the timeout also
+            // ends git-remote-https and anything else it started. (execFile
+            // ignores `detached`, so this collects the output itself.)
+            const child = spawn('git', argv, { cwd: parent, env: { ...env, ...extraEnv },
+                stdio: ['pipe', 'pipe', 'ignore'], detached: network });
+            const chunks = [];
+            let size = 0;
+            let settled = false;
+            let timedOut = false;
+            let overflow = false;
+            let killer = null;
+            const signal = name => {
+                try { process.kill(network ? -child.pid : child.pid, name); } catch { /* already gone */ }
+            };
+            const timer = network ? setTimeout(() => {
+                timedOut = true;
+                signal('SIGTERM');
+                killer = setTimeout(() => signal('SIGKILL'), KILL_GRACE_MS);
+            }, testTransport?.timeoutMs ?? NETWORK_TIMEOUT_MS) : null;
+            const finish = (error, value) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                clearTimeout(killer);
+                if (error) reject(error); else resolve(value);
+            };
+            child.stdout.on('data', chunk => {
+                size += chunk.length;
+                if (size > MAX_OUTPUT) { overflow = true; signal('SIGTERM'); } else chunks.push(chunk);
+            });
+            child.on('error', () => finish(new Error(errorCode)));
+            child.on('close', code => {
+                if (timedOut) finish(new Error('private_store_git_timeout'));
+                else if (code !== 0 || overflow) finish(new Error(errorCode));
+                else finish(null, Buffer.concat(chunks));
+            });
             child.stdin.on('error', () => {});
             child.stdin.end(input === undefined ? undefined : input);
         });
+    }
+
+    // A streaming git process on this store (for example `fast-import`), with
+    // the same checks, configuration and environment as `run`. If it fails,
+    // the `fast_import_crash_<pid>` report it may write into the store (which
+    // `verify()` would refuse) is removed: exactly this child's, and only a
+    // regular file. Removal happens on `exit`, before any `close` listener.
+    function spawnGit(args, { stdio = ['pipe', 'pipe', 'pipe'] } = {}) {
+        const argv = local(args);
+        verify();
+        const child = spawn('git', argv, { cwd: parent, env, stdio });
+        child.once('exit', code => {
+            if (code === 0 || !Number.isInteger(child.pid)) return;
+            const report = path.join(directory, `fast_import_crash_${child.pid}`);
+            try { if (fs.lstatSync(report).isFile()) fs.unlinkSync(report); } catch { /* none was written */ }
+        });
+        return child;
     }
 
     function init() {
@@ -250,5 +385,6 @@ export function createPrivateStore(name, { workspaceRoot } = {}) {
         return { commit, projectedTree: writeTree(root) };
     }
 
-    return { name, directory, workspaceRoot: root, init, verify, run, runAsync, importBundle, listTree, projectTree };
+    return { name, directory, home, workspaceRoot: root, init, verify, run, runAsync, spawn: spawnGit, importBundle,
+        listTree, projectTree };
 }

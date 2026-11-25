@@ -9,7 +9,9 @@ import { GIT_CREDENTIALS_HOST, readGitCredentials, withGitCredentialEnv } from '
 // protocols by `GIT_ALLOW_PROTOCOL=https` and `protocol.file.allow=never`.
 // Workspace credentials are added only to fetch and ls-remote, only for an
 // origin on the credentials' host, and only as GIT_CONFIG_* environment
-// entries; they never reach argv, the store, logs or error messages.
+// entries; they never reach argv, the store, logs or error messages. Every
+// process goes through the store's own runner, which pins the TLS, redirect,
+// fsck and timeout settings; no option here can route or reconfigure it.
 
 export const TRUSTED_HOSTS_VAR = 'PLOINKY_TRUSTED_GIT_HOSTS';
 export const DEFAULT_TRUSTED_HOSTS = Object.freeze(['github.com']);
@@ -23,6 +25,9 @@ const pathPattern = /^\/[A-Za-z0-9_][A-Za-z0-9_.-]*\/[A-Za-z0-9_][A-Za-z0-9_.-]*
 const validOid = /^[0-9a-f]{40}$/u;
 const REMOTE = 'upstream';
 const NETWORK_FLAGS = ['--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', '--no-auto-gc'];
+// `trustedHosts`, `resolveVar` and `credentials` replace the workspace lookups
+// in tests; any other option is refused.
+const optionKeys = new Set(['trustedHosts', 'resolveVar', 'credentials']);
 
 function refused() { return new Error('untrusted_origin'); }
 
@@ -64,6 +69,9 @@ function validateBranch(branch) {
 }
 
 async function prepare(store, entry, options) {
+    if (!options || typeof options !== 'object' || Object.keys(options).some(key => !optionKeys.has(key))) {
+        throw new Error('invalid_fetch_options');
+    }
     const trustedHosts = options.trustedHosts || await resolveTrustedHosts(options);
     const url = validateTrustedOrigin(entry?.origin, trustedHosts);
     const branch = validateBranch(entry?.branch);
@@ -75,12 +83,11 @@ async function prepare(store, entry, options) {
         const withCredentials = withGitCredentialEnv({}, { credentials });
         extraEnv = Object.fromEntries(Object.entries(withCredentials).filter(([key]) => key.startsWith('GIT_CONFIG_')));
     }
-    const runGit = options.runGit || ((args, runOptions) => store.runAsync(args, runOptions));
     // The URL is given on the command line for this process only, so the store
     // config never names a remote and nothing can lazily fetch from it later.
     const remote = ['-c', `remote.${REMOTE}.url=${url}`, '-c', 'protocol.version=2'];
     const promisor = ['-c', `remote.${REMOTE}.promisor=true`, '-c', `remote.${REMOTE}.partialclonefilter=blob:none`];
-    const network = (args, errorCode, { input, partial = false } = {}) => runGit(
+    const network = (args, errorCode, { input, partial = false } = {}) => store.runAsync(
         [...remote, ...(partial ? promisor : []), ...args], { input, extraEnv, errorCode });
     return { url, branch, network };
 }
