@@ -421,7 +421,7 @@ async function runRoutedOuterCli(argv, parsed, route, launchDirectory, dispatch,
     stdinValue,
 } = {}) {
     const selectedSupervisor = supervisor || createBoxSupervisor({
-        env, launchCwd: launchDirectory, allowHostProcesses: parsed.allowHostProcesses,
+        env, launchCwd: launchDirectory, repositoryRoot, allowHostProcesses: parsed.allowHostProcesses,
     });
     const engineEnv = buildEngineProcessEnvironment(env);
     outerDebug(parsed, route, output);
@@ -669,10 +669,11 @@ async function runRoutedOuterCli(argv, parsed, route, launchDirectory, dispatch,
     });
     if (route.kind === 'reservation') {
         return selectedSupervisor.runPreparedCommand(runPrepared, {
-            recovery: route.recovery, requireRunning: route.requireRunning,
+            recovery: route.recovery, requireRunning: route.requireRunning, transferReservation: route.transferReservation,
         });
     }
-    if (!interactive && typeof selectedSupervisor.runPreparedCommand === 'function') {
+    if (route.kind === 'restrict') return selectedSupervisor.runRestrictCommand(runPrepared);
+    if (typeof selectedSupervisor.runPreparedCommand === 'function') {
         const waitOnReservation = parsed.command === 'enable' && parsed.commandArgs[0] === 'agent';
         return selectedSupervisor.runPreparedCommand(runPrepared, { waitOnReservation });
     }
@@ -865,8 +866,9 @@ async function runHostUpdate({
     } else if (full) {
         // A Box that runs another checkout refuses this command under the
         // lock anyway; refuse before the host self-update pulls this checkout.
+        let boxMountsHostSource;
         try {
-            supervisor.assertUpdateSourceMatchesBox?.(identity);
+            boxMountsHostSource = supervisor.assertUpdateSourceMatchesBox?.(identity);
         } catch (error) {
             const refused = buildUpdateResult({
                 command: argv,
@@ -884,7 +886,7 @@ async function runHostUpdate({
         let hostUpdate;
         try {
             const update = () => updateHostSource({ repositoryRoot, updateScopeRoot });
-            hostUpdate = typeof supervisor.runHostSourceUpdate === 'function'
+            hostUpdate = boxMountsHostSource && typeof supervisor.runHostSourceUpdate === 'function'
                 ? await supervisor.runHostSourceUpdate(identity, update)
                 : await update();
         } catch (error) {

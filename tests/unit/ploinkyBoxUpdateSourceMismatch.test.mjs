@@ -196,10 +196,11 @@ test('a full update from another checkout refuses before pulling its in-folder c
     assert.equal(run.reports[0].result.exitCode, 1);
 });
 
-test('a matching or absent Box lets the host self-update under the workspace lock, then relaunch', async (t) => {
+test('an absent, foreign or undiscoverable Box still lets the host self-update pull', async (t) => {
     const cases = [
-        ['matching Box', f => () => ownedBox(f.host)],
         ['absent Box', () => () => ({ state: 'absent', handles: null })],
+        ['foreign Box', f => () => ({ ...ownedBox(f.creator), state: 'foreign' })],
+        ['discovery error', () => () => { throw new Error('engine unavailable'); }],
     ];
     for (const [name, discover] of cases) {
         const f = fixture(t);
@@ -207,10 +208,19 @@ test('a matching or absent Box lets the host self-update under the workspace loc
         assert.equal(await run.promise, 0, name);
         assert.equal(git(f.host, 'rev-parse', 'HEAD'), f.hostRemote.tip, `${name}: the host checkout fast-forwarded`);
         assert.equal(fs.readFileSync(path.join(f.host, 'version.txt'), 'utf8'), 'two\n', name);
-        assert.deepEqual(run.events.filter(event => event !== 'discover'), [
-            'workspace-lock', 'host-update', 'workspace-unlock', 'relaunch',
-        ], name);
+        assert.deepEqual(run.events, ['discover', 'host-update', 'relaunch'], name);
     }
+});
+
+test('an owned Box that mounts this checkout lets the host self-update under the workspace lock, then relaunch', async (t) => {
+    const f = fixture(t);
+    const run = hostCli(f, () => ownedBox(f.host));
+    assert.equal(await run.promise, 0);
+    assert.equal(git(f.host, 'rev-parse', 'HEAD'), f.hostRemote.tip, 'the host checkout fast-forwarded');
+    assert.equal(fs.readFileSync(path.join(f.host, 'version.txt'), 'utf8'), 'two\n');
+    assert.deepEqual(run.events.filter(event => event !== 'discover'), [
+        'workspace-lock', 'host-update', 'workspace-unlock', 'relaunch',
+    ]);
 });
 
 test('workspace Ploinky and AgentLib selection mutate no checkout before the locked source check', async (t) => {

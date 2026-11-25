@@ -231,6 +231,45 @@ test('T.interrupted-old-graph-stopped', async (t) => {
     assert.equal(w.engine.creates, 0, 'the old Box was only restarted, never recreated');
 });
 
+test('an uncertain downgrade writer retains the exact candidate and journal for later recovery', async (t) => {
+    const w = world(t);
+    const uncertain = Object.assign(new Error('writer could not be proven stopped'), {
+        code: 'PLOINKY_BOX_UPDATE_QUIESCENCE_UNCERTAIN', skipRollback: true,
+    });
+    const args = downgradeArgs(w);
+    args.effects.startGraph = () => { throw uncertain; };
+    await assert.rejects(runHardwareDowngrade(args), error => error === uncertain);
+
+    const [candidateId] = w.engine.boxes.keys();
+    const [pending] = journals(w);
+    assert.notEqual(candidateId, w.oldId);
+    assert.equal(w.engine.boxes.get(candidateId).running, true);
+    assert.equal(w.engine.creates, 1, 'no rollback generation was created');
+    assert.equal(pending.phase, 'candidate-started');
+    assert.equal(pending.nextAction.kind, 'graph');
+    assert.equal(pending.nextAction.exactContainerId, candidateId);
+    assert.equal(pending.commitIntent, null);
+    assert.equal(pending.lastProblem.code, uncertain.code);
+    assert.equal(readBarrier({ paths: w.paths }).barrier.operationId, pending.operationId);
+
+    // The next host graph transaction has proved the candidate writer stopped.
+    // A new uncertainty while restoring the old graph must leave its Box intact too.
+    const rollbackEffects = effectsFor(w);
+    rollbackEffects.startGraph = () => { throw uncertain; };
+    await assert.rejects(recoverHardwareDowngrades({ identity: w.identity, effects: rollbackEffects }),
+        error => error === uncertain);
+    const [restoreId] = w.engine.boxes.keys();
+    assert.notEqual(restoreId, candidateId);
+    assert.equal(w.engine.boxes.get(restoreId).running, true);
+    assert.equal(journals(w)[0].nextAction.exactContainerId, restoreId);
+    assert.equal(readBarrier({ paths: w.paths }).barrier.operationId, pending.operationId);
+
+    assert.deepEqual(recoverInFreshProcess(w), [{ operationId: pending.operationId, phase: 'rolled-back' }]);
+    assert.equal(w.engine.boxes.has(restoreId), true, 'recovery resumed the exact restored generation');
+    assert.equal(w.engine.creates, 2);
+    assertRolledBack(w);
+});
+
 test('T.optional-cold-child-pending-at-commit', async (t) => {
     const w = world(t);
     w.graphResult = { state: 'starting', optionalPendingKeys: ['ploinky_cold_child_ws'] };

@@ -179,8 +179,9 @@ test('a held admission lock is refused within 500 ms and leaves no provisional M
     fs.writeFileSync(lock, '{}', { flag: 'wx', mode: 0o600 });
     try {
         const result = await marketplace('repos', { action: 'install', entries: [] });
-        assert.equal(result.status, 409, JSON.stringify(result.body));
-        assert.equal(result.body.error, 'operation_reserved');
+        assert.equal(result.status, 503, JSON.stringify(result.body));
+        assert.equal(result.body.error, 'admission_unavailable');
+        assert.ok(result.elapsed >= 80, 'the Router must give a brief lock time to clear');
         assert.ok(result.elapsed < 500, `reservation response took ${result.elapsed} ms`);
         assert.equal(fs.existsSync(leaseFile), false);
     } finally {

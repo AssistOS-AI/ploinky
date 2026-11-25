@@ -179,7 +179,8 @@ test('claim death permits reap only when the recorded writer cannot leave childr
     a.withMutationClaim({ operation: 'verified-update', requireQuiescenceOnOwnerDeath: true }, () => abandoned);
     a.dead.add(101);
     a.actor({ pid: 102, start: '3' });
-    await assert.rejects(a.acquireReservation({ kind: 'workflow', runId: 'two' }), { code: 'reservation_drain_timeout' });
+    await assert.rejects(a.acquireReservation({ kind: 'workflow', runId: 'two' }),
+        { code: 'PLOINKY_WORKSPACE_MUTATION_RECOVERY_REQUIRED' });
     assert.equal(fs.readdirSync(claims).length, 1);
     a.actor({ runtime: 'later-run', ownerScope: 'later-namespace' });
     a.enterHostMutation({ markerId: 'later', generation: GENERATION, hostToken: HOST_TOKEN });

@@ -28,7 +28,7 @@ export function setAgentRepositoryRegistered(name, registered) {
     const names = unregisteredRepositories();
     if (registered ? !names.delete(name) : names.has(name)) return;
     if (!registered) names.add(name);
-    fs.mkdirSync(PLOINKY_DIR, { recursive: true });
+    fs.mkdirSync(PLOINKY_DIR, { recursive: true, mode: 0o755 });
     const temporary = `${registrationFile}.${randomUUID()}.tmp`;
     try {
         fs.writeFileSync(temporary, `${JSON.stringify([...names].sort(), null, 2)}\n`, { flag: 'wx' });

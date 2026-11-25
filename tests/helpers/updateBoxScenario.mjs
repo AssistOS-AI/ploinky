@@ -46,7 +46,15 @@ export function createUpdateBoxScenario({
     const ownership = () => ({
         state: 'owned',
         engine: { name: engineName, identity: 'engine' },
-        handles: { container: { id: SCENARIO_CONTAINER_ID, runtime: { running: graph.running } } },
+        handles: {
+            container: {
+                id: SCENARIO_CONTAINER_ID,
+                runtime: {
+                    running: graph.running,
+                    mounts: [{ type: 'bind', source: overrides.repositoryRoot ?? root, destination: '/opt/ploinky', rw: false }],
+                },
+            },
+        },
     });
     const prepared = {
         action: 'reused',

@@ -307,8 +307,10 @@ export async function runHardwareDowngrade({
         await forwardToDecision(ctx, journal);
     } catch (error) {
         if (isDeath(error)) throw error;
-        // Before a durable decision every failure rolls back.
         persist(ctx, journal, { lastProblem: { code: String(error.code || 'ERROR'), message: String(error.message).slice(0, 512), action: journal.nextAction?.kind || null } });
+        // Keep the exact candidate and intent until the next host graph
+        // transaction can prove this in-Box writer has stopped.
+        if (error?.skipRollback) throw error;
         await rollback(ctx, journal);
         throw transitionError(`The gate-off transition failed and the gate-on Box was restored: ${error.message}`, 'PLOINKY_BOX_HARDWARE_TRANSITION_ROLLED_BACK', error);
     }

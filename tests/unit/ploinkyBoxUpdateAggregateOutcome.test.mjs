@@ -70,7 +70,13 @@ test('a preserved dirty required repository makes update exit nonzero without a 
                     [BOX_LABELS.routerHostPort]: '8080',
                     [BOX_LABELS.mediaHostPort]: '7882',
                 },
-                runtime: { running: true, mounts: agentLibFixtureMounts(agentLib, identity.workspaceRoot) },
+                runtime: {
+                    running: true,
+                    mounts: [
+                        ...agentLibFixtureMounts(agentLib, identity.workspaceRoot),
+                        { type: 'bind', source: path.resolve(import.meta.dirname, '../..'), destination: '/opt/ploinky', rw: false },
+                    ],
+                },
             },
         },
     });

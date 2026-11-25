@@ -3,12 +3,13 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { CONTROLLER_STATE_DIR, RUNNING_DIR } from '../config.js';
+import { heldWorkspaceMutationLease, workspaceLeaseOwnerIsMalformed } from './maintenanceLocks.js';
 import {
     ADMISSION_RESERVED, BOX_MUTATION_RESERVED, CONTAINER_ID, OPERATION_ID, RESERVATION_ID,
     admissionError, carrierFor, carrierFromEnvironment, createAdmissionState, hash, newId, sameProcess,
     sameRuntime, sleep, time,
 } from './admission/state.mjs';
-import { addClaim, releaseClaim } from './admission/claims.mjs';
+import { addClaim, inspectClaims, runWithClaim } from './admission/claims.mjs';
 import { appendWorkflowIntent } from './admission/workflowJournal.mjs';
 
 export { ADMISSION_RESERVED, BOX_MUTATION_RESERVED, carrierFromEnvironment };
@@ -20,6 +21,7 @@ const CHILD_OPERATIONS = new Set(['workspace-start', 'agent-enable', 'dependency
 const HASH = /^[a-f0-9]{64}$/u;
 const HOST_SECRET = /^[a-f0-9]{64}$/u;
 const DRAIN_TIMEOUT_MS = 120_000;
+const DEFAULT_LEASE_PATH = path.join(RUNNING_DIR, 'workspace-start.json');
 
 function reservationOwner(r) {
     return { ...r, pid: r.ownerPid, start: r.ownerStart };
@@ -48,12 +50,13 @@ function withOwner(r, actor, ownerType = 'process') {
 }
 
 function recoveryState(reservation, reason) {
-    return { ...reservation, phase: 'recovery-required', recoveryReason: reason };
+    const { hostTransferMarker, ...remaining } = reservation;
+    return { ...remaining, phase: 'recovery-required', recoveryReason: reason };
 }
 
 export function createMutationAdmission({
     dataDir = CONTROLLER_STATE_DIR,
-    leasePath = path.join(RUNNING_DIR, 'workspace-start.json'),
+    leasePath = DEFAULT_LEASE_PATH,
     identify,
     ownerIsDead,
     drainTimeoutMs = DRAIN_TIMEOUT_MS,
@@ -62,6 +65,7 @@ export function createMutationAdmission({
 } = {}) {
     const state = createAdmissionState(dataDir, { identify, ownerIsDead });
     const { hostPath, reservationPath } = state;
+    const useHeldLease = dataDir === CONTROLLER_STATE_DIR && leasePath === DEFAULT_LEASE_PATH;
 
     function readReservation() {
         const r = state.read(reservationPath);
@@ -69,48 +73,47 @@ export function createMutationAdmission({
             || !HASH.test(r.ownerTokenHash) || typeof r.runtime !== 'string' || !['box', 'host'].includes(r.scope)
             || (r.boxGeneration !== null && !CONTAINER_ID.test(r.boxGeneration))
             || !Array.isArray(r.instanceSet) || !Array.isArray(r.journal)
-            || !['process', 'workflow', 'host'].includes(r.ownerType))) {
+            || !['process', 'workflow', 'host'].includes(r.ownerType)
+            || (r.hostTransferMarker && (!validHostMarker(r.hostTransferMarker)
+                || r.hostTransferMarker.markerId !== r.hostTransfer?.markerId
+                || r.hostTransferMarker.boxGeneration !== r.boxGeneration)))) {
             throw state.invalid('The workspace mutation reservation is malformed');
         }
         return r;
     }
 
+    function validHostMarker(marker) {
+        return OPERATION_ID.test(marker.markerId) && CONTAINER_ID.test(marker.boxGeneration)
+            && (HASH.test(marker.hostTokenHash) || (marker.unverifiedTransfer === true && marker.hostTokenHash === null));
+    }
+
     function readHostMarker(r = null) {
         const m = state.read(hostPath);
-        if (m && (!OPERATION_ID.test(m.markerId) || !HASH.test(m.hostTokenHash)
-            || !CONTAINER_ID.test(m.boxGeneration))) throw state.invalid('The host mutation marker is malformed');
+        if (m && !validHostMarker(m)) throw state.invalid('The host mutation marker is malformed');
         // Reservation publication is the transfer commit point. A process
         // killed before unlinking the marker may leave both records on disk.
         return m?.markerId && m.markerId === r?.hostTransfer?.markerId ? null : m;
     }
 
-    function removeReservation(r) {
+    function removeReservation(r, { restoreHostMarker = false } = {}) {
         const marker = readHostMarker();
-        if (marker?.markerId && marker.markerId === r.hostTransfer?.markerId) state.remove(hostPath);
-        state.remove(reservationPath);
-        state.removeToken(r.id);
-    }
-
-    function activeClaims(actor, { reap = false, currentOnly = false } = {}) {
-        if (!state.hasClaims()) return [];
-        const result = [];
-        for (const name of fs.readdirSync(state.claimsDir)) {
-            if (!name.endsWith('.json')) continue; // Exclusive staging files are never claims.
-            const target = path.join(state.claimsDir, name);
-            const claim = state.read(target);
-            if (!claim || (currentOnly && !sameGeneration(claim, actor))) continue;
-            // A different PID namespace of the same immutable container is
-            // conclusive stop/start evidence for all descendants of that run.
-            const endedRun = actor.scope === 'box' && actor.boxGeneration
-                && claim.boxGeneration === actor.boxGeneration && claim.runtime !== actor.runtime;
-            if (endedRun || (!claim.requireQuiescenceOnOwnerDeath
-                && sameGeneration(claim, actor) && state.ownerIsDead(claim, actor))) {
-                if (reap) state.remove(target);
-            } else {
-                result.push(claim);
+        if (restoreHostMarker) {
+            // Publish before removing the reservation so a crash preserves the
+            // barrier and another observer can finish the rollback. An older
+            // reservation saved only the marker ID. Preserve the fence until
+            // the next locked host entry replaces it, without granting a token.
+            if (!marker && r.hostTransfer?.markerId) {
+                state.write(hostPath, r.hostTransferMarker ?? {
+                    markerId: r.hostTransfer.markerId, boxGeneration: r.boxGeneration,
+                    createdAt: r.createdAt, hostTokenHash: null, unverifiedTransfer: true,
+                });
             }
+        } else if (marker?.markerId && marker.markerId === r.hostTransfer?.markerId) {
+            state.remove(hostPath);
         }
-        return result;
+        if (r.phase === 'reserved') state.removeToken(r.id);
+        state.remove(reservationPath);
+        if (r.phase !== 'reserved') state.removeToken(r.id);
     }
 
     function activeLease(actor) {
@@ -122,6 +125,7 @@ export function createMutationAdmission({
             const stat = fs.fstatSync(fd);
             if (!stat.isFile() || stat.size > 65_536) return { uncertain: true };
             const lease = JSON.parse(fs.readFileSync(fd, 'utf8'));
+            if (workspaceLeaseOwnerIsMalformed(lease)) return { uncertain: true };
             const owner = {
                 scope: actor.scope, runtime: actor.runtime, pid: lease.ownerPid,
                 ownerScope: lease.ownerIdentity?.scope, start: lease.ownerIdentity?.startIdentity,
@@ -155,21 +159,51 @@ export function createMutationAdmission({
         });
     }
 
-    function workersPresent(actor, { leaseToken, currentOnly = false } = {}) {
-        const lease = activeLease(actor);
-        return Boolean(lease && (!leaseToken || lease.token !== leaseToken))
-            || activeClaims(actor, { currentOnly }).length > 0;
+    function foreignLease(lease, actor, { leaseToken, excludeHeld = false, provisional = false } = {}) {
+        if (!lease) return false;
+        if (lease.recoveryRequired || lease.ownerPid !== actor.pid || !lease.token || !lease.ownerIdentity) return true;
+        const { scope, startIdentity } = lease.ownerIdentity;
+        if (typeof scope !== 'string' || typeof startIdentity !== 'string') return true;
+        const held = useHeldLease && excludeHeld ? heldWorkspaceMutationLease() : null;
+        if (held?.token === lease.token && held.ownerIdentity.scope === scope
+            && held.ownerIdentity.startIdentity === startIdentity) return false;
+        if (!leaseToken || lease.token !== leaseToken) return true;
+        const observedStart = actor.start?.startsWith('local:') ? '' : actor.start;
+        if ((actor.ownerScope && scope && actor.ownerScope !== scope)
+            || (observedStart && startIdentity && observedStart !== startIdentity)) return true;
+        // The lease just published by this process carries its unique token
+        // even on hosts where birth identity cannot be queried.
+        return !(provisional || (scope && actor.ownerScope && startIdentity && observedStart));
     }
 
-    function observedReservation(actor, { mutate = false, leaseToken } = {}) {
+    function workersPresent(actor, { leaseToken, currentOnly = false, excludeHeld = false, provisional = false } = {}) {
+        const lease = activeLease(actor);
+        return foreignLease(lease, actor, { leaseToken, excludeHeld, provisional })
+            || inspectClaims(state, actor, { currentOnly, excludeHeld }).length > 0;
+    }
+
+    function observedReservation(actor, { mutate = false, leaseToken, afterQuiescence = false } = {}) {
         const r = readReservation();
         if (!r || r.phase === 'recovery-required') return r;
+        const same = sameGeneration(r, actor);
+        const deadOwner = same && r.ownerType === 'process' && state.ownerIsDead(reservationOwner(r), actor);
+        const effects = r.phase === 'mutating' || r.journal.length > 0 || r.recoveryGrant;
+        if (r.phase === 'reserved' && r.ownerType === 'process' && !effects) {
+            const endedRun = !same && state.provesEndedBoxRun(r, actor, { afterQuiescence });
+            if (deadOwner || endedRun) {
+                const restoreHostMarker = same || r.boxGeneration === actor.boxGeneration;
+                if (mutate) removeReservation(r, { restoreHostMarker });
+                return null;
+            }
+            // Keep the unpublished work fenced until host entry proves the
+            // previous run ended. An early observer cannot establish that proof.
+            return r;
+        }
         let observed = r;
-        if (!sameGeneration(r, actor)) {
+        if (!same) {
             observed = recoveryState(r, 'box-generation-changed');
-        } else if (r.ownerType === 'process' && state.ownerIsDead(reservationOwner(r), actor)) {
-            const effects = r.phase === 'mutating' || r.journal.length > 0 || r.recoveryGrant;
-            if (!effects && !workersPresent(actor, { leaseToken })) {
+        } else if (deadOwner) {
+            if (!effects && !workersPresent(actor, { leaseToken, provisional: leaseToken !== undefined })) {
                 if (mutate) removeReservation(r);
                 return null;
             }
@@ -190,7 +224,7 @@ export function createMutationAdmission({
     }
 
     function hasHostMarker(marker, actor, hostToken) {
-        return Boolean(marker && marker.boxGeneration === actor.boxGeneration && marker.hostTokenHash === hostHash(hostToken));
+        return Boolean(marker?.hostTokenHash && marker.boxGeneration === actor.boxGeneration && marker.hostTokenHash === hostHash(hostToken));
     }
 
     function hasScopedOwner(r, actor, carrier, hostToken) {
@@ -221,7 +255,7 @@ export function createMutationAdmission({
             leaseToken,
         } = options;
         const r = observedReservation(actor, { mutate: true, leaseToken });
-        const marker = readHostMarker(r);
+        const marker = callerClass === 'watchdog' ? null : readHostMarker(r);
         if (!r && !marker) {
             if (carrier === null) return null;
             throw admissionError(ADMISSION_RESERVED, 'The presented workspace reservation is no longer active', {
@@ -239,16 +273,7 @@ export function createMutationAdmission({
 
     function assertMutationAdmitted(options = {}) {
         const failFast = options.callerClass === 'router-request' || options.callerClass === 'watchdog';
-        try {
-            return state.locked(actor => assertAdmitted(actor, options), { failFast });
-        } catch (error) {
-            if (failFast && error.code === 'PLOINKY_ADMISSION_LOCK_TIMEOUT') {
-                throw admissionError(ADMISSION_RESERVED, 'Workspace mutation admission is temporarily busy', {
-                    reason: 'reserved', reservationId: null,
-                });
-            }
-            throw error;
-        }
+        return state.locked(actor => assertAdmitted(actor, options), { failFast, retry: options.callerClass !== 'watchdog' });
     }
 
     /**
@@ -270,17 +295,7 @@ export function createMutationAdmission({
             const reservationId = assertAdmitted(actor, options);
             return addClaim(state, actor, reservationId, options);
         }, { failFast: options.callerClass === 'router-request' });
-        const release = () => state.locked(actor => releaseClaim(state, actor, claim));
-        let result;
-        try {
-            result = fn();
-            if (result && typeof result.then === 'function') return Promise.resolve(result).finally(release);
-        } catch (error) {
-            release();
-            throw error;
-        }
-        release();
-        return result;
+        return runWithClaim(state, claim, fn);
     }
 
     function recoveryAllowed(r, actor, kind, id, leaseToken) {
@@ -295,15 +310,18 @@ export function createMutationAdmission({
         return kind === 'recovery' && r.kind !== 'workflow' && (r.id === id || r.recoveryOriginId === id);
     }
 
-    function showReservation({ readOnly = true, workflowRunId } = {}) {
+    function showReservation({ readOnly = true, workflowRunId, includeClaims = false } = {}) {
         const observe = actor => {
             const r = observedReservation(actor, { mutate: !readOnly });
-            if (!r) return null;
+            const claims = includeClaims ? inspectClaims(state, actor) : [];
+            if (!r) return claims.length ? { claims } : null;
+            const { hostTransferMarker, ...visible } = r;
+            if (includeClaims) visible.claims = claims;
             if (r.kind === 'workflow' && OPERATION_ID.test(workflowRunId || '')) {
                 const recoverable = recoveryAllowed(r, actor, 'workflow', workflowRunId);
-                return { ...(recoverable ? recoveryState(r, r.recoveryReason || 'previous-workflow-run') : r), recoverable };
+                return { ...(recoverable ? recoveryState(visible, r.recoveryReason || 'previous-workflow-run') : visible), recoverable };
             }
-            return r;
+            return visible;
         };
         if (!readOnly) return state.locked(observe);
         return state.ready() ? observe(state.actorFor()) : null;
@@ -317,47 +335,67 @@ export function createMutationAdmission({
         return r?.kind === 'agent-update' && !hasScopedOwner(r, actor, carrier, process.env.PLOINKY_HOST_MUTATION_TOKEN);
     }
 
-    async function drain(r, { inspectLease, transferredMarker, recovering = false } = {}) {
+    async function drain(r, { inspectLease, leaseToken, recovering = false } = {}) {
         const deadline = performance.now() + drainTimeoutMs;
         let delay = 50;
-        while (true) {
-            // A post-publication writer must check admission before it mutates.
-            // Existing writers may finish without retaining the admission lock.
-            const inspected = inspectLease?.();
-            const acquired = state.locked(actor => {
-                const current = readReservation();
-                if (current?.id !== r.id || current.ownerTokenHash !== r.ownerTokenHash
-                    || !sameGeneration(current, actor) || current.phase !== 'reserved') {
-                    throw admissionError(ADMISSION_RESERVED, 'Reservation changed while draining');
-                }
-                const lease = inspectLease ? (inspected?.active ? inspected.lock || {} : null) : activeLease(actor);
-                const claims = activeClaims(actor, { reap: true, currentOnly: recovering });
-                if (!lease && claims.length === 0) {
-                    const ownerType = current.kind === 'workflow' ? 'workflow' : 'process';
-                    const phase = recovering ? 'mutating' : 'acquired';
-                    const { recoveryGrant, hostOwnerHash, ...remaining } = current;
-                    state.write(reservationPath, withOwner({ ...remaining, phase, recoveryReason: null }, actor, ownerType));
-                    return true;
-                }
-                if (performance.now() >= deadline) {
-                    if (recovering) state.write(reservationPath, recoveryState(current, 'reservation-drain-timeout'));
-                    else {
-                        if (transferredMarker && !readHostMarker()) state.write(hostPath, transferredMarker);
-                        // Preserve the marker for the still-held outer transaction on failure.
-                        state.remove(reservationPath);
-                        state.removeToken(current.id);
+        function ownsDrain(current, actor) {
+            return current?.id === r.id && current.ownerTokenHash === r.ownerTokenHash
+                && current.phase === 'reserved' && sameGeneration(current, actor)
+                && sameProcess(reservationOwner(current), actor);
+        }
+        try {
+            while (true) {
+                // Allow the lease's own inspector to retire stale leases, then
+                // check the actual file again under admission before proceeding.
+                const inspected = inspectLease?.();
+                const acquired = state.locked(actor => {
+                    const current = readReservation();
+                    if (!ownsDrain(current, actor)) {
+                        throw admissionError(ADMISSION_RESERVED, 'Reservation changed while draining');
                     }
-                    throw admissionError('reservation_drain_timeout', 'Timed out draining workspace mutations');
+                    const lease = activeLease(actor);
+                    const retainedLease = lease && inspected?.recoveryRequired && inspected.lock?.token === lease.token;
+                    const claims = inspectClaims(state, actor, { reap: true, currentOnly: recovering, excludeHeld: true });
+                    const retainedClaims = claims.filter(claim => claim.recoveryRequired);
+                    if (retainedClaims.length) {
+                        const summary = retainedClaims.map(claim => `${claim.filePath} (${claim.operations.join(', ')})`);
+                        const recovery = actor.scope === 'box'
+                            ? 'Stop and start the exact Box from its host workspace to attest --after-quiescence.'
+                            : 'Prove that the host workers and their descendants have stopped before retiring these claims.';
+                        throw admissionError('PLOINKY_WORKSPACE_MUTATION_RECOVERY_REQUIRED',
+                            `Workspace mutation claims require recovery: ${summary.join(', ')}. ${recovery}`, { claims: retainedClaims });
+                    }
+                    if (!retainedLease && !foreignLease(lease, actor, { leaseToken, excludeHeld: true }) && claims.length === 0) {
+                        const ownerType = current.kind === 'workflow' ? 'workflow' : 'process';
+                        const phase = recovering ? 'mutating' : 'acquired';
+                        const { recoveryGrant, hostOwnerHash, hostTransferMarker, ...remaining } = current;
+                        state.write(reservationPath, withOwner({ ...remaining, phase, recoveryReason: null }, actor, ownerType));
+                        return true;
+                    }
+                    if (performance.now() >= deadline) {
+                        throw admissionError('reservation_drain_timeout', 'Timed out draining workspace mutations');
+                    }
+                    return false;
+                });
+                if (acquired) return carrierFor(r.id);
+                await wait(Math.min(delay, Math.max(0, deadline - performance.now())));
+                delay = Math.min(delay * 2, 1_000);
+            }
+        } catch (error) {
+            state.locked(actor => {
+                const current = readReservation();
+                if (!ownsDrain(current, actor)) return;
+                if (!recovering) removeReservation(current, { restoreHostMarker: true });
+                else {
+                    const reason = error.code === 'reservation_drain_timeout' ? 'reservation-drain-timeout' : 'reservation-drain-failed';
+                    state.write(reservationPath, recoveryState(current, reason));
                 }
-                return false;
             });
-            if (acquired) return carrierFor(r.id);
-            await wait(Math.min(delay, Math.max(0, deadline - performance.now())));
-            delay = Math.min(delay * 2, 1_000);
+            throw error;
         }
     }
 
-    async function acquireReservation({ kind, runId, opId, instanceSet = [], inspectLease,
+    async function acquireReservation({ kind, runId, opId, instanceSet = [], inspectLease, leaseToken,
         carrier = carrierFromEnvironment(),
         hostToken = process.env.PLOINKY_HOST_MUTATION_TOKEN,
     } = {}) {
@@ -366,7 +404,7 @@ export function createMutationAdmission({
             || instanceSet.length > 4096 || instanceSet.some(id => typeof id !== 'string' || !id || id.length > 256)) {
             throw admissionError('PLOINKY_RESERVATION_INVALID', 'Invalid workspace mutation reservation request');
         }
-        const { r, transferredMarker } = state.locked(actor => {
+        const r = state.locked(actor => {
             if (actor.scope === 'box' && !actor.boxGeneration) {
                 throw admissionError(BOX_MUTATION_RESERVED, 'Reservation acquisition requires a bound Box generation');
             }
@@ -384,14 +422,15 @@ export function createMutationAdmission({
                 id: newId(), kind, ...(kind === 'workflow' ? { runId } : { opId }),
                 ownerTokenHash: hash(token), phase: 'reserved', recoveryReason: null,
                 instanceSet: [...new Set(instanceSet)], hostTransfer: marker ? { markerId: marker.markerId } : null,
+                ...(marker ? { hostTransferMarker: marker } : {}),
                 journal: [], createdAt: time(),
             }, actor);
             state.writeToken(next.id, token);
             state.write(reservationPath, next);
             if (marker) state.remove(hostPath);
-            return { r: next, transferredMarker: marker };
+            return next;
         });
-        return drain(r, { inspectLease, transferredMarker });
+        return drain(r, { inspectLease, leaseToken });
     }
 
     function ownerAction(options, action) {
@@ -418,7 +457,8 @@ export function createMutationAdmission({
 
     function releaseReservation(options = {}) {
         return ownerAction(options, (r, actor) => {
-            if (r.phase === 'mutating' || (['acquired', 'settled'].includes(r.phase) && workersPresent(actor, options))) {
+            if (r.phase === 'mutating' || (['acquired', 'settled'].includes(r.phase)
+                && workersPresent(actor, { leaseToken: options.leaseToken, excludeHeld: true }))) {
                 const next = recoveryState(r, r.phase === 'mutating' ? 'unsettled-release' : 'worker-still-active');
                 state.write(reservationPath, next);
                 return { released: false, phase: next.phase };
@@ -481,7 +521,7 @@ export function createMutationAdmission({
         }
         const requested = parseRecovery(recovery);
         return state.locked(actor => {
-            const r = observedReservation(actor, { mutate: false });
+            const r = observedReservation(actor, { mutate: false, afterQuiescence });
             if (recovery !== undefined) {
                 if (!requested || !recoveryAllowed(r, actor, requested.kind, requested.id)) {
                     if (r) throw blocked(r, null, BOX_MUTATION_RESERVED);
@@ -510,7 +550,7 @@ export function createMutationAdmission({
             if (carrier !== null) {
                 throw admissionError(BOX_MUTATION_RESERVED, 'The presented reservation has ended', { reason: 'expired-carrier' });
             }
-            observedReservation(actor, { mutate: true });
+            observedReservation(actor, { mutate: true, afterQuiescence });
             bindHostGeneration(actor, afterQuiescence);
             const previous = readHostMarker();
             if (previous?.markerId !== markerId || !hasHostMarker(previous, actor, hostToken)) {
@@ -524,12 +564,21 @@ export function createMutationAdmission({
                 state.write(hostPath, { markerId, hostTokenHash, boxGeneration: actor.boxGeneration, createdAt: time() });
             }
             return { status: 'marker', markerId };
-        }, { generation });
+        }, { generation, afterQuiescence });
     }
 
     function exitHostMutation({ markerId, hostToken = process.env.PLOINKY_HOST_MUTATION_TOKEN } = {}) {
         return state.locked(actor => {
-            const marker = readHostMarker(readReservation());
+            const r = readReservation();
+            const transferred = r?.phase === 'reserved' ? r.hostTransferMarker : null;
+            if (transferred?.markerId === markerId && hasHostMarker(transferred, actor, hostToken)) {
+                const previous = readHostMarker();
+                if (previous?.markerId === markerId && hasHostMarker(previous, actor, hostToken)) state.remove(hostPath);
+                const { hostTransferMarker, ...remaining } = r;
+                state.write(reservationPath, { ...remaining, hostTransfer: null });
+                return { removed: false };
+            }
+            const marker = readHostMarker(r);
             if (marker?.markerId !== markerId || !hasHostMarker(marker, actor, hostToken)) return { removed: false };
             return { removed: state.remove(hostPath) };
         });
@@ -558,7 +607,7 @@ export function createMutationAdmission({
                 state.write(reservationPath, withOwner({ ...r, hostOwnerHash: hostTokenHash }, actor, ownerType));
             }
             return carrierFor(r.id);
-        }, { generation });
+        }, { generation, afterQuiescence });
     }
 
     function canRecoverReservation({ kind, id, leaseToken } = {}) {
@@ -596,7 +645,7 @@ export function createMutationAdmission({
             state.write(reservationPath, recovering);
             return recovering;
         });
-        return drain(next, { inspectLease, recovering: true });
+        return drain(next, { inspectLease, leaseToken, recovering: true });
     }
 
     return {

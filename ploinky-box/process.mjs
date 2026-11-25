@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 
 import { PloinkyBoxError } from './errors.mjs';
+import { runUpdateExec } from './update/coreRunner.mjs';
 
 const ENGINE_ENV_ALLOWLIST = Object.freeze([
     'PATH',
@@ -169,6 +170,9 @@ export function streamProcess(command, args, {
 
 export function createProcessRunner(options = {}) {
     return {
+        runCoreExec(command, args, coreOptions = {}) {
+            return runUpdateExec({ ...options, ...coreOptions, command, args });
+        },
         query(command, args, queryOptions = {}) {
             return queryProcess(command, args, {
                 ...options,

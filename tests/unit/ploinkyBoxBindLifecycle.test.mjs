@@ -1029,7 +1029,10 @@ test('a failed health proof restores the previous publication, graph, and saved 
     }
 });
 
-test('a failed removal after the graceful stop restarts that Box through reuse and restores its graph', async (t) => {
+for (const [failure, interrupted] of [
+    ['a failed removal after the graceful stop', false],
+    ['an interrupted removal after the graceful stop', true],
+]) test(`${failure} restarts that Box through reuse and restores its graph`, async (t) => {
     const box = boxWorkspace(t);
     const events = [];
     const stopped = { ...box.container, runtime: { ...box.container.runtime, running: false } };
@@ -1041,6 +1044,7 @@ test('a failed removal after the graceful stop restarts that Box through reuse a
             reconciles += 1;
             if (reconciles === 1) {
                 observed = { ...box.ownership, handles: { container: stopped } };
+                if (interrupted) process.emit('SIGTERM');
                 throw Object.assign(new Error('Box container transaction failed: remove failed'), {
                     boxRollback: {
                         action: 'preserved',

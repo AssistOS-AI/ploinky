@@ -79,7 +79,13 @@ function owned(identity, { running = true, id = 'a'.repeat(64), labels = {} } = 
             container: {
                 id,
                 labels: { ...agentLibFixtureLabels(agentLib), [BOX_LABELS.imageRef]: BOX_IMAGE_REFERENCE, ...labels },
-                runtime: { running, status: running ? 'running' : 'exited', imageId: 'b'.repeat(64), mounts: agentLibFixtureMounts(agentLib, identity.workspaceRoot) },
+                runtime: {
+                    running, status: running ? 'running' : 'exited', imageId: 'b'.repeat(64),
+                    mounts: [
+                        ...agentLibFixtureMounts(agentLib, identity.workspaceRoot),
+                        { type: 'bind', source: path.resolve(import.meta.dirname, '../..'), destination: '/opt/ploinky', rw: false },
+                    ],
+                },
             },
         },
     };

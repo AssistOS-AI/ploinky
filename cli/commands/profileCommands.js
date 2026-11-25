@@ -7,6 +7,7 @@ import {
     getDefaultMountModes,
     getProfileConfig
 } from '../utils/runtime/profileService.js';
+import { withMutationClaim } from '../utils/runtime/mutationAdmission.mjs';
 import { loadAgents } from '../utils/workspace.js';
 import { colorize } from '../utils/utils.js';
 
@@ -50,7 +51,7 @@ export async function handleProfileCommand(args) {
  * @param {string} profileName - The profile name to set
  */
 function handleSetProfile(profileName) {
-    const result = setActiveProfile(profileName);
+    const result = withMutationClaim({ operation: 'profile-set' }, () => setActiveProfile(profileName));
 
     if (result.success) {
         console.log(colorize(`✓ ${result.message}`, 'green'));

@@ -52,7 +52,7 @@ async function dispatch(command, values, positionals) {
         case 'mark-recovery':
             return markReservationRecoveryIfForeign({ reason: required(values, 'reason') });
         case 'show':
-            return showReservation({ workflowRunId: values['run-id'] });
+            return showReservation({ workflowRunId: values['run-id'], includeClaims: true });
     }
 }
 

@@ -33,7 +33,7 @@ function loadRepoSources() {
 
 function saveRepoSources(sources) {
     try {
-        fs.mkdirSync(PLOINKY_DIR, { recursive: true });
+        fs.mkdirSync(PLOINKY_DIR, { recursive: true, mode: 0o755 });
         fs.writeFileSync(REPO_SOURCES_FILE, JSON.stringify(sources || {}, null, 2));
     } catch (_) {}
 }
@@ -389,7 +389,7 @@ function saveEnabledRepos(repoNames) {
         seen.add(repoName);
         repos.push(repoName);
     }
-    fs.mkdirSync(PLOINKY_DIR, { recursive: true });
+    fs.mkdirSync(PLOINKY_DIR, { recursive: true, mode: 0o755 });
     fs.writeFileSync(ENABLED_REPOS_FILE, JSON.stringify(repos, null, 2));
     return repos;
 }

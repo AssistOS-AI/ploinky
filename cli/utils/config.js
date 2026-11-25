@@ -126,7 +126,7 @@ export function isDebugMode() {
 export function initEnvironment() {
     if (!fs.existsSync(PLOINKY_DIR)) {
         console.log(`Initializing Ploinky environment in ${path.resolve(PLOINKY_DIR)}...`);
-        fs.mkdirSync(PLOINKY_DIR, { recursive: true });
+        fs.mkdirSync(PLOINKY_DIR, { recursive: true, mode: 0o755 });
     }
 
     const requiredDirs = [

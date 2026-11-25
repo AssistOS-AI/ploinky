@@ -120,7 +120,9 @@ function scenario(t, {
         readAgentLibActive: () => null,
         restoreAgentLibActive() {},
     });
-    return { supervisor, identity, events, contexts, exclusions, store, graph };
+    // The protocol fixture's stub host update has no mounted host source.
+    const publicSupervisor = { ...supervisor, assertUpdateSourceMatchesBox: () => false };
+    return { supervisor: publicSupervisor, identity, events, contexts, exclusions, store, graph };
 }
 
 const coreCalls = events => events.filter(event => Array.isArray(event) && event[0] === 'core').map(event => event[1]);
@@ -528,12 +530,12 @@ test('a failed host self-update makes the final status nonzero but does not bloc
     assert.deepEqual(coreCalls(fixture.events), [['update'], ['restart']]);
 });
 
-test('a host self-update failure without an operation record releases admission before Box update', async (t) => {
+test('a host self-update failure without an operation record still aborts before any Box work', async (t) => {
     const fixture = scenario(t);
     await assert.rejects(dispatch(fixture, ['update'], {
         updateHostSource: async () => { throw new Error('source lock identity mismatch'); },
     }), /source lock identity mismatch/);
-    assert.deepEqual(fixture.events, ['lock', 'release']);
+    assert.deepEqual(fixture.events, []);
 });
 
 test('a thrown workspace Ploinky record still excludes that checkout from the in-Box pull', async (t) => {

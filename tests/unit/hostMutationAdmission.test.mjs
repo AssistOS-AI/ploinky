@@ -540,7 +540,7 @@ test('the physical host uses its exact source lock and leaves the Box admission 
     assert.deepEqual(fs.readdirSync(data), ['host-mutation.json']);
 });
 
-test('foreign or unavailable Box ownership refuses the public host source update before any write', async t => {
+test('a checkout mount that changes before the host lock refuses the host source update', async t => {
     const { runOuterCli } = await import('../../ploinky-box/bin/ploinky-box.mjs');
     const { createBoxSupervisor } = await import('../../ploinky-box/supervisor.mjs');
     const { buildWorkspaceIdentity } = await import('../../ploinky-box/identity.mjs');
@@ -548,23 +548,31 @@ test('foreign or unavailable Box ownership refuses the public host source update
     const workspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ploinky-host-source-refusal-')));
     t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
     const identity = buildWorkspaceIdentity(workspace, { markerFound: false });
-    for (const [discover, reason] of [
-        [() => ({ state: 'foreign', handles: {} }), /Box ownership is foreign/],
-        [() => { throw new Error('engine unavailable'); }, /engine unavailable/],
-    ]) {
-        const supervisor = createBoxSupervisor({
-            resolveIdentity: () => identity,
-            hostStateGuard: PERMISSIVE_HOST_STATE_GUARD,
-            discover,
-            lockManager: { acquire: async () => ({ assertHeld() {}, release() {} }) },
-        });
-        await assert.rejects(runOuterCli(['update'], {
-            detectInsideBox: () => false,
-            cwd: () => workspace,
-            supervisor,
-            output: { write() {} },
-            errorOutput: { write() {} },
-            updateHostSource() { assert.fail('the host source updater was called before ownership proof'); },
-        }), reason);
-    }
+    const repositoryRoot = path.join(workspace, 'checkout');
+    let locked = false;
+    const supervisor = createBoxSupervisor({
+        repositoryRoot,
+        resolveIdentity: () => identity,
+        hostStateGuard: PERMISSIVE_HOST_STATE_GUARD,
+        discover: () => locked ? { state: 'foreign', handles: {} } : {
+            state: 'owned',
+            handles: { container: { runtime: { mounts: [
+                { type: 'bind', source: repositoryRoot, destination: '/opt/ploinky', rw: false },
+            ] } } },
+        },
+        lockManager: { acquire: async () => {
+            locked = true;
+            return { assertHeld() {}, release() { locked = false; } };
+        } },
+    });
+    await assert.rejects(runOuterCli(['update'], {
+        detectInsideBox: () => false,
+        cwd: () => workspace,
+        repositoryRoot,
+        supervisor,
+        output: { write() {} },
+        errorOutput: { write() {} },
+        updateHostSource() { assert.fail('the host source updater was called after ownership changed'); },
+    }), /The Box source changed before the host source update/);
+    assert.equal(locked, false);
 });

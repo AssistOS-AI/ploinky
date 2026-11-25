@@ -1,5 +1,6 @@
 import path from 'path';
 import { showHelp } from './help.js';
+import { withMutationClaim } from '../utils/runtime/mutationAdmission.mjs';
 import * as envSvc from '../utils/security/secretVars.js';
 import { findAgent } from '../utils/utils.js';
 import { VAR_STDIN_MAX_BYTES, decodeVarStdinValue } from './varStdinValue.js';
@@ -43,7 +44,7 @@ function setVarValue(varName, valueOrAlias) {
         showHelp();
         throw new Error('Usage: var <VAR> <value|$OTHER>');
     }
-    envSvc.setEnvVar(varName, valueOrAlias);
+    withMutationClaim({ operation: 'workspace-var' }, () => envSvc.setEnvVar(varName, valueOrAlias));
     console.log(`✓ Set variable '${varName}'.`);
 }
 
@@ -52,7 +53,9 @@ function handleVarsCommand() {
         const env = envSvc;
         let secrets = env.parseSecrets();
         if (!secrets.APP_NAME || !String(secrets.APP_NAME).trim()) {
-            try { env.setEnvVar('APP_NAME', path.basename(process.cwd())); } catch (_) { }
+            try {
+                withMutationClaim({ operation: 'workspace-var' }, () => env.setEnvVar('APP_NAME', path.basename(process.cwd())));
+            } catch (_) { }
         }
         const merged = env.parseSecrets();
         const printOrder = ['APP_NAME'];
@@ -138,7 +141,7 @@ function handleExposeCommand(options = []) {
     }
 
     try {
-        const res = withEdgeGenerationApplyLock((applyLockCapability) => {
+        const res = withMutationClaim({ operation: 'agent-expose' }, () => withEdgeGenerationApplyLock(applyLockCapability => {
             return envSvc.exposeEnv(exposedName, valueArg, agentArg, {
                 beforeWrite() {
                     const selection = readEdgeRoutingSelection();
@@ -150,9 +153,10 @@ function handleExposeCommand(options = []) {
                     }
                 },
             });
-        });
+        }));
         console.log(`✓ Exposed '${exposedName}' for agent '${res.agentName}'.`);
     } catch (err) {
+        if (err?.code === 'PLOINKY_WORKSPACE_MUTATION_RESERVED') throw err;
         throw new Error(`expose failed: ${err?.message || err}`);
     }
 }

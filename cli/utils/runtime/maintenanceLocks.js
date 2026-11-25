@@ -75,7 +75,7 @@ function readWorkspaceOwnerIdentity(pid) {
 // (scope and start identity may be empty when unavailable). Anything else is
 // malformed state: it is never reclaimed automatically, because nothing proves
 // its owner stopped. Only exact Box stop/destroy cleanup retires it.
-function workspaceLeaseOwnerIsMalformed(lock) {
+export function workspaceLeaseOwnerIsMalformed(lock) {
     const identity = lock?.ownerIdentity;
     return !Number.isSafeInteger(lock?.ownerPid) || lock.ownerPid <= 0
         || !identity || typeof identity !== 'object' || Array.isArray(identity)

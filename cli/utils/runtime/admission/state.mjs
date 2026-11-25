@@ -6,6 +6,7 @@ import { performance } from 'node:perf_hooks';
 import { isInsideBox } from '../../../../ploinky-box/lib/boxMarker.mjs';
 import {
     assertPrivateDirectoryIfPresent,
+    currentUid,
     ensurePrivateDirectory,
     fsyncDirectory,
     readPrivateFile,
@@ -24,7 +25,9 @@ export const newId = () => randomBytes(16).toString('hex');
 export const time = () => new Date().toISOString();
 
 const LOCK_TIMEOUT = 2_000;
+const FAST_LOCK_TIMEOUT = 100;
 const LOCK_RETRY = 10;
+const LINUX_PROC_FDS = os.type() === 'Linux';
 const MAX_RECORD_BYTES = 1_048_576;
 const LOCK_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 let cachedIdentity;
@@ -32,6 +35,12 @@ const stateOptions = {
     subject: 'mutation admission',
     stateError: (message, cause) => admissionError('PLOINKY_ADMISSION_STATE_INVALID', message, { cause }),
 };
+
+const TRANSIENT_IO = new Set(['EBUSY', 'EIO', 'EINTR', 'EAGAIN', 'EMFILE', 'ENFILE', 'ESTALE', 'ENOSPC', 'EDQUOT']);
+
+export function retryableAdmissionIo(error) {
+    return TRANSIENT_IO.has(error?.code) || TRANSIENT_IO.has(error?.cause?.code);
+}
 
 export function admissionError(code, message, details = {}) {
     return Object.assign(new Error(message), { code, ...details });
@@ -76,18 +85,54 @@ export function sameProcess(record, actor) {
     return sameRuntime(record, actor) && record.pid === actor.pid && record.start === actor.start;
 }
 
-export function recordedOwnerIsDead(record, actor) {
-    return sameRuntime(record, actor) && Number.isSafeInteger(record.pid) && record.pid > 0
-        && ownerIsProvenDead({ pid: record.pid, processStart: record.start, scope: record.ownerScope });
+export function endedBoxRun(record, actor) {
+    return record.scope === 'box' && actor.scope === 'box'
+        && typeof record.runtime === 'string' && record.runtime !== '' && record.runtime !== actor.runtime
+        && typeof actor.boxGeneration === 'string' && CONTAINER_ID.test(actor.boxGeneration)
+        && record.boxGeneration === actor.boxGeneration;
 }
 
-function assertControllerDirectory(directory, create) {
-    if (create) {
-        try { fs.mkdirSync(directory, { mode: 0o700 }); } catch (error) {
-            if (error?.code !== 'EEXIST') throw error;
+export function recordedOwnerIsDead(record, actor) {
+    // A local nonce can identify a handle we made, but has no equivalent
+    // in the kernel. With a valid scope, ESRCH still proves death.
+    const start = typeof record.start === 'string' && !record.start.startsWith('local:') ? record.start : '';
+    return sameRuntime(record, actor) && Number.isSafeInteger(record.pid) && record.pid > 0
+        && ownerIsProvenDead({ pid: record.pid, processStart: start, scope: record.ownerScope });
+}
+
+function sameDirectory(before, after) {
+    return after.isDirectory() && before.uid === after.uid && before.dev === after.dev && before.ino === after.ino;
+}
+
+function assertSameDirectory(directory, before, after) {
+    if (!sameDirectory(before, after)) {
+        throw stateOptions.stateError(`Mutation admission directory changed: ${directory}`);
+    }
+}
+
+function prepareControllerDirectory(directory, mode, { target = directory, checkParent = () => {} } = {}) {
+    checkParent();
+    try { fs.mkdirSync(target, { mode }); } catch (error) {
+        if (error?.code !== 'EEXIST') throw error;
+    }
+    const seen = fs.lstatSync(target);
+    const uid = currentUid();
+    if (uid !== null && seen.uid === uid && seen.isDirectory() && (seen.mode & 0o022) !== 0) {
+        const fd = fs.openSync(target, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+        try {
+            const opened = fs.fstatSync(fd);
+            assertSameDirectory(directory, seen, opened);
+            checkParent();
+            assertSameDirectory(directory, opened, fs.lstatSync(directory));
+            // Adjust the inspected inode, even if its pathname is replaced during chmod.
+            if ((opened.mode & 0o022) !== 0) fs.fchmodSync(fd, opened.mode & 0o7777 & ~0o022);
+        } finally {
+            fs.closeSync(fd);
         }
     }
-    return assertPrivateDirectoryIfPresent(fs, directory, stateOptions);
+    checkParent();
+    assertSameDirectory(directory, seen, fs.lstatSync(directory));
+    return assertPrivateDirectoryIfPresent(fs, directory, stateOptions) ? seen : null;
 }
 
 export function createAdmissionState(dataDir, {
@@ -102,7 +147,24 @@ export function createAdmissionState(dataDir, {
     const tokensDir = path.join(dataDir, 'reservations');
 
     function ready(create = false) {
-        return assertControllerDirectory(path.dirname(dataDir), create) && assertControllerDirectory(dataDir, create);
+        const anchor = path.dirname(dataDir);
+        if (!create) return assertPrivateDirectoryIfPresent(fs, anchor, stateOptions)
+            && assertPrivateDirectoryIfPresent(fs, dataDir, stateOptions);
+        const anchorStat = prepareControllerDirectory(anchor, 0o755);
+        if (!anchorStat) return false;
+        const checkParent = () => assertSameDirectory(anchor, anchorStat, fs.lstatSync(anchor));
+        if (!LINUX_PROC_FDS) return Boolean(prepareControllerDirectory(dataDir, 0o700, { checkParent }));
+
+        // Pin the parent of data while tightening it. O_NOFOLLOW on the
+        // data directory alone would still follow a replacement parent link.
+        const fd = fs.openSync(anchor, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+        try {
+            assertSameDirectory(anchor, anchorStat, fs.fstatSync(fd));
+            const target = `/proc/self/fd/${fd}/${path.basename(dataDir)}`;
+            return Boolean(prepareControllerDirectory(dataDir, 0o700, { target, checkParent }));
+        } finally {
+            fs.closeSync(fd);
+        }
     }
 
     function read(target) {
@@ -201,7 +263,7 @@ export function createAdmissionState(dataDir, {
             if (error?.code === 'EEXIST') return false;
             throw error;
         } finally {
-            fs.unlinkSync(temporary);
+            removeOwnedLockFile(temporary, owner.nonce, true);
         }
     }
 
@@ -222,50 +284,101 @@ export function createAdmissionState(dataDir, {
         }
     }
 
-    function takeLock(target, actor, deadline, failFast, depth = 0) {
+    function provesEndedBoxRun(record, actor, { afterQuiescence = false, requirePriorBinding = false } = {}) {
+        if (record.scope !== 'box' || actor.scope !== 'box' || typeof record.runtime !== 'string'
+            || !record.runtime || record.runtime === actor.runtime) return false;
+        const binding = read(bindingPath);
+        const current = binding?.runtime === actor.runtime ? { ...actor, boxGeneration: binding.boxGeneration } : actor;
+        // Older host entry acquired the lock before stamping a generation. Use
+        // the prior durable binding only when it identifies that exact run.
+        const matchesRuntime = binding?.runtime === record.runtime;
+        const isBound = matchesRuntime && typeof binding.boxGeneration === 'string'
+            && CONTAINER_ID.test(binding.boxGeneration) && (record.boxGeneration === null
+                || record.boxGeneration === binding.boxGeneration);
+        if (matchesRuntime && !isBound) return false;
+        const recorded = isBound ? { ...record, boxGeneration: binding.boxGeneration } : record;
+        return (!requirePriorBinding || isBound) && (endedBoxRun(recorded, current)
+            || (afterQuiescence && isBound && CONTAINER_ID.test(current.boxGeneration)));
+    }
+
+    function lockOwnerIsDead(held, actor, { generation, afterQuiescence }) {
+        if (!held) return false;
+        if (sameRuntime(held, actor)) return ownerIsDead(held, actor);
+        return Number.isSafeInteger(held.pid) && held.pid > 0 && typeof held.start === 'string' && held.start !== ''
+            && typeof held.ownerScope === 'string' && held.ownerScope !== ''
+            && provesEndedBoxRun(held, actor, { afterQuiescence: generation !== undefined && afterQuiescence });
+    }
+
+    function takeLock(target, actor, options, depth = 0) {
+        const { deadline, retry } = options;
         const owner = { ...actor, nonce: newId() };
-        while (true) {
+        do {
             if (exclusiveLock(target, owner)) return owner.nonce;
             const held = readLock(target);
-            if (depth < 4 && held && sameRuntime(held, actor) && ownerIsDead(held, actor)) {
+            if (depth < 4 && lockOwnerIsDead(held, actor, options) && performance.now() < deadline) {
                 // Serialize reclaimers separately. Recheck the old nonce while
                 // holding this guard so a reclaimer cannot unlink a successor.
                 const guard = `${target}.reclaim`;
-                const nonce = takeLock(guard, actor, deadline, failFast, depth + 1);
+                const nonce = takeLock(guard, actor, options, depth + 1);
                 try {
-                    if (readLock(target)?.nonce === held.nonce) fs.unlinkSync(target);
+                    const current = readLock(target);
+                    if (current?.nonce === held.nonce && lockOwnerIsDead(current, actor, options)) fs.unlinkSync(target);
                 } finally {
-                    dropLock(guard, nonce);
+                    removeOwnedLockFile(guard, nonce);
                 }
-                if (performance.now() < deadline) continue;
+                continue;
             }
             const remaining = deadline - performance.now();
-            if (failFast || remaining <= 0) {
-                throw admissionError('PLOINKY_ADMISSION_LOCK_TIMEOUT', 'Mutation admission lock is busy');
-            }
+            if (!retry || remaining <= 0) break;
             Atomics.wait(LOCK_BUFFER, 0, 0, Math.min(LOCK_RETRY, remaining));
+        } while (performance.now() < deadline);
+        throw admissionError('PLOINKY_ADMISSION_LOCK_TIMEOUT', 'Mutation admission lock is busy');
+    }
+
+    function removeOwnedLockFile(target, nonce, staging = false) {
+        function unlink(retrying) {
+            if ((!staging || retrying) && readLock(target)?.nonce !== nonce) {
+                // An ambiguous unlink may already have succeeded. Leave any
+                // successor alone; its nonce cannot be our release receipt.
+                if (retrying) return;
+                throw stateOptions.stateError('Mutation admission lock was replaced');
+            }
+            fs.unlinkSync(target);
+        }
+        try {
+            unlink(false);
+        } catch (error) {
+            if (!retryableAdmissionIo(error)) throw error;
+            // The callback may have committed. Retain responsibility for this
+            // exact inode's nonce instead of re-running the critical section.
+            const retry = delay => {
+                try { unlink(true); } catch (problem) {
+                    if (!retryableAdmissionIo(problem)) {
+                        process.emitWarning('Could not release the mutation admission lock.', { code: 'PLOINKY_ADMISSION_LOCK_RELEASE_FAILED' });
+                        return;
+                    }
+                    setTimeout(retry, delay, Math.min(delay * 2, 1000));
+                }
+            };
+            retry(10);
         }
     }
 
-    function dropLock(target, nonce) {
-        if (readLock(target)?.nonce !== nonce) throw stateOptions.stateError('Mutation admission lock was replaced');
-        fs.unlinkSync(target);
-    }
-
-    function locked(fn, { generation, failFast = false } = {}) {
+    function locked(fn, { generation, afterQuiescence = false, failFast = false, retry = true } = {}) {
         ready(true);
-        const deadline = performance.now() + LOCK_TIMEOUT;
-        const nonce = takeLock(lockPath, actorFor(), deadline, failFast);
+        const actor = actorFor(generation);
+        const deadline = performance.now() + (failFast ? FAST_LOCK_TIMEOUT : LOCK_TIMEOUT);
+        const nonce = takeLock(lockPath, actor, { deadline, retry, generation, afterQuiescence });
         try {
             return fn(actorFor(generation));
         } finally {
-            dropLock(lockPath, nonce);
+            removeOwnedLockFile(lockPath, nonce);
         }
     }
 
     return {
         actorFor, bindGeneration, locked, ready, read, write, remove, readToken, writeToken, removeToken,
-        reservationPath, hostPath, claimsDir, ownerIsDead,
+        reservationPath, hostPath, claimsDir, ownerIsDead, provesEndedBoxRun,
         invalid: stateOptions.stateError,
         ensureClaims: () => {
             ensurePrivateDirectory(fs, path.dirname(claimsDir), stateOptions);

@@ -315,7 +315,7 @@ export function setActiveProfile(profileName) {
     try {
         // Ensure .ploinky directory exists
         if (!fs.existsSync(PLOINKY_DIR)) {
-            fs.mkdirSync(PLOINKY_DIR, { recursive: true });
+            fs.mkdirSync(PLOINKY_DIR, { recursive: true, mode: 0o755 });
         }
 
         fs.writeFileSync(PROFILE_FILE, normalizedProfile);

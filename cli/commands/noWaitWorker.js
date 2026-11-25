@@ -1316,29 +1316,41 @@ export async function withActiveNoWaitWorkerLifecycleLease(identity, callback, {
 
         const remainingMs = deadline - nowFn();
         if (remainingMs <= 0) break;
-        const result = await withLeaseFn({
-            operation,
-            instance: identity.containerName,
-            waitTimeoutMs: remainingMs,
-            retryIntervalMs: Math.min(1000, boundedPollIntervalMs),
-        }, async () => {
-            let lockedLifecycle;
-            try {
-                lockedLifecycle = loadFn(identity);
-            } catch (error) {
-                if (isRetryableNoWaitWorkerLifecycleObservation(error)) {
+        let enteredLease = false;
+        let result;
+        try {
+            result = await withLeaseFn({
+                operation,
+                instance: identity.containerName,
+                waitTimeoutMs: remainingMs,
+                retryIntervalMs: Math.min(1000, boundedPollIntervalMs),
+            }, async () => {
+                enteredLease = true;
+                let lockedLifecycle;
+                try {
+                    lockedLifecycle = loadFn(identity);
+                } catch (error) {
+                    if (isRetryableNoWaitWorkerLifecycleObservation(error)) {
+                        return { retry: true };
+                    }
+                    throw error;
+                }
+                // Publication or another exact workspace mutation may have
+                // changed the selector while this worker waited for the lease.
+                // Release and sample again instead of adopting a mixed snapshot.
+                if (!isDeepStrictEqual(lockedLifecycle, observedLifecycle)) {
                     return { retry: true };
                 }
-                throw error;
-            }
-            // Publication or another exact workspace mutation may have
-            // changed the selector while this worker waited for the lease.
-            // Release and sample again instead of adopting a mixed snapshot.
-            if (!isDeepStrictEqual(lockedLifecycle, observedLifecycle)) {
-                return { retry: true };
-            }
-            return { retry: false, value: await callback(lockedLifecycle) };
-        });
+                return { retry: false, value: await callback(lockedLifecycle) };
+            });
+        } catch (error) {
+            // A later host transaction may publish a marker between observation
+            // and lease admission. Retry only that admission, never a callback
+            // that has already entered and may have changed runtime state.
+            if (enteredLease || error?.code !== 'PLOINKY_WORKSPACE_MUTATION_RESERVED'
+                || error.reason !== 'host-mutation') throw error;
+            result = { retry: true };
+        }
         if (!result.retry) return result.value;
 
         const retryRemainingMs = deadline - nowFn();

@@ -17,6 +17,7 @@ import { getForegroundCommandCoordinator } from './commands/foregroundCommand.js
 import { createReplLifecycleController } from './commands/replLifecycle.js';
 import { enabledAgentLogSuggestionsFromMap } from './utils/agentRegistryResolver.js';
 import { readAgentRegistrySnapshot } from './utils/agentRegistrySnapshot.js';
+import { withMutationClaim } from './utils/runtime/mutationAdmission.mjs';
 import { bootstrap } from './commands/ploinkyboot.js';
 import { enableMultilineNavigation } from './commands/multilineNavigation.js';
 import { getPredefinedRepos, parseStartArgs } from './utils/repos.js';
@@ -26,7 +27,7 @@ const PLOINKY_ROOT = process.env.PLOINKY_ROOT || path.resolve(path.dirname(fileU
 
 function commandOwnsRuntimeAdmission(args) {
     const command = String(args?.[0] || '').trim().toLowerCase();
-    if (['start', 'restart', 'reinstall', 'cli', 'shell', 'stop', 'shutdown', 'destroy', 'reservation'].includes(command)) return true;
+    if (['start', 'restart', 'reinstall', 'cli', 'shell', 'stop', 'shutdown', 'destroy', 'clean', 'reservation'].includes(command)) return true;
     if (command !== 'enable') return false;
     const targetKind = String(args?.[1] || '').trim().toLowerCase();
     return !['repo', 'repository', 'sandbox', 'host-sandbox', 'lite-sandbox'].includes(targetKind);
@@ -469,7 +470,6 @@ export async function runCoreCli(args = [], { agentLibBranchPolicy = null } = {}
 
     debugLog('Raw arguments:', args);
     const runtimeAdmissionOwned = commandOwnsRuntimeAdmission(args);
-    if (!runtimeAdmissionOwned) initEnvironment();
     let startParsed;
     let branchPolicy;
     if (args.length && args[0] === 'start') {
@@ -480,9 +480,18 @@ export async function runCoreCli(args = [], { agentLibBranchPolicy = null } = {}
     }
     if (!runtimeAdmissionOwned) {
         try {
-            bootstrap({ branchPolicy, staticAgent: startParsed?.staticAgent });
+            withMutationClaim({ operation: 'workspace-start', requireQuiescenceOnOwnerDeath: true }, () => {
+                initEnvironment();
+                try {
+                    bootstrap({ branchPolicy, staticAgent: startParsed?.staticAgent });
+                } catch (error) {
+                    if (branchPolicy?.fallback === 'fail') throw error;
+                }
+            });
         } catch (error) {
-            if (branchPolicy?.fallback === 'fail') throw error;
+            // During a reserved operation readers can use the prepared state.
+            // The requested writer checks admission at its own mutation boundary.
+            if (error?.code !== 'PLOINKY_WORKSPACE_MUTATION_RESERVED' || branchPolicy?.fallback === 'fail') throw error;
         }
     }
 

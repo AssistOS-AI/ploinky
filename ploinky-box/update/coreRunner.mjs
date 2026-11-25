@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 
 import { sanitizeReason } from '../../cli/commands/updateOutcome.js';
+import { PloinkyBoxError } from '../errors.mjs';
 
 // Update-specific bounded runner for the in-Box `ploinky-local update`.
 //
@@ -30,6 +31,33 @@ function appendTail(tail, chunk, limit) {
 }
 
 const delay = (ms, setTimeoutImpl) => new Promise(resolve => setTimeoutImpl(resolve, ms));
+const CORE_SIGNALS = Object.freeze(['SIGINT', 'SIGTERM', 'SIGHUP']);
+
+export function createCoreTransactionInterrupt() {
+    let received = '';
+    const listeners = CORE_SIGNALS.map(signal => [signal, () => { received ||= signal; }]);
+    // Signals queued during a synchronous engine call run in the poll phase.
+    const receivePending = () => new Promise(resolve => setImmediate(() => setImmediate(resolve)));
+    const reportInterrupt = () => {
+        if (received) throw new PloinkyBoxError(`Host Box transaction interrupted by ${received}`, {
+            code: 'PLOINKY_BOX_TRANSACTION_INTERRUPTED',
+        });
+    };
+    return {
+        arm() {
+            for (const [signal, listener] of listeners) process.on(signal, listener);
+        },
+        async dispose({ completed }) {
+            await receivePending();
+            for (const [signal, listener] of listeners) process.removeListener(signal, listener);
+            if (completed) reportInterrupt();
+        },
+        async checkpoint() {
+            await receivePending();
+            reportInterrupt();
+        },
+    };
+}
 
 /**
  * @param {object} options
@@ -51,7 +79,7 @@ export async function runUpdateExec({
     spawnImpl = spawn,
     killGroup = (pid, signal) => process.kill(-pid, signal),
     processRef = process,
-    forwardedSignals = ['SIGINT', 'SIGTERM'],
+    forwardedSignals = CORE_SIGNALS,
     setTimeoutImpl = setTimeout,
     clearTimeoutImpl = clearTimeout,
     timeoutMs = UPDATE_RUNNER_DEFAULTS.timeoutMs,
@@ -61,6 +89,7 @@ export async function runUpdateExec({
     tailBytes = UPDATE_RUNNER_DEFAULTS.tailBytes,
     probeIntervalMs = UPDATE_RUNNER_DEFAULTS.probeIntervalMs,
     probeOnSuccess = false,
+    captureStdout = false,
 } = {}) {
     const client = await new Promise((resolve) => {
         let child;
@@ -71,6 +100,7 @@ export async function runUpdateExec({
         let killTimer = null;
         let deadline = null;
         let outputBytes = 0;
+        const stdoutChunks = [];
         let tails = { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
         const handlers = new Map();
         const cleanup = () => {
@@ -91,6 +121,7 @@ export async function runUpdateExec({
                 escalation,
                 pid: child?.pid ?? null,
                 outputBytes,
+                ...(captureStdout ? { stdout: Buffer.concat(stdoutChunks).toString('utf8') } : {}),
                 tails: {
                     stdout: sanitizeReason(tails.stdout.toString('utf8'), { limit: tailBytes }),
                     stderr: sanitizeReason(tails.stderr.toString('utf8'), { limit: tailBytes }),
@@ -138,6 +169,7 @@ export async function runUpdateExec({
                 cancel('output-limit');
                 return;
             }
+            if (captureStdout && name === 'stdout') stdoutChunks.push(buffer);
             try { target?.write?.(buffer); } catch (_) {}
         };
         child.stdout?.on?.('data', onData('stdout', stdout));

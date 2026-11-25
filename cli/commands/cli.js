@@ -34,6 +34,7 @@ import {
     refreshRouteAgentPath,
 } from './targetedAgentRestart.js';
 import { withHeldOrAcquiredWorkspaceMutationLease, withMaintenanceLock } from '../utils/runtime/maintenanceLocks.js';
+import { withMutationClaim } from '../utils/runtime/mutationAdmission.mjs';
 import { reconcileExactHardwareInstance } from '../sandbox/hardwareLimits/reconcile.mjs';
 import { wrapPreservingHardwareCause } from '../sandbox/hardwareLimits/errors.mjs';
 import { printComponentAccess } from '../server/utils/routerEnv.js';
@@ -437,7 +438,9 @@ async function dispatchCommand(args, { agentLibBranchPolicy = null } = {}) {
                 break;
             }
             if (subcommand === 'prune' && options.length === 1) {
-                const report = adapter.prune();
+                const report = withMutationClaim({
+                    operation: 'network-prune', requireQuiescenceOnOwnerDeath: true,
+                }, () => adapter.prune());
                 for (const name of report.removed) console.log(`removed\t${name}`);
                 for (const record of report.preserved) console.log(`preserved\t${record.name}\t${record.reason}`);
                 break;

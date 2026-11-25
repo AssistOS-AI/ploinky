@@ -44,7 +44,13 @@ function scenario(t, { before, whileWaiting }) {
                     [BOX_LABELS.routerHostPort]: '8080',
                     [BOX_LABELS.mediaHostPort]: '7882',
                 },
-                runtime: { running: graph.running, mounts: agentLibFixtureMounts(agentLib, identity.workspaceRoot) },
+                runtime: {
+                    running: graph.running,
+                    mounts: [
+                        ...agentLibFixtureMounts(agentLib, identity.workspaceRoot),
+                        { type: 'bind', source: path.resolve(import.meta.dirname, '../..'), destination: '/opt/ploinky', rw: false },
+                    ],
+                },
             },
         },
     });

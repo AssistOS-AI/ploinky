@@ -214,7 +214,7 @@ export function materializeIdentityAnchor(identity, lock, {
     }
 
     try {
-        mkdirSync(identity.anchorPath, { recursive: false });
+        mkdirSync(identity.anchorPath, { recursive: false, mode: 0o755 });
     } catch (error) {
         if (error.code === 'EEXIST') {
             throw new WorkspaceResolutionError(

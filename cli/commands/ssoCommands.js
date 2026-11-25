@@ -1,4 +1,5 @@
 import { showHelp } from './help.js';
+import { withMutationClaim } from '../utils/runtime/mutationAdmission.mjs';
 import {
     bindSsoProvider,
     unbindSsoProvider,
@@ -59,14 +60,17 @@ function printSsoDetails(status) {
 }
 
 async function enableSsoCommand(args = []) {
-    const providerAgent = chooseProvider(args[0] || '');
-    bindSsoProvider(providerAgent);
+    const providerAgent = withMutationClaim({ operation: 'sso-enable' }, () => {
+        const provider = chooseProvider(args[0] || '');
+        bindSsoProvider(provider);
+        return provider;
+    });
     console.log(`✓ SSO enabled via ${providerAgent}.`);
     printSsoDetails(gatherSsoStatus());
 }
 
 function disableSsoCommand() {
-    unbindSsoProvider();
+    withMutationClaim({ operation: 'sso-disable' }, unbindSsoProvider);
     console.log('✓ SSO disabled. Dev-only web-token auth remains available when configured.');
 }
 

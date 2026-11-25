@@ -2,6 +2,7 @@ import http from 'node:http';
 import { parseArgs } from 'node:util';
 
 import { captureEdgeRoutingLease } from '../sandbox/edgeGeneration.js';
+import { withMutationClaim } from '../utils/runtime/mutationAdmission.mjs';
 import { CACHE_OPERATOR_HEADER, CACHE_OPERATOR_PATH, signCacheOperatorRequest } from './cacheOperatorAssertion.js';
 
 const OPTIONS = new Map([
@@ -60,12 +61,15 @@ export async function runCacheCommand(args, {
 } = {}) {
     const input = parseCacheCommand(args);
     if (input.op === 'purge-config') {
-        await configure({ host: input.host, zoneId: input.zone, secretHandle: input.secret });
+        await withMutationClaim({ operation: 'cache-purge-config' }, () =>
+            configure({ host: input.host, zoneId: input.zone, secretHandle: input.secret }));
         report('Cache purge configuration saved.');
         return 0;
     }
     const body = Buffer.from(JSON.stringify(input));
-    const result = await sendRequest(body, signCacheOperatorRequest(body, captureLease()), request);
+    // The Router can continue processing a request after the CLI process dies.
+    const result = await withMutationClaim({ operation: `cache-${input.op}`, requireQuiescenceOnOwnerDeath: true }, () =>
+        sendRequest(body, signCacheOperatorRequest(body, captureLease()), request));
     const purges = input.op === 'clear' ? [result?.purge] : result?.purges;
     if (!Array.isArray(purges) || (purges.length === 0 && input.op !== 'release')
         || purges.some(p => typeof p?.host !== 'string' || !p.host || p.outcome !== 'accepted')

@@ -118,7 +118,9 @@ function matrixSupervisor(identity, events) {
         revalidateAgentLibSource: () => { events.push('revalidate-agentlib'); },
         commitAgentLibSelection: () => { events.push('commit-agentlib'); },
     });
-    return { supervisor, lockManager };
+    // The matrix measures the Box transaction. Source-specific admission is
+    // covered separately with exact mounts in ploinkyBoxUpdateSourceMismatch.
+    return { supervisor: { ...supervisor, assertUpdateSourceMatchesBox: () => false }, lockManager };
 }
 
 test('every public verb has the required single-lock depth and release boundary', async (t) => {
@@ -133,16 +135,16 @@ test('every public verb has the required single-lock depth and release boundary'
         { name: 'stop', argv: ['stop'], locks: 1 },
         { name: 'destroy', argv: ['destroy'], locks: 1 },
         { name: 'start', argv: ['start', 'Agent'], locks: 1 },
-        { name: 'update', argv: ['update'], locks: 2 },
+        { name: 'update', argv: ['update'], locks: 1 },
         // Repository-only and targeted updates run their in-Box command
         // inside the same single transaction, never after a released lock.
         { name: 'update repos', argv: ['update', 'repos'], locks: 1, lockedCore: true },
         { name: 'update repo', argv: ['update', 'repo', 'demo'], locks: 1, lockedCore: true },
-        { name: 'update folder', argv: ['update', 'all', '.'], locks: 2, lockedCore: true },
+        { name: 'update folder', argv: ['update', 'all', '.'], locks: 1, lockedCore: true },
         { name: 'repl', argv: [], locks: 1, forwarded: true },
         { name: 'bash', argv: ['cli'], locks: 1, forwarded: true },
         { name: 'agent-cli', argv: ['cli', 'Agent'], locks: 1, forwarded: true },
-        { name: 'generic', argv: ['list', 'agents'], locks: 1, lockedForward: true },
+        { name: 'generic', argv: ['list', 'agents'], locks: 1, forwarded: true },
         // Logs are observational: they inspect Box status and forward without
         // ever taking the workspace mutation lock.
         { name: 'logs', argv: ['logs', 'last', '5'], locks: 0, forwarded: true },
@@ -170,21 +172,17 @@ test('every public verb has the required single-lock depth and release boundary'
         if (scenario.forwarded) {
             assert.ok(events.indexOf('release') < events.indexOf('execute'), scenario.name);
         }
-        if (scenario.lockedForward) {
-            assert.ok(events.indexOf('lock') < events.indexOf('execute'), scenario.name);
-            assert.ok(events.indexOf('execute') < events.indexOf('release'), scenario.name);
-        }
         if (scenario.name === 'start') {
             assert.ok(events.indexOf('health') < events.indexOf('release'));
         }
         if (scenario.lockedCore) {
             const core = events.indexOf('run-core-command');
-            assert.ok(events.lastIndexOf('lock') < core && core < events.lastIndexOf('release'), scenario.name);
+            assert.ok(events.indexOf('lock') < core && core < events.indexOf('release'), scenario.name);
             assert.equal(events.includes('execute'), false, scenario.name);
         }
         if (scenario.name === 'update') {
             assert.ok(events.lastIndexOf('run-core-command') < events.indexOf('revalidate-agentlib'));
-            assert.ok(events.indexOf('revalidate-agentlib') < events.lastIndexOf('release'));
+            assert.ok(events.indexOf('revalidate-agentlib') < events.indexOf('release'));
         }
         if (scenario.name === 'stop') {
             const outerStop = events.findIndex((event) => event.includes('container stop --time 30'));

@@ -127,7 +127,10 @@ function routeReservation(parsed) {
         return Object.freeze({ kind: 'reservation-show', coreArgv: parsed.forwardingArgv, workflowInspection: Boolean(runId) });
     }
     if (['acquire', 'advance', 'release'].includes(action)) {
-        return Object.freeze({ kind: 'reservation', coreArgv: parsed.forwardingArgv, requireRunning: action !== 'acquire' });
+        return Object.freeze({
+            kind: 'reservation', coreArgv: parsed.forwardingArgv,
+            requireRunning: action !== 'acquire', transferReservation: action === 'acquire',
+        });
     }
     if (action === 'recover') {
         const flags = new Map([[args[0], args[1]], [args[2], args[3]]]);
@@ -139,6 +142,7 @@ function routeReservation(parsed) {
             kind: 'reservation',
             coreArgv: parsed.forwardingArgv,
             requireRunning: true,
+            transferReservation: true,
             recovery: Object.freeze({ kind: 'workflow', id }),
         });
     }
@@ -270,6 +274,9 @@ export function routeOuterCommand(parsed, options = {}) {
     if (parsed.command === 'stop') {
         requireNoArgs(parsed, 'stop');
         return Object.freeze({ kind: 'stop' });
+    }
+    if (['shutdown', 'clean'].includes(parsed.command) && !parsed.dryRun) {
+        return Object.freeze({ kind: 'restrict', coreArgv: parsed.forwardingArgv });
     }
     if (parsed.command === 'destroy') {
         return routeDestroy(parsed);

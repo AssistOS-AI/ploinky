@@ -2,6 +2,7 @@ import readline from 'readline';
 import { populateProcessEnvFromEnvFile, resolveEnvFilePath } from './llmProviderUtils.js';
 import { getSecret } from '../utils/security/secretInjector.js';
 import { deleteVar, setEnvVar } from '../utils/security/secretVars.js';
+import { withMutationClaim } from '../utils/runtime/mutationAdmission.mjs';
 import * as inputState from './inputState.js';
 
 const SOUL_MODELS_URL = 'https://soul.axiologic.dev/v1/models';
@@ -300,7 +301,7 @@ export async function runSettingsMenu({ onEnvChange } = {}) {
         restoreInput();
     };
 
-    return await new Promise((resolve) => {
+    return await new Promise((resolve, reject) => {
         const onKey = (str, key) => {
             if (key?.name === 'escape' || key?.name === 'backspace' || (key?.ctrl && key.name === 'c')) {
                 cleanup();
@@ -339,7 +340,11 @@ export async function runSettingsMenu({ onEnvChange } = {}) {
                 const spec = state.variables[state.selectedVar];
                 const selected = state.valueOptions[state.selectedValueIndex];
                 const value = selected?.value || 'unset';
-                applyValue(spec, value);
+                try {
+                    withMutationClaim({ operation: 'settings-apply' }, () => applyValue(spec, value));
+                } catch (error) {
+                    return reject(error);
+                }
                 if (typeof onEnvChange === 'function') {
                     try { onEnvChange(spec.key, value); } catch (_) { /* noop */ }
                 }

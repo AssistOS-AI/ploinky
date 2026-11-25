@@ -86,7 +86,7 @@ test('fresh umask 0002 workspace reaches background status publication without c
         const lock = lockFor(identity);
         assert.equal(materializeIdentityAnchor(identity, lock).created, true);
         assert.equal(permissionMode(workspaceRoot), 0o775);
-        assert.equal(permissionMode(identity.anchorPath), 0o775);
+        assert.equal(permissionMode(identity.anchorPath), 0o755);
 
         // Host startup checks the anchor before an inner running directory or lock exists.
         retireQuiescentBoxWorkspaceStartLock({ identity, lock });
@@ -118,7 +118,8 @@ test('fresh umask 0002 workspace reaches background status publication without c
             assert.equal(permissionMode(target), 0o600);
         }
         assert.deepEqual(fs.readdirSync(statusDirectory).sort(), [path.basename(canonicalStatus), MARKER.statusFile].sort());
-        for (const directory of [workspaceRoot, identity.anchorPath, runningDir]) {
+        assert.equal(permissionMode(identity.anchorPath), 0o755);
+        for (const directory of [workspaceRoot, runningDir]) {
             assert.equal(permissionMode(directory), 0o775);
         }
     } finally {

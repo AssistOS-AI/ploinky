@@ -59,6 +59,7 @@ import {
 } from './contract/agentlib.mjs';
 import {
     assertBoxPloinkySource,
+    BOX_SOURCE_MISMATCH,
     observeContainerReposSource,
     observeContainerRouterBinding,
     validateContainerConfiguration,
@@ -156,7 +157,12 @@ import {
 } from './hardwareLimitsTransition.mjs';
 import { listUnresolvedAdmissions, runJournaledAdmission } from './update/admission.mjs';
 import { createUpdateHostState } from './update/hostState.mjs';
-import { IN_BOX_NONCE_PROBE_SCRIPT, IN_BOX_OPERATION_WRITERS_PROBE_SCRIPT, runUpdateExec } from './update/coreRunner.mjs';
+import {
+    createCoreTransactionInterrupt,
+    IN_BOX_NONCE_PROBE_SCRIPT,
+    IN_BOX_OPERATION_WRITERS_PROBE_SCRIPT,
+    runUpdateExec,
+} from './update/coreRunner.mjs';
 import {
     UPDATE_REPORT_CONTEXT_ENV,
     UPDATE_REPORT_NONCE_ENV,
@@ -434,6 +440,29 @@ export function createBoxSupervisor({
 
     function admissionEnvironment() {
         return mutationAdmission.getStore()?.environment() || reservationCarrier(env);
+    }
+
+    function checkpointHostInterrupt() {
+        return mutationAdmission.getStore()?.checkpoint();
+    }
+
+    function guardedCoreExec(identity, containerId, operation) {
+        const operationId = createReportNonce();
+        return {
+            operationId,
+            onUncertainWriter: (cause, detail) => {
+                const marker = `${UPDATE_OPERATION_ENV}=${operationId}`;
+                const barrierProblem = recordRecoveryBarrier(identity, {
+                    operation, containerId, nonce: operationId, marker, cause, detail,
+                });
+                const error = supervisorError(`The in-Box ${operation} writer could not be proven stopped (${detail}). `
+                    + (barrierProblem ? `No recovery record could be written (${barrierProblem}). Run \`ploinky stop\`.`
+                        : 'A recovery record blocks further mutations until the writer is proven stopped.'),
+                'PLOINKY_BOX_UPDATE_QUIESCENCE_UNCERTAIN');
+                error.skipRollback = true;
+                return error;
+            },
+        };
     }
 
     function inspect(identity) {
@@ -897,7 +926,7 @@ export function createBoxSupervisor({
 
     // `policy` selects the host-state checks (hostState/guard.mjs). Every
     // transaction that may write host state or create a Box uses `configure`,
-    // the default; only stop and destroy pass `restrict`.
+    // the default; teardown and recovery commands can use `restrict`.
     async function lockedMutation(execute, options = {}) {
         if (typeof options !== 'object' || options === null) {
             throw new TypeError('lockedMutation takes { authorize, policy } options, not a positional authorizer');
@@ -910,9 +939,17 @@ export function createBoxSupervisor({
         }
         const {
             authorize = assertMutableOwnership, policy = HOST_STATE_POLICY.configure, recovery = null, requireRunning = false,
+            expectedIdentity = null,
         } = options;
         return withWorkspaceMutationLock({
-            resolveIdentity,
+            resolveIdentity() {
+                const selected = resolveIdentity();
+                if (expectedIdentity && (selected.instance !== expectedIdentity.instance
+                    || selected.workspaceRoot !== expectedIdentity.workspaceRoot)) {
+                    throw supervisorError('The selected workspace changed before the host source update');
+                }
+                return selected;
+            },
             lockManager,
             // The lock lives inside the workspace: an unmountable path, a
             // workspace inside the Ploinky checkout, an owned Box without the
@@ -944,7 +981,10 @@ export function createBoxSupervisor({
                 const admission = createHostMutationAdmission({
                     identity, lock, queryReservation, env, stderr, recovery, initialContainerId: container?.id,
                 });
-                return mutationAdmission.run(admission, async () => {
+                const interrupt = createCoreTransactionInterrupt();
+                interrupt.arm();
+                return mutationAdmission.run({ ...admission, checkpoint: interrupt.checkpoint }, async () => {
+                    let completed = false;
                     try {
                         if (container?.runtime?.running) {
                             try {
@@ -955,16 +995,24 @@ export function createBoxSupervisor({
                                 throw error;
                             }
                         }
-                        return await execute(identity, lock, ownership);
+                        await interrupt.checkpoint();
+                        const result = await execute(identity, lock, ownership);
+                        completed = true;
+                        return result;
                     } finally {
-                        admission.exit();
+                        try {
+                            admission.exit();
+                        } finally {
+                            await interrupt.dispose({ completed });
+                        }
                     }
                 });
             },
         });
     }
 
-    async function reconcileSafely(options) {
+    async function reconcileSafely(options, { restoring = false } = {}) {
+        if (!restoring) await checkpointHostInterrupt();
         return reconcile({
             ...options,
             async quiescence(context) {
@@ -1016,6 +1064,7 @@ export function createBoxSupervisor({
                     mediaHostPort: Number(container.labels?.[BOX_LABELS.mediaHostPort]),
                 }, admissionEnvironment());
             }
+            await assertNoUpdateRecoveryBarrier(identity, ownership);
             // U16: with hardware state (saved on gate, initialized store or
             // stored entries, or unknown metadata) a generic command only uses
             // an already-running compatible Box; it never creates, starts,
@@ -1095,6 +1144,30 @@ export function createBoxSupervisor({
         }, { recovery, requireRunning, waitOnReservation });
     }
 
+    async function runPreparedCommand(executeCommand, { transferReservation = false, ...options } = {}) {
+        if (transferReservation) return prepareBoxForCommand({ ...options, executeCommand });
+        // The Box may need a host transaction to prepare or reconcile it. Once
+        // prepared, the forwarded command uses in-Box admission on its own.
+        const { prepared, carrier } = await prepareBoxForCommand({
+            ...options,
+            executeCommand: (prepared, env) => ({ prepared, carrier: reservationCarrier(env) }),
+        });
+        return executeCommand(prepared, carrier);
+    }
+
+    function runRestrictCommand(executeCommand) {
+        return lockedMutation((identity, lock, ownership) => {
+            const container = ownership.handles?.container;
+            if (!container?.runtime?.running) return 0;
+            lock.assertHeld(identity.instance);
+            return executeCommand({
+                identity, containerId: container.id, engine: ownership.engine,
+                hostPort: Number(container.labels?.[BOX_LABELS.routerHostPort]),
+                mediaHostPort: Number(container.labels?.[BOX_LABELS.mediaHostPort]),
+            }, reservationCarrier(env));
+        }, { policy: HOST_STATE_POLICY.restrict });
+    }
+
     // Adopt only an already-running, compatible, initialized Box for a
     // generic command in a workspace with hardware state (plan U16).
     function inspectOnlyGenericBox(identity, ownership, hardwareState) {
@@ -1160,6 +1233,7 @@ export function createBoxSupervisor({
                 agentLib,
                 skillScopeEnv: validatedSkillScope,
                 admissionEnv: admissionEnvironment(),
+                ...guardedCoreExec(identity, containerId, 'start'),
             },
         );
         await healthCheck(hostPort, { routerBinding });
@@ -1321,7 +1395,9 @@ export function createBoxSupervisor({
         gpuGrantUpdate = null,
         hardwareGate = null,
     }) {
+        await checkpointHostInterrupt();
         if (requireHealth) await healthCheck(prepared.hostPort, { routerBinding: prepared.routerBinding });
+        await checkpointHostInterrupt();
         revalidateAgentLibSource(selection, {
             engine: prepared.ownership.engine,
             containerId: prepared.ownership.handles.container.id,
@@ -1506,6 +1582,7 @@ export function createBoxSupervisor({
                     });
                 }
                 const hostReachableIpv4 = await resolveHostReachableIpv4({ platform });
+                await checkpointHostInterrupt();
                 graphMutated = true;
                 await startCore(
                     ownership.engine,
@@ -1523,6 +1600,7 @@ export function createBoxSupervisor({
                         skillScopeEnv,
                         admissionEnv: admissionEnvironment(),
                         routerBinding: prepared.routerBinding,
+                        ...guardedCoreExec(identity, containerId, 'start'),
                     },
                 );
                 admission = await completeGraphAdmission({
@@ -1533,6 +1611,7 @@ export function createBoxSupervisor({
                     hardwareGate,
                 });
             } catch (error) {
+                if (error?.skipRollback) throw error;
                 await rollbackPreparedGraph({
                     identity,
                     prepared,
@@ -1723,6 +1802,7 @@ export function createBoxSupervisor({
             // Revalidate (idempotently) the preparation of a gate-on Box.
             await prepareGateOnGeneration(identity, engine, container.id, observedHardwareWiring(identity, status.ownership));
             const hostReachableIpv4 = await resolveHostReachableIpv4({ platform });
+            await checkpointHostInterrupt();
             await runCoreCommand(
                 engine,
                 container.id,
@@ -1733,6 +1813,7 @@ export function createBoxSupervisor({
                 {
                     workspaceRoot: identity.workspaceRoot, stdout, stderr, hostReachableIpv4,
                     agentLib: selection, skillScopeEnv, admissionEnv: admissionEnvironment(),
+                    ...guardedCoreExec(identity, container.id, 'restart'),
                 },
             );
 
@@ -1944,6 +2025,7 @@ export function createBoxSupervisor({
      */
     async function executeBoundedRestart({ identity, engine, containerId, prepared, selection, skillScopeEnv,
         hostReachableIpv4, coreArgv = ['restart'] }) {
+        await checkpointHostInterrupt();
         const operationId = createReportNonce();
         const marker = `${UPDATE_OPERATION_ENV}=${operationId}`;
         const signals = createCancellation();
@@ -2034,7 +2116,8 @@ export function createBoxSupervisor({
         } catch (error) {
             observed = { ok: false, detail: error.message };
         }
-        const earlier = barrier.operation === 'restart' ? 'graph restart' : 'update';
+        const earlier = barrier.operation === 'start' ? 'graph start'
+            : barrier.operation === 'restart' ? 'graph restart' : 'update';
         if (observed?.ok === true && !(observed.pids || []).length) {
             updateStore(identity).remove('update-recovery', identity.instance);
             return [`an earlier ${earlier} (${String(barrier.nonce).slice(0, 8)}) that could not be proven stopped `
@@ -2075,6 +2158,7 @@ export function createBoxSupervisor({
      */
     async function executeCoreUpdate({ identity, prepared, engine, containerId, coreArgv, selection, skillScopeEnv,
         updateExcludedRepoPath = '', context }) {
+        await checkpointHostInterrupt();
         const nonce = createReportNonce();
         const reportContext = JSON.parse(JSON.stringify(context));
         const ploinkyDir = path.join(identity.workspaceRoot, '.ploinky');
@@ -2816,7 +2900,7 @@ export function createBoxSupervisor({
                         env,
                         stdout,
                         stderr,
-                    });
+                    }, { restoring: true });
                     restarted.finalize?.();
                     recoveredContainerId = restarted.ownership.handles.container.id;
                     recoveredHardware = restarted.hardware ?? null;
@@ -2993,6 +3077,7 @@ export function createBoxSupervisor({
                     await prepareGateOnGeneration(identity, engine, containerId, prepared.hardware);
                     await ensureBoxDependencies(engine, containerId, runner, { workspaceRoot: identity.workspaceRoot, stdout, stderr });
                     const hostReachableIpv4 = await resolveHostReachableIpv4({ platform });
+                    await checkpointHostInterrupt();
                     graphMutated = true;
                     await startCore(
                         engine,
@@ -3010,10 +3095,13 @@ export function createBoxSupervisor({
                             skillScopeEnv: priorSkillScopeEnv,
                             admissionEnv: admissionEnvironment(),
                             routerBinding: prepared.routerBinding,
+                            ...guardedCoreExec(identity, containerId, 'start'),
                         },
                     );
                 }
+                await checkpointHostInterrupt();
                 await healthCheck(prepared.hostPort, { routerBinding: prepared.routerBinding });
+                await checkpointHostInterrupt();
                 if (container) {
                     revalidateMountedAgentLibSource(selection, { engine, containerId, runner });
                 } else {
@@ -3040,6 +3128,7 @@ export function createBoxSupervisor({
                     agentLib: selection,
                 });
             } catch (error) {
+                if (error?.skipRollback) throw error;
                 await rollbackPreparedGraph({
                     identity,
                     prepared,
@@ -3392,6 +3481,7 @@ export function createBoxSupervisor({
                 await prepareGateOnGeneration(identity, engine, containerId, prepared.hardware);
                 await ensureBoxDependencies(engine, containerId, runner, { workspaceRoot: identity.workspaceRoot, stdout, stderr });
                 const hostReachableIpv4 = await resolveHostReachableIpv4({ platform });
+                await checkpointHostInterrupt();
                 graphMutated = true;
                 await startCore(
                     engine,
@@ -3409,10 +3499,13 @@ export function createBoxSupervisor({
                         skillScopeEnv: priorSkillScopeEnv,
                         admissionEnv: admissionEnvironment(),
                         routerBinding: prepared.routerBinding,
+                        ...guardedCoreExec(identity, containerId, 'start'),
                     },
                 );
             }
+            await checkpointHostInterrupt();
             await healthCheck(prepared.hostPort, { routerBinding: prepared.routerBinding });
+            await checkpointHostInterrupt();
             revalidateMountedAgentLibSource(selection, { engine, containerId, runner });
             if ((prepared.gpu?.fingerprint ?? null) !== (gpu?.fingerprint ?? null)) {
                 throw supervisorError('The Box GPU wiring does not match the requested GPU grant wiring');
@@ -3421,6 +3514,7 @@ export function createBoxSupervisor({
             saveDecision(admittedGpuWiring(gpu));
             prepared.finalize?.();
         } catch (error) {
+            if (error?.skipRollback) throw error;
             await rollbackPreparedGraph({
                 identity,
                 prepared,
@@ -4280,21 +4374,42 @@ export function createBoxSupervisor({
         try {
             ownership = inspect(identity);
         } catch (_) {
-            return;
+            return false;
         }
-        if (ownership?.state !== 'owned') return;
-        assertBoxPloinkySource(ownership.handles?.container?.runtime, repositoryRoot);
+        return boxMountsHostSource(ownership);
+    }
+
+    function boxMountsHostSource(ownership) {
+        if (ownership?.state !== 'owned') return false;
+        const runtime = ownership.handles?.container?.runtime;
+        assertBoxPloinkySource(runtime, repositoryRoot);
+        const mounts = Array.isArray(runtime?.mounts)
+            ? runtime.mounts.filter(mount => mount?.destination === '/opt/ploinky') : [];
+        if (mounts.length !== 1 || mounts[0].source !== repositoryRoot
+            || mounts[0].type !== 'bind' || mounts[0].rw !== false) {
+            throw supervisorError('The owned Box Ploinky checkout mount could not be verified', BOX_SOURCE_MISMATCH);
+        }
+        return true;
     }
 
     function runHostSourceUpdate(expectedIdentity, update) {
         return lockedMutation(async (identity, lock, ownership) => {
-            if (identity.instance !== expectedIdentity.instance || identity.workspaceRoot !== expectedIdentity.workspaceRoot) {
-                throw supervisorError('The selected workspace changed before the host source update');
-            }
-            if (ownership.state === 'owned') assertBoxPloinkySource(ownership.handles?.container?.runtime, repositoryRoot);
+            await assertNoUpdateRecoveryBarrier(identity, ownership);
             lock.assertHeld(identity.instance);
+            const current = inspect(identity);
+            if (!boxMountsHostSource(current) || current.engine?.identity !== ownership.engine?.identity
+                || current.handles?.container?.id !== ownership.handles?.container?.id) {
+                throw supervisorError('The Box source changed before the host source update');
+            }
             return update();
-        }, { waitOnReservation: true });
+        }, {
+            expectedIdentity,
+            waitOnReservation: true,
+            authorize(ownership) {
+                if (boxMountsHostSource(ownership)) return ownership;
+                throw supervisorError('The Box source changed before the host source update');
+            },
+        });
     }
 
     return Object.freeze({
@@ -4303,7 +4418,8 @@ export function createBoxSupervisor({
         assertUpdateSourceMatchesBox,
         runHostSourceUpdate,
         prepareBoxForCommand,
-        runPreparedCommand: (executeCommand, options = {}) => prepareBoxForCommand({ ...options, executeCommand }),
+        runPreparedCommand,
+        runRestrictCommand,
         runStartTransaction,
         runRestartTransaction,
         runTargetedRestartTransaction,
@@ -4568,6 +4684,9 @@ export async function runBoundedCoreCommand(
         updateExcludedRepoPath = '',
         skillScopeEnv = {},
         admissionEnv,
+        operationId,
+        onUncertainWriter,
+        captureStdout = false,
     } = {},
 ) {
     const normalizedHostReachableIpv4 = String(hostReachableIpv4 || '').trim();
@@ -4577,7 +4696,9 @@ export async function runBoundedCoreCommand(
             'PLOINKY_BOX_HOST_REACHABLE_IPV4_INVALID',
         );
     }
-    const result = await runner.stream(engine.name, [
+    const guarded = operationId && typeof runner.runCoreExec === 'function';
+    const marker = `${UPDATE_OPERATION_ENV}=${operationId}`;
+    const args = [
         ...boundedCoreEnvironment(
             hostPort,
             mediaHostPort,
@@ -4588,15 +4709,40 @@ export async function runBoundedCoreCommand(
             diagnosticColorEnabled({ stream: stdout }),
             admissionEnv,
         ),
+        ...(guarded ? ['--env', marker] : []),
         '--user', 'podman',
         ...boxWorkspaceExecOptions(workspaceRoot),
         containerId,
         '/opt/ploinky/bin/ploinky-local',
         ...coreArgv,
-    ], {
+    ];
+    const streamOptions = {
         timeoutMs, stdout, stderr,
         ...(admissionEnv ? { env: mutationExecEnvironment(admissionEnv) } : {}),
-    });
+    };
+    if (guarded) {
+        const run = await runner.runCoreExec(engine.name, args, {
+            ...streamOptions,
+            nonce: operationId,
+            captureStdout,
+            probe: () => probeInBoxUpdateProcesses(engine, containerId, runner, operationId, { marker }),
+            killInBox: (pids, signal) => runner.query(engine.name, [
+                'container', 'exec', '--user', 'podman', containerId, 'kill', `-${signal}`, ...pids.map(String),
+            ]),
+        });
+        if (run.quiescence.state !== 'confirmed') {
+            throw onUncertainWriter(run.cause, run.quiescence.detail);
+        }
+        if (run.cause.startsWith('signal:')) {
+            throw supervisorError(`Host Box transaction interrupted by ${run.cause.slice('signal:'.length)}`,
+                'PLOINKY_BOX_TRANSACTION_INTERRUPTED');
+        }
+        if (run.cause !== 'exited' || run.status !== 0 || run.signal) {
+            throw supervisorError(`In-box ${coreArgv[0] || 'command'} failed (${run.cause}, status ${run.status})`);
+        }
+        return run;
+    }
+    const result = await runner.stream(engine.name, args, streamOptions);
     if (!result.ok) {
         throw supervisorError(`In-box ${coreArgv[0] || 'command'} failed with status ${result.status}`);
     }
@@ -4784,6 +4930,8 @@ export async function runBoundedCoreStart(
         skillScopeEnv = {},
         routerBinding = null,
         admissionEnv,
+        operationId,
+        onUncertainWriter,
     } = {},
 ) {
     if (!Array.isArray(coreArgv) || !coreArgv.includes('start')) {
@@ -4796,7 +4944,10 @@ export async function runBoundedCoreStart(
         hostPort,
         mediaHostPort,
         runner,
-        { workspaceRoot, stdout, stderr, timeoutMs, hostReachableIpv4, agentLib, skillScopeEnv, admissionEnv },
+        {
+            workspaceRoot, stdout, stderr, timeoutMs, hostReachableIpv4, agentLib, skillScopeEnv, admissionEnv,
+            operationId, onUncertainWriter, captureStdout: true,
+        },
     );
     // Core reports the Box public authority: loopback for loopback and
     // wildcard bindings, or the selected address for a specific binding.
