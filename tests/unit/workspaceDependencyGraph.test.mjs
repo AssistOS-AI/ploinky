@@ -77,6 +77,7 @@ const {
     resolveRetainedGraphNodeExecutionRecord,
     resolveManifestRouterEndpoint,
     startWorkspace,
+    runStaticAgentPreinstall,
     waitForReadinessEntries,
     writeNoWaitSpawnFailure,
 } = await import(`${workspaceUtilModuleUrl.href}${moduleSuffix}`);
@@ -542,7 +543,7 @@ test('coordinated graph topology precedes startup preinstall and config provider
     const source = startWorkspace.toString();
     const prepareIndex = source.indexOf('prepareManifestRepositories');
     const generationIndex = source.indexOf('ensureGraphNodesEnabled(dependencyGraph, reg, {');
-    const preinstallIndex = source.indexOf('executeHostHook(hookValue, hookEnv');
+    const preinstallIndex = source.indexOf('runStaticAgentPreinstall(cfg0.static.agent)');
     const providerIndex = source.indexOf('applyStartupConfigProvidersForGraph');
     const finalPreparationIndex = source.indexOf('reprepareGraphAfterStartupProviders(');
     const launchIndex = source.indexOf('ensureAgentService(shortAgentName');
@@ -553,7 +554,7 @@ test('coordinated graph topology precedes startup preinstall and config provider
     assert.ok(providerIndex > preinstallIndex, 'providers must run after static preinstall has populated shared values');
     assert.ok(finalPreparationIndex > providerIndex, 'provider output must be captured by a fresh identity generation');
     assert.ok(launchIndex > finalPreparationIndex, 'no managed process may start before consumer hooks and final identity preparation finish');
-    assert.match(source, /buildLifecycleHookEnv\(\{/);
+    assert.match(runStaticAgentPreinstall.toString(), /buildLifecycleHookEnv\(\{/);
     assert.doesNotMatch(source, /edgeRuntimeEnvironment\(/,
         'pre-attestation hooks must not receive Router descriptors, locators, or credentials');
     assert.doesNotMatch(source, /applyManifestDirectives/, 'workspace start must not use sequential manifest enable/start');
@@ -598,7 +599,10 @@ test('static preinstall failure is fatal before startup providers can run', () =
     assert.doesNotThrow(() => assertStaticPreinstallSucceeded({ success: true }));
 
     const source = startWorkspace.toString();
-    const assertionIndex = source.indexOf('assertStaticPreinstallSucceeded(result)');
+    // The preinstall runs in `runStaticAgentPreinstall`; its failure is asserted there and
+    // the call precedes the providers inside startWorkspace.
+    assert.match(runStaticAgentPreinstall.toString(), /assertStaticPreinstallSucceeded\(result\)/);
+    const assertionIndex = source.indexOf('runStaticAgentPreinstall(cfg0.static.agent)');
     const providerIndex = source.indexOf('applyStartupConfigProvidersForGraph');
     assert.ok(assertionIndex >= 0 && assertionIndex < providerIndex);
     assert.match(source, /catch \(preErr\) \{\s*throw new Error\(`start: static preinstall preflight failed:/);

@@ -2861,6 +2861,42 @@ function assertStaticPreinstallSucceeded(result) {
   throw new Error(`static preinstall hook failed: ${result?.message || 'unknown hook failure'}`);
 }
 
+// The static (main) agent's host preinstall hook. A hook whose source is a
+// robot-editable checkout is refused (M0c) before the hook environment reads
+// any secret and before anything runs.
+function runStaticAgentPreinstall(staticAgentRef) {
+  if (!staticAgentRef) return;
+  const resolved = utils.findAgent(staticAgentRef);
+  if (!resolved) return;
+  const agentPath = path.dirname(resolved.manifestPath);
+  const activeProfile = getActiveProfile();
+  const profileConfig = getProfileConfig(`${resolved.repo}/${resolved.shortAgentName}`, activeProfile);
+  if (!profileConfig?.preinstall) return;
+  assertHostHooksAllowed({
+    agentName: resolved.shortAgentName,
+    repoName: resolved.repo,
+    agentPath,
+    profileConfig,
+    hooks: ['preinstall'],
+  });
+  console.log(`[start] Running preinstall hook for ${resolved.shortAgentName} (profile: ${activeProfile})...`);
+  const hookValue = isInlineCommand(profileConfig.preinstall)
+    ? profileConfig.preinstall
+    : path.join(agentPath, profileConfig.preinstall);
+
+  const hookEnv = buildLifecycleHookEnv({
+    agentName: resolved.shortAgentName,
+    repoName: resolved.repo,
+    profileName: activeProfile,
+    profileConfig,
+    agentPath,
+  });
+
+  const result = executeHostHook(hookValue, hookEnv, { cwd: PLOINKY_WORKSPACE_ROOT });
+  assertStaticPreinstallSucceeded(result);
+  markPreinstallRunInProcess(resolved.shortAgentName, resolved.repo, activeProfile);
+}
+
 function buildRouterUrl(staticPort, env = process.env) {
   const publicAuthority = String(env.PLOINKY_PUBLIC_AUTHORITY || '').trim();
   return publicAuthority
@@ -3203,42 +3239,7 @@ async function startWorkspace(staticAgentArg, portArg, {
     // providers, but it must never observe raw candidate files before their
     // coordinated generation has been captured and validated.
     try {
-      const staticAgentForPreinstall = cfg0.static.agent;
-      if (staticAgentForPreinstall) {
-        const resolved = utils.findAgent(staticAgentForPreinstall);
-        if (resolved) {
-          const agentPath = path.dirname(resolved.manifestPath);
-          const activeProfile = getActiveProfile();
-          const profileConfig = getProfileConfig(`${resolved.repo}/${resolved.shortAgentName}`, activeProfile);
-          if (profileConfig?.preinstall) {
-            // M0c: a hook from a robot-editable source is refused before the
-            // hook environment reads any secret.
-            assertHostHooksAllowed({
-              agentName: resolved.shortAgentName,
-              repoName: resolved.repo,
-              agentPath,
-              profileConfig,
-              hooks: ['preinstall'],
-            });
-            console.log(`[start] Running preinstall hook for ${resolved.shortAgentName} (profile: ${activeProfile})...`);
-            const hookValue = isInlineCommand(profileConfig.preinstall)
-              ? profileConfig.preinstall
-              : path.join(agentPath, profileConfig.preinstall);
-
-            const hookEnv = buildLifecycleHookEnv({
-              agentName: resolved.shortAgentName,
-              repoName: resolved.repo,
-              profileName: activeProfile,
-              profileConfig,
-              agentPath,
-            });
-
-            const result = executeHostHook(hookValue, hookEnv, { cwd: PLOINKY_WORKSPACE_ROOT });
-            assertStaticPreinstallSucceeded(result);
-            markPreinstallRunInProcess(resolved.shortAgentName, resolved.repo, activeProfile);
-          }
-        }
-      }
+      runStaticAgentPreinstall(cfg0.static.agent);
     } catch (preErr) {
       throw new Error(`start: static preinstall preflight failed: ${preErr?.message || preErr}`);
     }
@@ -4534,6 +4535,7 @@ async function reinstallAgent(agentName) {
 
 export {
   assertStaticPreinstallSucceeded,
+  runStaticAgentPreinstall,
   buildRouterUrl,
   buildBlockingReadinessEntryFromNode,
   computeRetainedManagedEnvHash,

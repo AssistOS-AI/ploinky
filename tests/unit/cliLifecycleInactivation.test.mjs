@@ -117,7 +117,7 @@ test('start admits prepared repositories before persisting the fixed Router port
         'resolveAndPersistStartRouterPort(staticAgentArg, portArg, {',
         'coordinate: false',
         'ensureGraphNodesEnabled(dependencyGraph, reg, {',
-        'executeHostHook(hookValue, hookEnv',
+        'runStaticAgentPreinstall(cfg0.static.agent)',
         'applyStartupConfigProvidersForGraph({',
         'ensureAgentService(shortAgentName',
     ]);

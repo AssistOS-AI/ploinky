@@ -43,11 +43,9 @@ function entryInside(entryPath, principalPath) {
     }
 }
 
-function describePrincipal({ ref, kind, location, exempt = false }, entries) {
-    if (!location) {
-        return { ref, resolvedPath: null, kind, management: null, robotEditable: false, editableOverlap: false };
-    }
-    const editable = entries.filter(entry => entry.robotEditable);
+// How one location relates to the registry: the editable entry it reaches or
+// contains (which decides the row), else any registered entry for reporting.
+function relate(location, entries, editable) {
     const reach = list => (list.length ? registeredRepositoryFor(location, { entries: list }) : null);
     const editableMatch = reach(editable);
     const containedEditable = editable.find(entry => entryInside(entry.path, location));
@@ -55,14 +53,29 @@ function describePrincipal({ ref, kind, location, exempt = false }, entries) {
     // entry the principal reaches or contains, else any registered one.
     const match = editableMatch || containedEditable || reach(entries)
         || entries.find(entry => entryInside(entry.path, location)) || null;
-    const inside = Boolean(containedEditable);
+    return { match, overlap: Boolean(editableMatch || containedEditable) };
+}
+
+// `location` is the principal's own path. `also` are the further paths the
+// runtime guards check for the same principal (the agent directory, the SSO module
+// file): an agent directory that is a symlink into an editable checkout is an
+// overlap even though the repository directory is not. The row names the first
+// overlapping path, else the principal's own.
+function describePrincipal({ ref, kind, location, also = [], exempt = false }, entries) {
+    if (!location) {
+        return { ref, resolvedPath: null, kind, management: null, robotEditable: false, editableOverlap: false };
+    }
+    const editable = entries.filter(entry => entry.robotEditable);
+    const related = [location, ...also.filter(Boolean)]
+        .map(candidate => ({ candidate, ...relate(candidate, entries, editable) }));
+    const decisive = related.find(item => item.overlap) || related[0];
     return {
         ref,
-        resolvedPath: physicalPath(location).full,
+        resolvedPath: physicalPath(decisive.candidate).full,
         kind,
-        management: match?.management ?? null,
-        robotEditable: match?.robotEditable ?? false,
-        editableOverlap: !exempt && (Boolean(editableMatch) || inside),
+        management: decisive.match?.management ?? null,
+        robotEditable: decisive.match?.robotEditable ?? false,
+        editableOverlap: !exempt && decisive.overlap,
     };
 }
 
@@ -82,7 +95,9 @@ function linkInstallLocation(declaration, entries, workspaceRoot) {
 /**
  * One row per protected principal: `{ref, resolvedPath, kind, management,
  * robotEditable, editableOverlap}`. `facts` names what the caller resolved:
- * `staticAgent` and `ssoProvider` as `{ref, repoDir, manifest}` (or null),
+ * `staticAgent` and `ssoProvider` as `{ref, repoDir, agentDir, entryPath?, manifest}`
+ * (or null; `agentDir` and the SSO `entryPath` are also checked, as the runtime
+ * guards check them),
  * `managedRepos` as `[{name, directory}]`, `agentLibDir` (null when the Box image
  * supplies AgentLib) and `ploinkyDir`.
  */
@@ -91,7 +106,9 @@ export function verifyProtectedSources(facts, { workspaceRoot }) {
     const entries = readEditableRegistry({ workspaceRoot: root });
     const principals = [];
     for (const [kind, agent] of [['static-agent', facts.staticAgent], ['sso-provider', facts.ssoProvider]]) {
-        if (agent) principals.push({ ref: agent.ref, kind, location: agent.repoDir });
+        if (agent) {
+            principals.push({ ref: agent.ref, kind, location: agent.repoDir, also: [agent.agentDir, agent.entryPath] });
+        }
     }
     const seen = new Set();
     for (const agent of [facts.staticAgent, facts.ssoProvider]) {

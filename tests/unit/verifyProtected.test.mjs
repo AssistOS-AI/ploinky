@@ -238,3 +238,96 @@ test('AC0c-4: the dispatcher resolves the facts, prints the JSON rows and return
     const flagged = JSON.parse(dirty.stdout).principals.filter(row => row.editableOverlap);
     assert.deepEqual(flagged.map(row => row.kind).sort(), ['managed-repo', 'static-agent']);
 });
+
+// The real entry point: `node cli/index.js editable-repo verify-protected --json`.
+// `PLOINKY_ROOT` points at a directory holding an empty `node_modules/mcp-sdk`, which is all
+// the core dependency check looks at, so the process runs without installing dependencies.
+test('AC0c-4: the process exits 0 on a clean fixture and non-zero on the negative control, with pure JSON on stdout', async t => {
+    const { writeAgentLibCheckout } = await import('../helpers/agentlibFixture.mjs');
+    const { base, root } = workspace(t);
+    const stubRoot = path.join(base, 'stub-root');
+    fs.mkdirSync(path.join(stubRoot, 'node_modules', 'mcp-sdk'), { recursive: true });
+    for (const dir of ['data/router-security', 'data/edge-routing']) fs.mkdirSync(path.join(root, '.ploinky', dir), { recursive: true });
+    writeAgentLibCheckout(path.join(root, 'achillesAgentLib'));
+    for (const name of ['AchillesIDE', 'AchillesCLI', 'copilot-agents']) fs.mkdirSync(path.join(root, '.ploinky/repos', name), { recursive: true });
+    fs.writeFileSync(path.join(root, '.ploinky/routing.json'), JSON.stringify({ routes: {} }));
+    fs.writeFileSync(path.join(root, '.ploinky/data/router-security/policy-state.json'), JSON.stringify({ schema: 'router-policy', httpRoutes: [], mcpTools: [] }));
+    fs.writeFileSync(path.join(root, '.ploinky/data/edge-routing/desired.json'), JSON.stringify({ hosts: {} }));
+    const app = path.join(root, '.ploinky/repos/app');
+    fs.mkdirSync(path.join(app, 'agent'), { recursive: true });
+    fs.writeFileSync(path.join(app, 'agent/manifest.json'), JSON.stringify({ 'link-install': [LIBRARY] }));
+    checkout(path.join(root, 'Library'));
+    fs.writeFileSync(path.join(root, '.ploinky/agents.json'), JSON.stringify({ _config: { static: { agent: 'app/agent', port: 8080 } } }));
+    const invoke = () => spawnSync(process.execPath, [path.join(sourceRoot, 'cli/index.js'), 'editable-repo', 'verify-protected', '--json'], {
+        cwd: root, encoding: 'utf8', env: { ...process.env, PLOINKY_ROOT: stubRoot, PLOINKY_WORKSPACE_ROOT: root,
+            PLOINKY_MASTER_KEY: '5'.repeat(64) } });
+    register(root, [['Library', true]]);
+    const clean = invoke();
+    assert.equal(clean.status, 0, `${clean.stderr}\n${clean.stdout}`);
+    assert.deepEqual(JSON.parse(clean.stdout).principals.filter(row => row.editableOverlap), []);
+    // Negative control: the static repository is a robotEditable workspace checkout.
+    fs.rmSync(app, { recursive: true });
+    fs.symlinkSync(checkout(path.join(root, 'appsrc')), app);
+    fs.mkdirSync(path.join(root, 'appsrc/agent'));
+    fs.writeFileSync(path.join(root, 'appsrc/agent/manifest.json'), JSON.stringify({ 'link-install': [LIBRARY] }));
+    register(root, [['Library', true], ['appsrc', true]]);
+    const dirty = invoke();
+    assert.notEqual(dirty.status, 0, `${dirty.stderr}\n${dirty.stdout}`);
+    assert.deepEqual(JSON.parse(dirty.stdout).principals.filter(row => row.editableOverlap).map(row => row.kind).sort(),
+        ['managed-repo', 'static-agent']);
+});
+
+// F2: the runtime guards check the agent directory and the SSO module file, so
+// verify-protected checks them too, not only the repository directory.
+test('an agent directory or SSO module file that is a symlink into an editable checkout is flagged although the repository directory is not', async t => {
+    const { root } = workspace(t);
+    const edit = checkout(path.join(root, 'edit'));
+    fs.mkdirSync(path.join(edit, 'agent', 'runtime'), { recursive: true });
+    fs.writeFileSync(path.join(edit, 'agent', 'runtime', 'index.mjs'), 'export {};\n');
+    register(root, [['edit', true]]);
+    const app = checkout(path.join(root, '.ploinky/repos/app'));
+    const agentLink = path.join(app, 'agent');
+    fs.symlinkSync(path.join(edit, 'agent'), agentLink);
+    const flaggedAgent = await run(root, facts(root, {
+        staticAgent: { ref: 'app/agent', repoDir: app, agentDir: agentLink, manifest: {} } }));
+    assert.equal(flaggedAgent.code, 1);
+    const row = byKind(flaggedAgent.rows, 'static-agent')[0];
+    assert.deepEqual([row.editableOverlap, row.robotEditable, row.resolvedPath], [true, true, path.join(edit, 'agent')]);
+    const sso = checkout(path.join(root, '.ploinky/repos/sso'));
+    fs.mkdirSync(path.join(sso, 'provider/runtime'), { recursive: true });
+    const moduleLink = path.join(sso, 'provider/runtime/index.mjs');
+    fs.symlinkSync(path.join(edit, 'agent/runtime/index.mjs'), moduleLink);
+    const flaggedModule = await run(root, facts(root, {
+        ssoProvider: { ref: 'sso/provider', repoDir: sso, agentDir: path.join(sso, 'provider'), entryPath: moduleLink, manifest: {} } }));
+    assert.equal(flaggedModule.code, 1);
+    assert.equal(byKind(flaggedModule.rows, 'sso-provider')[0].editableOverlap, true);
+    // The same facts with the registry entry robotEditable:false are clear.
+    register(root, [['edit', false]]);
+    assert.equal((await run(root, facts(root, {
+        staticAgent: { ref: 'app/agent', repoDir: app, agentDir: agentLink, manifest: {} } }))).code, 0);
+});
+
+// The dispatcher resolves the agent directory itself: a static agent directory that is a symlink into an editable checkout.
+test('AC0c-4: the dispatcher flags a static agent directory that is a symlink into an editable checkout', async t => {
+    const { writeAgentLibCheckout } = await import('../helpers/agentlibFixture.mjs');
+    const { root } = workspace(t);
+    writeAgentLibCheckout(path.join(root, 'achillesAgentLib'));
+    const edit = checkout(path.join(root, 'edit'));
+    fs.mkdirSync(path.join(edit, 'code'), { recursive: true });
+    fs.writeFileSync(path.join(edit, 'code/manifest.json'), '{}');
+    fs.mkdirSync(path.join(root, '.ploinky/repos/app'), { recursive: true });
+    fs.symlinkSync(path.join(edit, 'code'), path.join(root, '.ploinky/repos/app/agent'));
+    register(root, [['edit', true]]);
+    fs.writeFileSync(path.join(root, '.ploinky/agents.json'), JSON.stringify({ _config: { static: { agent: 'app/agent', port: 8080 } } }));
+    const script = `
+        const { handleCommand } = await import(${JSON.stringify(new URL('../../cli/commands/cli.js', import.meta.url).href)});
+        process.stderr.write('EXIT=' + await handleCommand(['editable-repo', 'verify-protected', '--json']));
+    `;
+    const result = spawnSync(process.execPath, [
+        ...(!process.env.PLOINKY_AGENTLIB_DIR ? ['--import', path.join(sourceRoot, 'tests/helpers/agentlibTestContract.mjs')] : []),
+        '--input-type=module', '-e', script], {
+        cwd: root, encoding: 'utf8', env: { ...process.env, PLOINKY_WORKSPACE_ROOT: root, PLOINKY_MASTER_KEY: '5'.repeat(64) } });
+    assert.equal(/EXIT=(\d+)/.exec(result.stderr)?.[1], '1', `${result.stderr}\n${result.stdout}`);
+    const rows = JSON.parse(result.stdout).principals;
+    assert.deepEqual(rows.filter(row => row.editableOverlap).map(row => [row.kind, row.resolvedPath]), [['static-agent', path.join(edit, 'code')]]);
+});

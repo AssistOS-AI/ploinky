@@ -104,6 +104,7 @@ function startFixture(t) {
         prepareManifestRepositories: async () => {},
         getActiveProfile: () => 'default',
         getProfileConfig: () => ({}),
+        runStaticAgentPreinstall: (staticAgent) => { calls.push(['staticPreinstall', staticAgent]); },
         preflightWorkspaceStartRuntimeCapabilities: () => ({ admissions: ['admitted'], graph, registry, additionalNodes: [] }),
         resetPreinstallRunInProcess: () => {},
         preflightStartLinkedRepositories: (admitted, options) => { calls.push(['linkPreflight', admitted, options]); return []; },
@@ -223,6 +224,32 @@ test('workspace start supersedes the stalled no-wait workers it finds under its 
     const [, , reprepareOptions] = fixture.calls.find(([name]) => name === 'reprepare');
     assert.deepEqual(reprepareOptions.graphEnableOptions.supersededNoWaitRuns, [stalled],
         'the post-provider preparation keeps superseding them');
+});
+
+test('workspace start runs the static agent preinstall after the inactive topology and before the providers and any launch (M0c)', async (t) => {
+    const fixture = startFixture(t);
+    fixture.collaborators.applyStartupConfigProvidersForGraph = async () => {
+        fixture.calls.push(['providers']);
+        return { providers: [], applied: [], warnings: [] };
+    };
+    await sandbox(fixture.collaborators)('repo/demo', '8080', {});
+    const names = fixture.calls.map(([name]) => name);
+    assert.deepEqual(fixture.calls.find(([name]) => name === 'staticPreinstall'), ['staticPreinstall', 'repo/demo']);
+    assert.ok(names.indexOf('staticPreinstall') > names.indexOf('ensureGraphNodesEnabled'));
+    assert.ok(names.indexOf('staticPreinstall') < names.indexOf('providers'));
+    assert.ok(names.indexOf('staticPreinstall') < names.indexOf('ensureAgentService'));
+});
+
+test('a refused static agent preinstall (editable source) stops workspace start before the providers and any launch (M0c)', async (t) => {
+    const fixture = startFixture(t);
+    const code = 'editable-source-host-hook-refused';
+    fixture.collaborators.runStaticAgentPreinstall = () => { throw Object.assign(new Error(`${code}: preinstall host hook comes from an editable repository`), { code }); };
+    fixture.collaborators.applyStartupConfigProvidersForGraph = async () => { fixture.calls.push(['providers']); return { providers: [], applied: [], warnings: [] }; };
+    await assert.rejects(sandbox(fixture.collaborators)('repo/demo', '8080', {}), {
+        message: new RegExp(`start: static preinstall preflight failed: ${code}`),
+    });
+    const names = fixture.calls.map(([name]) => name);
+    for (const forbidden of ['providers', 'ensureAgentService']) assert.equal(names.includes(forbidden), false, `${forbidden} must not run after the refusal`);
 });
 
 test('a refused abandoned preparation stops workspace start before any selector, routing or graph mutation', async (t) => {

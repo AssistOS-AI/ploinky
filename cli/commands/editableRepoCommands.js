@@ -19,8 +19,9 @@ function staticAgentFact(config) {
     const ref = typeof config?.static?.agent === 'string' ? config.static.agent.trim() : '';
     if (!ref) return null;
     const found = findAgent(ref);
+    const agentDir = path.dirname(found.manifestPath);
     return { ref: `${found.repo}/${found.shortAgentName}`, repoDir: resolveAgentRepositoryPath(found.repo),
-        manifest: readManifest(path.dirname(found.manifestPath)) };
+        agentDir, manifest: readManifest(agentDir) };
 }
 
 // The provider the Router would load: its location comes from the same
@@ -35,7 +36,8 @@ async function ssoProviderFact(config) {
     if (!agentDir) {
         throw new Error(`Cannot resolve the SSO provider agent '${ref}'; the protected sources cannot be verified.`);
     }
-    return { ref, repoDir: path.dirname(agentDir), manifest: readManifest(agentDir) };
+    return { ref, repoDir: path.dirname(agentDir), agentDir, entryPath: path.join(agentDir, 'runtime', 'index.mjs'),
+        manifest: readManifest(agentDir) };
 }
 
 function managedRepositories() {

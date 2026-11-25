@@ -309,7 +309,8 @@ export async function applyStartupConfigProviders({
     // manifest. Every provider is checked before the first one runs and before
     // any secret is read, so a provider from a robot-editable source stops the
     // whole pass with nothing executed.
-    if (hasEditableSources()) {
+    const registryScope = { workspaceRoot };
+    if (hasEditableSources(registryScope)) {
         for (const provider of providers) {
             // A malformed declaration is reported by the loop below, in its usual order.
             let declared = null;
@@ -319,7 +320,7 @@ export async function applyStartupConfigProviders({
                 hook: 'providesConfig',
                 agent: providerAgentRef(provider),
                 agentPath: provider.agentPath,
-            });
+            }, registryScope);
         }
     }
     let currentSecrets = readSecretsFile();

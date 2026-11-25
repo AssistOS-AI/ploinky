@@ -39,6 +39,7 @@ import {
     hostToolchainIdentity,
     normalizeImageId,
 } from './installContract.mjs';
+import { editableSourceFor } from '../../editableRepos/protectedSources.mjs';
 import { containerNpmPolicy, defaultNpmConfigSources, resolveHostNpmPolicy } from './npmPolicy.mjs';
 import { createContainerNpmInstaller, createHostNpmInstaller } from './installers.mjs';
 import { createCacheStore } from './objectStore.mjs';
@@ -150,6 +151,7 @@ export function planRuntimeDependencies(input, deps = {}) {
     let npmPolicy;
     let transport = null;
     let hostProbe = null;
+    let scriptsDisabledFor = null;
     if (family === 'container') {
         imageId = imageId ? normalizeImageId(imageId) : containerToolchainIdentity({ runtime: engine, image, inspectImage: s.inspectImage }).identity.imageId;
         toolchainIdentity = { kind: 'container', engine, imageId };
@@ -160,6 +162,14 @@ export function planRuntimeDependencies(input, deps = {}) {
         const resolved = resolveHostNpmPolicy(s.npmConfigSources());
         npmPolicy = resolved.policy;
         transport = resolved.transport;
+        // M0c: a host-family install runs npm on the host, unsandboxed. When the agent's
+        // source is a robotEditable checkout its package.json scripts and its
+        // dependencies' install scripts are robot-controlled, so they never run.
+        // The install itself still happens; container installs are unchanged.
+        if (editableSourceFor([agentCodePath], { workspaceRoot: s.workspaceRoot })) {
+            npmPolicy = { ...npmPolicy, ignoreScripts: true };
+            scriptsDisabledFor = registrationIdFor(registration);
+        }
     }
     const agentPackage = agentPackageSourceAt(agentCodePath, { workspaceRoot: s.workspaceRoot });
     const agentLibSelection = s.agentLibSelection();
@@ -174,11 +184,29 @@ export function planRuntimeDependencies(input, deps = {}) {
         const agentPlan = buildAgentInstallPlan({
             provider, globalPackage, agentPackage, registration: registrationId, rebuildToken, sdkBundle, agentLibSelection, pinState,
         });
-        const createInstaller = () => {
+        const makeInstaller = () => {
             if (s.createInstaller) return s.createInstaller({ family, engine, imageId, hostProbe, npmPolicy, transport });
             return family === 'container'
                 ? createContainerNpmInstaller({ engine, imageId })
                 : createHostNpmInstaller({ toolchain: hostProbe, policy: npmPolicy, transport, ceilingDirectories: [s.workspaceRoot] });
+        };
+        // The warning is given once, when an install really runs (not on a cache hit).
+        const createInstaller = () => {
+            const installer = makeInstaller();
+            if (!scriptsDisabledFor) return installer;
+            let warned = false;
+            return Object.freeze({
+                ...installer,
+                install(...args) {
+                    if (!warned) {
+                        warned = true;
+                        console.warn(`[deps] ${scriptsDisabledFor}: its source is a robot-editable checkout, so npm lifecycle `
+                            + 'scripts (its own and its dependencies\') are disabled for this host install; the agent still '
+                            + 'runs in its sandbox.');
+                    }
+                    return installer.install(...args);
+                },
+            });
         };
         return Object.freeze({
             family, runtimeKey, engine, imageId, registration: registrationId, rebuildToken,

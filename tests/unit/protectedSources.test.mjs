@@ -296,21 +296,48 @@ test('AC0c-2: startup config provider commands from unregistered and robotEditab
     assert.equal(result.providers.length, 2);
 });
 
-test('the static preinstall site refuses before the hook environment reads secrets', async () => {
-    const repoName = unique('st-edit');
-    setRegistry([[repoName, true]]);
-    const id = unique('static');
-    const agentName = unique('agent');
-    const agentDir = writeAgent(workspaceRepo(repoName), agentName, id);
-    assert.throws(() => lifecycle.assertHostHooksAllowed({
-        agentName, repoName, agentPath: agentDir, hooks: ['preinstall'], profileConfig: { preinstall: 'scripts/pre.sh' },
-    }), error => error.code === NAMED);
-    const source = fs.readFileSync(new URL('../../cli/commands/workspaceUtil.js', import.meta.url), 'utf8');
-    const start = source.slice(source.indexOf('async function startWorkspace('));
-    const guard = start.indexOf('assertHostHooksAllowed({');
-    const env = start.indexOf('buildLifecycleHookEnv({', guard);
-    const run = start.indexOf('executeHostHook(hookValue, hookEnv', guard);
-    assert.ok(guard > 0 && env > guard && run > env, 'the guard precedes the hook environment and the hook run');
+// `startWorkspace` runs the static agent's preinstall through `runStaticAgentPreinstall`
+// (its smallest callable unit; the call sits inside startWorkspace's own try block).
+test('AC0c-2: the provider guard reads the registry of the workspaceRoot it is given, not the process default', async () => {
+    const other = path.join(base, 'other-ws');
+    fs.mkdirSync(path.join(other, '.ploinky/data'), { recursive: true });
+    const editableDir = checkout(path.join(other, 'edit'));
+    clearRegistry();
+    const registry = path.join(other, '.ploinky/data/editable-repos.json');
+    const calls = [];
+    const runProviderCommand = ({ command }) => { calls.push(command); return { version: 1, values: [] }; };
+    const descriptor = providerDescriptor('edit', editableDir);
+    // No registry in either root: the command runs.
+    await providers.applyStartupConfigProviders({ providers: [descriptor], workspaceRoot: other, runProviderCommand });
+    assert.deepEqual(calls, ['provider-edit']);
+    fs.writeFileSync(registry, JSON.stringify({ version: 1, entries: [{ name: 'edit', path: 'edit',
+        origin: 'https://github.com/example/edit.git', branch: 'main', management: 'controller', robotEditable: true, state: 'active' }] }));
+    await assert.rejects(
+        providers.applyStartupConfigProviders({ providers: [descriptor], workspaceRoot: other, runProviderCommand }),
+        error => error.code === NAMED);
+    assert.deepEqual(calls, ['provider-edit'], 'the editable provider command did not run a second time');
+});
+
+test('the static agent preinstall of a robotEditable entry is refused before it runs; other sources run it', async () => {
+    const { runStaticAgentPreinstall } = await import('../../cli/commands/workspaceUtil.js');
+    const cases = [
+        { kind: 'robotEditable', registered: true, editable: true, repoName: unique('st-edit') },
+        { kind: 'robotEditable:false', registered: true, editable: false, repoName: unique('st-ctl') },
+        { kind: 'unregistered', registered: false, editable: false, repoName: unique('st-plain') },
+    ];
+    setRegistry(cases.filter(item => item.registered).map(item => [item.repoName, item.editable]));
+    for (const item of cases) {
+        const id = unique('static');
+        const agentName = unique('agent');
+        writeAgent(workspaceRepo(item.repoName), agentName, id);
+        if (item.editable) {
+            assert.throws(() => runStaticAgentPreinstall(`${item.repoName}/${agentName}`), error => new RegExp(NAMED).test(error.message), item.kind);
+            assert.equal(ran(id), false, 'the static preinstall hook must not have run');
+        } else {
+            runStaticAgentPreinstall(`${item.repoName}/${agentName}`);
+            assert.equal(fs.readFileSync(marker(id), 'utf8'), 'pre\n', `${item.kind}: the hook runs as before`);
+        }
+    }
 });
 
 // SSO. The provider module records that it was evaluated by appending to a
