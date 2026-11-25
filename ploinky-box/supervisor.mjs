@@ -66,6 +66,7 @@ import {
     validateContainerPublications,
 } from './contract/container.mjs';
 import { IMAGE_OBSERVATION_UNAVAILABLE, inspectAndValidateExistingImage } from './contract/image.mjs';
+import { selectedBoxNetworkMode } from './contract/network.mjs';
 import {
     assertBoxWorkspaceRoot,
     boxWorkspaceExecOptions,
@@ -135,7 +136,9 @@ import { withStaleStoreLockRecovery } from '../cli/sandbox/hardwareLimits/storeL
 import { retireDestroyedBoxNoWaitMarkers } from './noWaitCleanup.mjs';
 import { createMutationLockManager, withWorkspaceMutationLock } from './locks.mjs';
 import { unlockWorkspace } from './unlock.mjs';
+import { resolveBoxDataSources } from './hostState/confinement.mjs';
 import { createHostStateGuard, HOST_STATE_POLICY } from './hostState/guard.mjs';
+import { assertNotNestedWorkspace } from './hostState/nested.mjs';
 import { parseHostPort } from './ports.mjs';
 import { stripBranchPolicyArgs } from '../agentlib/branchPolicy.mjs';
 import { buildEngineProcessEnvironment, createProcessRunner } from './process.mjs';
@@ -325,14 +328,14 @@ function defaultRevalidateAgentLibSource(selection, context) {
  * was admitted with. Targeted restarts deliberately do not select or advance
  * source: the replacement agent must load the same mounted bytes as its peers.
  */
-function revalidateMountedAgentLibSource(selection, context) {
+function revalidateMountedAgentLibSource(selection, context, operation = 'targeted restart') {
     if (selection.mode === 'image') return revalidateContainerAgentLib(selection, context);
     const { fingerprint, sourceId } = fingerprintSource(selection.sourceDir);
     if (sourceIdHash(sourceId) !== selection.sourceIdHash) {
         throw agentLibError(
             AGENTLIB_ERROR_CODES.sourceChanged,
             `The mounted achillesAgentLib source at ${selection.sourceDir} was replaced; `
-            + 'the targeted restart was refused. Run a full `ploinky restart`.',
+            + `the ${operation} was refused. Run a full \`ploinky restart\`.`,
         );
     }
     if (fingerprint !== selection.fingerprint) {
@@ -340,7 +343,7 @@ function revalidateMountedAgentLibSource(selection, context) {
             AGENTLIB_ERROR_CODES.sourceChanged,
             `The mounted achillesAgentLib source at ${selection.sourceDir} changed `
             + `(${selection.fingerprint.slice(0, 12)} -> ${fingerprint.slice(0, 12)}); `
-            + 'the targeted restart was refused. Run a full `ploinky restart`.',
+            + `the ${operation} was refused. Run a full \`ploinky restart\`.`,
         );
     }
     return selection;
@@ -356,6 +359,10 @@ const NO_WAIT_SETTLE_TIMEOUT_MS = 31 * 60 * 1000;
 const NO_WAIT_POLL_MS = 5000;
 // Engine statuses that name a stopped Box container (no process can run).
 const STOPPED_BOX_STATUSES = new Set(['exited', 'stopped', 'created', 'configured', 'initialized', 'dead']);
+
+function isDefinitelyStoppedBox(runtime) {
+    return runtime?.running === false && STOPPED_BOX_STATUSES.has(String(runtime.status || '').trim().toLowerCase());
+}
 
 export function createBoxSupervisor({
     runner = createProcessRunner({ env: buildEngineProcessEnvironment() }),
@@ -1156,12 +1163,56 @@ export function createBoxSupervisor({
     }
 
     function runRestrictCommand(executeCommand) {
-        return lockedMutation((identity, lock, ownership) => {
+        return lockedMutation(async (identity, lock, ownership) => {
             const container = ownership.handles?.container;
-            if (!container?.runtime?.running) return 0;
+            if (!container) return 0;
+            const { id: containerId } = container;
+            const { engine } = ownership;
             lock.assertHeld(identity.instance);
+            if (!container.runtime?.running) {
+                if (!isDefinitelyStoppedBox(container.runtime) || !/^[a-f0-9]{64}$/.test(containerId)
+                    || !engine?.identity || !engine.name) {
+                    throw supervisorError('The owned Box cannot be confirmed stopped for teardown');
+                }
+                const hardwareState = readHardwareStateClass({ identity, gateStore: hardwareGateStore });
+                const hardwareReason = hardwareState.hasHardwareState ? hardwareState.reason
+                    : observedHardwareWiring(identity, ownership) && 'the Box has hardware-limit wiring without matching state';
+                if (hardwareReason) {
+                    throw supervisorError(
+                        `${GENERIC_INSPECT_ONLY_MESSAGE} (state: stopped; ${hardwareReason})`,
+                        'PLOINKY_BOX_HARDWARE_INSPECT_ONLY',
+                    );
+                }
+                function revalidate(running) {
+                    lock.assertHeld(identity.instance);
+                    const current = inspect(identity);
+                    const handle = current.handles?.container;
+                    const expectedState = running
+                        ? handle?.runtime?.running === true && handle.runtime.status === 'running'
+                        : isDefinitelyStoppedBox(handle?.runtime);
+                    if (current.state !== 'owned' || handle?.id !== containerId
+                        || current.engine?.identity !== engine.identity || current.engine?.name !== engine.name
+                        || !expectedState) {
+                        throw supervisorError('The owned Box identity or state changed during teardown');
+                    }
+                    return current;
+                }
+                // Resume the exact existing Box so the in-Box teardown can run,
+                // even when reservation admission would refuse a host mutation.
+                const view = await guard.quiescence({ identity, engine });
+                assertNotNestedWorkspace(identity, view);
+                const stopped = revalidate(false);
+                const { sources } = resolveBoxDataSources(identity, { repositoryRoot, view });
+                const { agentLib } = validateObservedBox(identity, stopped, {
+                    observeLegacyMedia: false, dataSources: sources, networkMode: selectedBoxNetworkMode(stopped.engine),
+                });
+                if (agentLib.mode === 'local') revalidateMountedAgentLibSource(agentLib, undefined, 'teardown');
+                revalidate(false);
+                await startContainerAndWaitReady(engine, containerId, runner, { stdout, stderr });
+                revalidate(true);
+            }
             return executeCommand({
-                identity, containerId: container.id, engine: ownership.engine,
+                identity, containerId, engine,
                 hostPort: Number(container.labels?.[BOX_LABELS.routerHostPort]),
                 mediaHostPort: Number(container.labels?.[BOX_LABELS.mediaHostPort]),
             }, reservationCarrier(env));
@@ -4151,6 +4202,41 @@ export function createBoxSupervisor({
         }, { policy: HOST_STATE_POLICY.restrict });
     }
 
+    function validateObservedBox(identity, ownership, { observeLegacyMedia = true, dataSources, networkMode } = {}) {
+        const container = ownership.handles.container;
+        const imageRef = container.labels?.[BOX_LABELS.imageRef];
+        const image = validateExistingImage(ownership.engine.name, container.runtime?.imageId, imageRef, runner);
+        const dataState = validateContainer === validateContainerConfiguration ? inspectBoxData({ identity }) : null;
+        const hostPort = Number(container.labels?.[BOX_LABELS.routerHostPort]);
+        const mediaHostPort = Number(container.labels?.[BOX_LABELS.mediaHostPort]);
+        let mediaContainerPort;
+        if (validateContainer === validateContainerConfiguration && observeLegacyMedia) {
+            // Status can report the legacy N:7882 shape without starting a Box.
+            mediaContainerPort = validateContainerPublications(
+                container, hostPort, mediaHostPort, null, { observeLegacyMedia },
+            ).mediaContainerPort;
+        }
+        const agentLib = agentLibContractFromContainer(container);
+        validateContainer(container, {
+            identity,
+            dataFingerprints: dataState?.fingerprints,
+            dataSources,
+            agentLib,
+            hostPort,
+            mediaHostPort,
+            ...(mediaContainerPort === undefined ? {} : { mediaContainerPort }),
+            imageId: image.immutableId,
+            imageRef,
+            repositoryRoot,
+            hostKind: ownership.engine.hostKind,
+            networkMode,
+        });
+        const mediaNotice = mediaContainerPort !== undefined && mediaContainerPort !== mediaHostPort
+            ? `legacy media target ${mediaContainerPort} (replaced on next start)`
+            : null;
+        return { agentLib, mediaNotice };
+    }
+
     function inspectBoxStatus() {
         const identity = resolveIdentity();
         const ownership = inspect(identity);
@@ -4161,49 +4247,9 @@ export function createBoxSupervisor({
         if (!container) {
             return Object.freeze({ identity, ownership, state: 'absent' });
         }
-        let observedMediaContainerPort;
-        let legacyMediaNotice = null;
+        let legacyMediaNotice;
         try {
-            const imageRef = container.labels?.[BOX_LABELS.imageRef];
-            const image = validateExistingImage(
-                ownership.engine.name,
-                container.runtime?.imageId,
-                imageRef,
-                runner,
-            );
-            const dataState = validateContainer === validateContainerConfiguration
-                ? inspectBoxData({ identity })
-                : null;
-            const hostPort = Number(container.labels?.[BOX_LABELS.routerHostPort]);
-            const mediaHostPort = Number(container.labels?.[BOX_LABELS.mediaHostPort]);
-            // Discovery: observe the legacy `N:7882` shape, then validate
-            // against that one exact container port.
-            if (validateContainer === validateContainerConfiguration) {
-                observedMediaContainerPort = validateContainerPublications(
-                    container,
-                    hostPort,
-                    mediaHostPort,
-                    null,
-                    { observeLegacyMedia: true },
-                ).mediaContainerPort;
-                legacyMediaNotice = observedMediaContainerPort === mediaHostPort
-                    ? null
-                    : `legacy media target ${observedMediaContainerPort} (replaced on next start)`;
-            }
-            validateContainer(container, {
-                identity,
-                dataFingerprints: dataState?.fingerprints,
-                agentLib: agentLibContractFromContainer(container),
-                hostPort,
-                mediaHostPort,
-                ...(observedMediaContainerPort === undefined
-                    ? {}
-                    : { mediaContainerPort: observedMediaContainerPort }),
-                imageId: image.immutableId,
-                imageRef,
-                repositoryRoot,
-                hostKind: ownership.engine.hostKind,
-            });
+            legacyMediaNotice = validateObservedBox(identity, ownership).mediaNotice;
         } catch (error) {
             return Object.freeze({
                 identity,

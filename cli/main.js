@@ -479,19 +479,22 @@ export async function runCoreCli(args = [], { agentLibBranchPolicy = null } = {}
         } catch (_) {}
     }
     if (!runtimeAdmissionOwned) {
+        let initializing = false;
         try {
             withMutationClaim({ operation: 'workspace-start', requireQuiescenceOnOwnerDeath: true }, () => {
+                initializing = true;
                 initEnvironment();
-                try {
-                    bootstrap({ branchPolicy, staticAgent: startParsed?.staticAgent });
-                } catch (error) {
-                    if (branchPolicy?.fallback === 'fail') throw error;
-                }
+                initializing = false;
+                bootstrap({ branchPolicy, staticAgent: startParsed?.staticAgent });
             });
         } catch (error) {
-            // During a reserved operation readers can use the prepared state.
-            // The requested writer checks admission at its own mutation boundary.
-            if (error?.code !== 'PLOINKY_WORKSPACE_MUTATION_RESERVED' || branchPolicy?.fallback === 'fail') throw error;
+            if (initializing || (branchPolicy ?? agentLibBranchPolicy)?.fallback === 'fail'
+                || error?.code === 'PLOINKY_WORKSPACE_MUTATION_RECOVERY_REQUIRED') throw error;
+            // A reservation already refused the bootstrap writes. Dispatch
+            // preserves reads and the command's own mutation refusal or wait.
+            if (error?.code !== 'PLOINKY_WORKSPACE_MUTATION_RESERVED') {
+                console.warn(`[ploinky] Skipping workspace bootstrap (${error?.code || 'bootstrap failed'}). Continuing with the command.`);
+            }
         }
     }
 
