@@ -10,6 +10,7 @@ import {
     workspaceMasterKeyPath,
 } from '../../../ploinky-box/entrypoint/initialize-workspace.mjs';
 import { isInsideBox } from '../../../ploinky-box/lib/boxMarker.mjs';
+import { assertNotInsideOuterEditableCheckout } from '../../../ploinky-box/outerWorkspaceGuard.mjs';
 
 const MASTER_KEY_VAR = 'PLOINKY_MASTER_KEY';
 const GENERATED_MASTER_KEY_FILE = 'master-key';
@@ -88,24 +89,20 @@ function resolveGeneratedMasterKeyRoot(startDir = process.cwd()) {
     const explicitRoot = String(process.env.PLOINKY_WORKSPACE_ROOT || '').trim();
     if (explicitRoot) {
         const normalizedExplicit = path.resolve(explicitRoot);
-        try {
-            if (fs.statSync(normalizedExplicit).isDirectory()) {
-                return normalizedExplicit;
-            }
-        } catch (_) { }
+        let isDirectory = false;
+        try { isDirectory = fs.statSync(normalizedExplicit).isDirectory(); } catch (_) { }
+        if (isDirectory) return assertNotInsideOuterEditableCheckout(normalizedExplicit);
     }
 
     let current = path.resolve(startDir);
     while (true) {
-        try {
-            if (fs.statSync(path.join(current, '.ploinky')).isDirectory()) {
-                return current;
-            }
-        } catch (_) { }
+        let marker = false;
+        try { marker = fs.statSync(path.join(current, '.ploinky')).isDirectory(); } catch (_) { }
+        if (marker) return assertNotInsideOuterEditableCheckout(current);
 
         const parent = path.dirname(current);
         if (parent === current) {
-            return path.resolve(startDir);
+            return assertNotInsideOuterEditableCheckout(path.resolve(startDir));
         }
         current = parent;
     }

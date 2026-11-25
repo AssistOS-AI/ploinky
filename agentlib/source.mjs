@@ -22,6 +22,7 @@ import {
     validateSelectionDescriptor,
 } from './contract.mjs';
 import { fingerprintSource, sha256Hex, sourceIdEquals, sourceIdOf } from './fingerprint.mjs';
+import { assertNotInsideOuterEditableCheckout } from '../ploinky-box/outerWorkspaceGuard.mjs';
 
 export const ACTIVE_DESCRIPTOR_FILENAME = 'active.json';
 export const TRANSACTION_DESCRIPTOR_FILENAME = 'transaction.json';
@@ -45,21 +46,26 @@ export function resolveWorkspaceRoot({ cwd = process.cwd(), env = process.env, f
     const explicit = String(env?.PLOINKY_WORKSPACE_ROOT || '').trim();
     if (explicit) {
         const normalized = path.resolve(explicit);
-        try {
-            if (fsApi.statSync(normalized).isDirectory()) return canonicalWorkspaceRoot(normalized, fsApi);
-        } catch (_) { /* fall through to discovery */ }
+        let isDirectory = false;
+        try { isDirectory = fsApi.statSync(normalized).isDirectory(); } catch (_) { /* fall through to discovery */ }
+        if (isDirectory) {
+            assertNotInsideOuterEditableCheckout(normalized, { fsApi });
+            return canonicalWorkspaceRoot(normalized, fsApi);
+        }
     }
     let current = path.resolve(cwd);
     while (true) {
-        try {
-            if (fsApi.statSync(path.join(current, '.ploinky')).isDirectory()) {
-                return canonicalWorkspaceRoot(current, fsApi);
-            }
-        } catch (_) { /* keep walking */ }
+        let marker = false;
+        try { marker = fsApi.statSync(path.join(current, '.ploinky')).isDirectory(); } catch (_) { /* keep walking */ }
+        if (marker) {
+            assertNotInsideOuterEditableCheckout(current, { fsApi });
+            return canonicalWorkspaceRoot(current, fsApi);
+        }
         const parent = path.dirname(current);
         if (parent === current) break;
         current = parent;
     }
+    assertNotInsideOuterEditableCheckout(path.resolve(cwd), { fsApi });
     return canonicalWorkspaceRoot(cwd, fsApi);
 }
 

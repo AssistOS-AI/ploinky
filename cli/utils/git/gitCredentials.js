@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { hasHostStateComponent } from '../../../ploinky-box/hostState/paths.mjs';
+import { assertNotInsideOuterEditableCheckout } from '../../../ploinky-box/outerWorkspaceGuard.mjs';
 import { deriveSubkey } from '../security/masterKey.js';
 import { decryptSecretsText } from '../security/secretsFileCodec.js';
 import {
@@ -58,16 +59,16 @@ function debug(message) {
 function defaultWorkspaceRoot() {
     const explicit = String(process.env.PLOINKY_WORKSPACE_ROOT || '').trim();
     if (explicit) {
-        try {
-            if (fs.statSync(explicit).isDirectory()) return path.resolve(explicit);
-        } catch (_) { }
+        let isDirectory = false;
+        try { isDirectory = fs.statSync(explicit).isDirectory(); } catch (_) { }
+        if (isDirectory) return assertNotInsideOuterEditableCheckout(path.resolve(explicit));
     }
     const cwd = path.resolve(process.cwd());
     for (let current = cwd; ; current = path.dirname(current)) {
-        try {
-            if (fs.statSync(path.join(current, '.ploinky')).isDirectory()) return current;
-        } catch (_) { }
-        if (path.dirname(current) === current) return cwd;
+        let marker = false;
+        try { marker = fs.statSync(path.join(current, '.ploinky')).isDirectory(); } catch (_) { }
+        if (marker) return assertNotInsideOuterEditableCheckout(current);
+        if (path.dirname(current) === current) return assertNotInsideOuterEditableCheckout(cwd);
     }
 }
 

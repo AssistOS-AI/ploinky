@@ -1,18 +1,32 @@
 import fs from 'fs';
 import path from 'path';
 import { buildLocalSkillScope } from '../../ploinky-box/skillScope.mjs';
+import {
+    OuterWorkspaceConflictError,
+    assertNotInsideOuterEditableCheckout,
+} from '../../ploinky-box/outerWorkspaceGuard.mjs';
 import { ensureAgentDataDirectory } from './runtime/agentDataPathPolicy.js';
+
+// A root inside a checkout that an outer workspace registers is refused (a
+// robot may have planted `.ploinky` there), never replaced by the outer one.
+function selectWorkspaceRoot(root) {
+    try {
+        return assertNotInsideOuterEditableCheckout(root);
+    } catch (error) {
+        if (!(error instanceof OuterWorkspaceConflictError)) throw error;
+        console.error(error.message);
+        process.exit(1);
+    }
+}
 
 function resolveWorkspaceRoot() {
     let cwd;
     const explicitRoot = String(process.env.PLOINKY_WORKSPACE_ROOT || '').trim();
     if (explicitRoot) {
         const normalizedExplicit = path.resolve(explicitRoot);
-        try {
-            if (fs.statSync(normalizedExplicit).isDirectory()) {
-                return normalizedExplicit;
-            }
-        } catch (_) {}
+        let explicitIsDirectory = false;
+        try { explicitIsDirectory = fs.statSync(normalizedExplicit).isDirectory(); } catch (_) {}
+        if (explicitIsDirectory) return selectWorkspaceRoot(normalizedExplicit);
     }
 
     try {
@@ -32,21 +46,20 @@ function resolveWorkspaceRoot() {
 
     let current = cwd;
     while (true) {
+        let marker = false;
         try {
-            const candidate = path.join(current, '.ploinky');
-            if (fs.statSync(candidate).isDirectory()) {
-                return current;
-            }
+            marker = fs.statSync(path.join(current, '.ploinky')).isDirectory();
         } catch (_) {
             // Continue searching up the tree when missing or inaccessible.
         }
+        if (marker) return selectWorkspaceRoot(current);
 
         const parent = path.dirname(current);
         if (parent === current) break;
         current = parent;
     }
 
-    return cwd;
+    return selectWorkspaceRoot(cwd);
 }
 
 export const PLOINKY_WORKSPACE_ROOT = resolveWorkspaceRoot();

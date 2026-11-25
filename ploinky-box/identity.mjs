@@ -9,6 +9,7 @@ import {
     HOST_STATE_DIRECTORY_NAME,
 } from './constants.mjs';
 import { PloinkyBoxError } from './errors.mjs';
+import { OuterWorkspaceConflictError, assertNotInsideOuterEditableCheckout } from './outerWorkspaceGuard.mjs';
 
 const MISSING_CWD_MESSAGE = [
     'Ploinky could not determine the current directory because it no longer exists.',
@@ -23,6 +24,19 @@ export class WorkspaceResolutionError extends PloinkyBoxError {
             ...options,
             code: options.code ?? 'PLOINKY_BOX_WORKSPACE_RESOLUTION_FAILED',
         });
+    }
+}
+
+// A selected root that lies in a checkout registered by an outer workspace is
+// refused, never replaced by the outer workspace (see outerWorkspaceGuard.mjs).
+function assertSelectableRoot(root, statSync) {
+    try {
+        assertNotInsideOuterEditableCheckout(root, { statSync });
+    } catch (error) {
+        if (error instanceof OuterWorkspaceConflictError) {
+            throw new WorkspaceResolutionError(error.message, { code: error.code, cause: error });
+        }
+        throw error;
     }
 }
 
@@ -108,6 +122,7 @@ export function resolveWorkspaceIdentity({
     if (explicitRoot) {
         const normalizedExplicit = path.resolve(explicitRoot);
         if (isDirectory(normalizedExplicit, statSync)) {
+            assertSelectableRoot(normalizedExplicit, statSync);
             return buildWorkspaceIdentity(normalizedExplicit, {
                 markerFound: isDirectory(path.join(normalizedExplicit, '.ploinky'), statSync),
                 lstatSync,
@@ -129,6 +144,7 @@ export function resolveWorkspaceIdentity({
     let current = launchDirectory;
     while (true) {
         if (isDirectory(path.join(current, '.ploinky'), statSync)) {
+            assertSelectableRoot(current, statSync);
             return buildWorkspaceIdentity(current, {
                 markerFound: true,
                 lstatSync,
@@ -142,6 +158,7 @@ export function resolveWorkspaceIdentity({
         current = parent;
     }
 
+    assertSelectableRoot(launchDirectory, statSync);
     return buildWorkspaceIdentity(launchDirectory, {
         markerFound: false,
         lstatSync,
