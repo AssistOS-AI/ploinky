@@ -70,6 +70,33 @@ export function collectGitInputs(manifest, binding) {
     return { entries, unsupported };
 }
 
+export const GIT_SOURCE_REGISTERED = 'PLOINKY_DEPS_GIT_SOURCE_REGISTERED';
+
+/**
+ * Refuse, before any pin lookup or install, every direct Git declaration whose
+ * URL as written is a local path reaching a registered editable checkout.
+ * Without this a refused pin would leave the original spec in the install
+ * manifest and npm would hand that URL to Git itself. Supported and
+ * unsupported declarations are both checked; `git+file:/path` is read the way
+ * npm reads it, as `file:///path`.
+ */
+export function assertGitInputsAllowed(manifest) {
+    for (const section of PIN_SECTIONS) {
+        for (const name of Object.keys(manifest?.[section] || {}).sort()) {
+            const parsed = parseGitDependencySpec(manifest[section][name]);
+            if (!parsed) continue;
+            let url = String(parsed.original).trim().replace(/^git\+/iu, '').split('#')[0];
+            if (/^file:(?!\/\/)/iu.test(url)) url = `file://${url.slice('file:'.length)}`;
+            try { assertNotRegisteredSource(url, { label: `Git dependency '${name}'` }); }
+            catch (error) {
+                throw dependencyStoreError(GIT_SOURCE_REGISTERED,
+                    `Git dependency '${name}' in ${section} names a registered editable checkout; it is never pinned or installed through Git`,
+                    { cause: error });
+            }
+        }
+    }
+}
+
 function specRecord(parsed) {
     return { original: parsed.original, source: parsed.source, fetchUrl: parsed.fetchUrl, ref: { ...parsed.ref }, identity: parsed.identity };
 }

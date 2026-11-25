@@ -810,5 +810,6 @@ export function refreshExportExclusions({ folder, executor = 'host' } = {}) {
     return refreshSkillExportExclusions(folder, {
         exclusions: skillExclusions({ nonGitBlock: false }),
         authority: { kind: 'ploinky-cli', operation: 'exclusions-refresh', executor },
+        controllerCheckout: target => Boolean(registeredRepositoryFor(target)),
     });
 }

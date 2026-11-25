@@ -1,4 +1,5 @@
 import { ensureRepositoryLink } from '../repositoryInstall.mjs';
+import { registeredRepositoryFor } from '../editableRepos/registry.mjs';
 import {
     syncManagedSkillExports as syncWithTransaction,
     skillTreeDigest,
@@ -19,5 +20,6 @@ export function ploinkySkillLink(staged, target, root, skills) {
  * folder's export lock (see exportTransaction.mjs).
  */
 export function syncManagedSkillExports(options) {
-    return syncWithTransaction({ linker: ploinkySkillLink, ...options });
+    // Journal recovery in a registered editable checkout is refused before Git.
+    return syncWithTransaction({ linker: ploinkySkillLink, controllerCheckout: folder => Boolean(registeredRepositoryFor(folder)), ...options });
 }

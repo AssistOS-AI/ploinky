@@ -34,36 +34,72 @@ const fixtureRoot = process.env.TRACE_FIXTURE_ROOT;
 const traceFile = process.env.TRACE_FILE;
 const readOnly = new Set(['config', 'rev-parse', 'symbolic-ref', 'status', 'remote', 'rev-list', 'for-each-ref',
     'ls-files', 'check-ignore', 'check-ref-format', 'diff', 'show', 'branch']);
-const real = value => { try { return fs.realpathSync(value); } catch { return path.resolve(value); } };
-const under = (value, base) => { const target = real(value); const root = real(base); return target === root || target.startsWith(root + path.sep); };
+const realSpawnSync = childProcess.spawnSync;
+// The path the OS opens for a raw spelling: realpath of its deepest existing
+// prefix with the missing rest appended. '..' is never collapsed lexically
+// first, so a dotted path through a symlink lands where Git lands.
+function physical(value, base = process.cwd()) {
+    const raw = String(value);
+    const parts = (path.isAbsolute(raw) ? raw : base + path.sep + raw).split(path.sep);
+    for (let count = parts.length; count > 0; count--) {
+        try {
+            const found = fs.realpathSync.native(parts.slice(0, count).join(path.sep) || path.sep);
+            const tail = parts.slice(count).filter(Boolean).join(path.sep);
+            return tail ? path.resolve(found, tail) : found;
+        } catch {}
+    }
+    return path.resolve(raw);
+}
+const join = (directory, value) => path.isAbsolute(value) ? value : directory + path.sep + value;
+const under = (value, base) => { const target = physical(value); const root = physical(base); return target === root || target.startsWith(root + path.sep); };
 const inside = value => under(value, fixtureRoot);
 // Capability probes create throwaway repositories in the child's TMPDIR.
 const scratch = value => under(value, path.join(fixtureRoot, 'tmp'));
+// The git directory and common directory Git itself opens from a directory
+// (gitfiles, commondir, bare layouts), asked untraced.
+function repositories(directory, env) {
+    try { if (!fs.statSync(directory).isDirectory()) return []; } catch { return []; }
+    const result = realSpawnSync('git', ['rev-parse', '--path-format=absolute', '--absolute-git-dir', '--git-common-dir'],
+        { cwd: directory, env, encoding: 'utf8' });
+    if (result.status !== 0) return [];
+    return String(result.stdout).split('\\n').map(line => line.trim()).filter(Boolean);
+}
 // Git applies -C options in order before anything else, so the directory a
 // command starts in (and discovers its repository from) is the cwd after
-// every -C. Clone and ls-remote sources may be relative paths or file:// URLs.
+// every -C. Every target is recorded as spelled (joined, never normalised);
+// clone and ls-remote sources may be relative paths or file:// URLs. The
+// repositories Git would open from the start directory and from each local
+// source are recorded too.
 function targets(args, options) {
     const found = [];
-    let directory = path.resolve(options?.cwd || process.cwd());
+    let directory = String(options?.cwd || process.cwd());
     const env = options?.env || process.env;
     const sub = subcommand(args);
     let afterSubcommand = false;
     const pending = [];
+    const sources = [];
     for (let i = 0; i < args.length; i++) {
         const arg = String(args[i]);
-        if (!afterSubcommand && arg === '-C' && i + 1 < args.length) { directory = path.resolve(directory, String(args[++i])); continue; }
+        if (!afterSubcommand && arg === '-C' && i + 1 < args.length) { directory = join(directory, String(args[++i])); continue; }
         if (!afterSubcommand && arg === '-c') { i++; continue; }
         if (arg === sub && !afterSubcommand) { afterSubcommand = true; continue; }
+        const source = afterSubcommand && ['clone', 'ls-remote'].includes(sub);
         if (arg.startsWith('--git-dir=') || arg.startsWith('--work-tree=')) pending.push({ kind: arg.split('=')[0], value: arg.slice(arg.indexOf('=') + 1) });
         else if ((arg === '--git-dir' || arg === '--work-tree') && i + 1 < args.length) pending.push({ kind: arg, value: String(args[++i]) });
-        else if (arg.toLowerCase().startsWith('file://')) { try { found.push({ kind: 'positional', value: decodeURIComponent(new URL(arg).pathname) }); } catch {} }
-        else if (path.isAbsolute(arg) && arg !== '/dev/null') found.push({ kind: 'positional', value: arg });
-        else if (afterSubcommand && ['clone', 'ls-remote'].includes(sub) && !arg.startsWith('-') && !arg.includes('://')
-            && (!/^[^/]+:/u.test(arg) || fs.existsSync(path.resolve(directory, arg)))) pending.push({ kind: 'positional', value: arg });
+        else if (arg.toLowerCase().startsWith('file://')) {
+            const rest = arg.slice('file://'.length);
+            const slash = rest.indexOf('/');
+            try { if (slash >= 0) { const local = decodeURIComponent(rest.slice(slash)); found.push({ kind: 'positional', value: local }); sources.push(local); } } catch {}
+        } else if (path.isAbsolute(arg) && arg !== '/dev/null') { found.push({ kind: 'positional', value: arg }); if (source) sources.push(arg); }
+        else if (source && !arg.startsWith('-') && !arg.includes('://')
+            && (!/^[^/]+:/u.test(arg) || fs.existsSync(join(directory, arg)))) { pending.push({ kind: 'positional', value: arg }); sources.push(join(directory, arg)); }
     }
     found.push({ kind: 'cwd', value: directory });
-    for (const key of ['GIT_DIR', 'GIT_WORK_TREE']) if (env[key]) found.push({ kind: key, value: path.resolve(directory, env[key]) });
-    for (const item of pending) found.push({ kind: item.kind, value: path.resolve(directory, item.value) });
+    for (const key of ['GIT_DIR', 'GIT_WORK_TREE']) if (env[key]) found.push({ kind: key, value: join(directory, env[key]) });
+    for (const item of pending) found.push({ kind: item.kind, value: join(directory, item.value) });
+    for (const start of [directory, ...sources]) {
+        for (const value of repositories(start, env)) found.push({ kind: 'repository', value });
+    }
     return found;
 }
 function subcommand(args) {
@@ -176,19 +212,34 @@ function run(f, body, { cwd = f.root, env: extraEnv = {} } = {}) {
 }
 
 // A git invocation targets a path when any target (the effective directory
-// after cwd and -C, --git-dir, --work-tree, GIT_DIR, GIT_WORK_TREE) or any
-// clone/ls-remote source is that path or inside it. Lexical and physical
-// spellings are compared without case, and every existing ancestor of the
-// target by dev:ino, so a differently cased or aliased spelling still counts.
+// after cwd and -C, --git-dir, --work-tree, GIT_DIR, GIT_WORK_TREE, any
+// clone/ls-remote source, or a repository Git itself reports it would open
+// from the directory or a source) is that path or inside it. Lexical and
+// physical spellings are compared without case, and every existing ancestor
+// of the target by dev:ino, so a dotted, aliased or differently cased
+// spelling still counts.
 function hits(trace, directories) {
-    const physical = value => { try { return fs.realpathSync.native(value); } catch { return path.resolve(value); } };
+    // The same physical resolution as the preload: deepest existing prefix of
+    // the raw spelling, no lexical collapse of '..' first.
+    const physical = value => {
+        const parts = String(value).split(path.sep);
+        for (let count = parts.length; count > 0; count--) {
+            try {
+                const found = fs.realpathSync.native(parts.slice(0, count).join(path.sep) || path.sep);
+                const tail = parts.slice(count).filter(Boolean).join(path.sep);
+                return tail ? path.resolve(found, tail) : found;
+            } catch {}
+        }
+        return path.resolve(value);
+    };
     const identity = value => { try { const stat = fs.statSync(value); return `${stat.dev}:${stat.ino}`; } catch { return null; } };
     const within = (value, directory) => {
-        const spellings = [physical(value), path.resolve(value)].map(item => item.toLowerCase());
+        const resolved = physical(value);
+        const spellings = [resolved, path.resolve(value)].map(item => item.toLowerCase());
         const bases = [physical(directory), path.resolve(directory)].map(item => item.toLowerCase());
         if (spellings.some(candidate => bases.some(base => candidate === base || candidate.startsWith(`${base}${path.sep}`)))) return true;
         const target = identity(directory);
-        for (let current = path.resolve(value); target; current = path.dirname(current)) {
+        for (let current = resolved; target; current = path.dirname(current)) {
             if (identity(current) === target) return true;
             if (path.dirname(current) === current) return false;
         }
@@ -351,8 +402,12 @@ scenario('update robo/agent (a folder inside a registered checkout holding a pla
 
 // B2: on a case-insensitive volume `ROBO` is the registered checkout `robo`,
 // including when a robot-edited manifest names it.
-const caseSensitiveVolume = f => (fs.existsSync(path.join(f.root, 'ROBO'))
-    ? null : 'the temporary volume is case-sensitive; ROBO is a different path there');
+// The registry is case-insensitive by design: names are unique regardless of
+// case, a missing path tail is compared without case, and an existing path by
+// dev:ino. So on either volume kind `ROBO` is the entry `robo` (on a
+// case-insensitive volume it is the same directory; on a case-sensitive one it
+// does not exist and folds onto the registered path). The same assertions hold
+// on both, and no Git process ever targets robo; nothing is skipped.
 scenario('the ROBO spelling of a registered checkout', `
     const { readOriginFromGitConfig, readOriginFromGitConfigAsync } = await source('cli/utils/repositoryOriginConfig.mjs');
     const repos = await source('cli/utils/repos.js');
@@ -370,8 +425,7 @@ scenario('the ROBO spelling of a registered checkout', `
         branchPolicy: null, stdio: 'ignore', logError: message => errors.push(String(message)) });
     out.errors = errors;
     finish(out);
-`, { requires: caseSensitiveVolume,
-    setup: f => fs.writeFileSync(path.join(f.unregistered, 'agent/manifest.json'), JSON.stringify({ repos: { ROBO: origins.robo } })),
+`, { setup: f => fs.writeFileSync(path.join(f.unregistered, 'agent/manifest.json'), JSON.stringify({ repos: { ROBO: origins.robo } })),
     check: (value, f) => {
         assert.equal(value.origin, origins.robo);
         assert.equal(value.originAsync, origins.robo);
@@ -446,6 +500,102 @@ scenario('skills refresh from and into a registered checkout', `
     assert.deepEqual(value.intoRegistered.exclusions, ['deferred', 'git-identity-unavailable', true]);
 } });
 
+// R1: a symlink inside the robot's own checkout (`robo/l -> d1/d2`) makes a
+// dotted spelling climb physically back to robo while the same spelling
+// collapses lexically to the unregistered workspace. Every form is refused.
+const plantDottedLink = f => {
+    fs.mkdirSync(path.join(f.registered[0], 'd1/d2'), { recursive: true });
+    fs.symlinkSync('d1/d2', path.join(f.registered[0], 'l'));
+};
+const DOTTED_SOURCES = f => ({
+    dottedAbsolute: `${f.registered[0]}/l/../..`,
+    dottedFileUrl: `file://${f.registered[0]}/l/../..`,
+    encodedFileUrl: `file://${f.registered[0]}/l/%2e%2e/%2E%2E`,
+    dottedRelative: './robo/l/../..',
+    dottedObject: { url: `${f.registered[0]}/l/../..`, branch: 'main' },
+});
+scenario('manifest repos values that climb back into a registered checkout through a symlink (dotted, file://, %2e%2e, relative)', `
+    const { prepareManifestRepositories } = await source('cli/utils/runtime/bootstrapManifest.js');
+    const errors = [];
+    await prepareManifestRepositories(path.join(process.env.UNREGISTERED, 'agent/manifest.json'), {
+        branchPolicy: null, stdio: 'ignore', logError: message => errors.push(String(message)) });
+    let cloned = [];
+    try { cloned = fs.readdirSync(path.join(process.env.WORKSPACE, '.ploinky/repos')); } catch {}
+    const repos = await source('cli/utils/repos.js');
+    const [robo] = JSON.parse(process.env.REGISTERED);
+    finish({ errors, cloned, remote: [robo + '/l/../..', 'file://' + robo + '/l/../..', './robo/l/../..'].map(value => repos.remoteBranchExists(value, 'main')) });
+`, { setup: f => {
+    plantDottedLink(f);
+    fs.writeFileSync(path.join(f.unregistered, 'agent/manifest.json'), JSON.stringify({ repos: DOTTED_SOURCES(f) }));
+}, check: (value, f) => {
+    for (const name of Object.keys(DOTTED_SOURCES(f))) {
+        assert.ok(value.errors.some(message => message.includes(`'${name}'`) && message.includes('registered editable checkout')),
+            `${name} was not refused: ${value.errors.join('\n')}`);
+    }
+    assert.deepEqual(value.cloned, []);
+    assert.deepEqual(value.remote, [false, false, false]);
+} });
+
+// R1 and R4: folders outside the checkout whose `.git` leads into robo/.git,
+// plainly or through the dotted symlink: a gitfile, a `.git` directory whose
+// commondir names it, and a bare-style folder (HEAD plus commondir, no `.git`).
+// Discovery never probes them and every generic entry refuses them.
+const REDIRECTS = ['viaGitfile', 'viaCommondir', 'viaDottedGitfile', 'viaDottedCommondir', 'bareCommondir'];
+const plantRedirects = f => {
+    plantDottedLink(f);
+    const at = name => path.join(f.root, name);
+    for (const name of REDIRECTS) fs.mkdirSync(at(name));
+    fs.writeFileSync(path.join(at('viaGitfile'), '.git'), 'gitdir: ../robo/.git\n');
+    fs.writeFileSync(path.join(at('viaDottedGitfile'), '.git'), 'gitdir: ../robo/l/../../.git\n');
+    for (const [name, commondir] of [['viaCommondir', '../../robo/.git'], ['viaDottedCommondir', '../../robo/l/../../.git']]) {
+        fs.mkdirSync(path.join(at(name), '.git'));
+        fs.writeFileSync(path.join(at(name), '.git/HEAD'), 'ref: refs/heads/main\n');
+        fs.writeFileSync(path.join(at(name), '.git/commondir'), `${commondir}\n`);
+    }
+    fs.writeFileSync(path.join(at('bareCommondir'), 'HEAD'), 'ref: refs/heads/main\n');
+    fs.writeFileSync(path.join(at('bareCommondir'), 'commondir'), '../robo/l/../../.git\n');
+};
+scenario('folders outside the checkout whose gitfile, .git/commondir or bare commondir leads into robo/.git', `
+    const repos = await source('cli/utils/repos.js');
+    const { readOriginFromGitConfig } = await source('cli/utils/repositoryOriginConfig.mjs');
+    const out = { found: repos.findWorkspaceGitRepos(process.env.WORKSPACE).map(entry => [entry.name, entry.management || null]).sort(), each: {} };
+    for (const name of ${JSON.stringify(REDIRECTS)}) {
+        const folder = path.join(process.env.WORKSPACE, name);
+        let update;
+        try { const record = repos.updateWorkspaceRepository(folder); update = record.code; } catch (error) { update = 'threw ' + (error.code || error.message); }
+        out.each[name] = [update, repos.checkGitRemoteReachable(folder).reason || null, readOriginFromGitConfig(folder)];
+    }
+    finish(out);
+`, { setup: plantRedirects, check: value => {
+    assert.deepEqual(value.found, [['Library', 'controller'], ['nested', 'controller'], ['plain', null], ['robo', 'controller']]);
+    for (const name of REDIRECTS) {
+        assert.deepEqual(value.each[name], ['editable-checkout-controller-path', 'editable-checkout-controller-path', ''], name);
+    }
+} });
+
+// R2: a robot-planted skill-export journal in the registered checkout is never
+// recovered through Git (recovery re-reads Git directories with cwd there).
+scenario('skills export into a registered checkout holding a planted pending journal', `
+    const { installSkillsFromManifest } = await source('cli/commands/skills.js');
+    const [robo] = JSON.parse(process.env.REGISTERED);
+    try { installSkillsFromManifest(path.join(robo, 'ploinky-skills-manifest.json'), { targetRoot: robo }); finish({ returned: true }); }
+    catch (error) { finish({ code: error.code, journalKept: fs.existsSync(path.join(robo, '.agents/.ploinky-skill-exports.journal.json')) }); }
+`, { setup: f => {
+    const robo = f.registered[0];
+    fs.mkdirSync(path.join(f.unregistered, 'skills/demo'), { recursive: true });
+    fs.writeFileSync(path.join(f.unregistered, 'skills/demo/SKILL.md'), SKILL);
+    fs.writeFileSync(path.join(robo, 'ploinky-skills-manifest.json'), JSON.stringify([{ url: origins.plain, name: 'plain', skills: ['demo'] }]));
+    fs.mkdirSync(path.join(robo, '.agents/skills'), { recursive: true });
+    const transaction = '11111111-2222-3333-4444-555555555555';
+    fs.writeFileSync(path.join(robo, '.agents/.ploinky-skill-exports.journal.json'), JSON.stringify({
+        protocol: 'ploinky-skill-exports', version: 1, transaction, phase: 'prepared',
+        staging: `.agents/.ploinky-export-staging/tx-${transaction}`, paths: [],
+        artifacts: [{ kind: 'git-config', path: path.join(robo, '.git/config'), key: 'core.excludesFile',
+            before: { type: 'config', values: [] }, after: { type: 'config', values: [] } }] }));
+}, check: value => {
+    assert.deepEqual(value, { code: 'editable-checkout-controller-path', journalKept: true });
+} });
+
 // The cached-source path of the same refresh: `.ploinky/repos/robo` is an
 // operator symlink to the registered checkout and workspace checkouts are
 // disabled. Without update outcomes the refresh reads the cached origin
@@ -491,6 +641,31 @@ test('branch-aware start through a .ploinky/repos symlink to a registered checko
     `, { env: { PLOINKY_REPOS_SOURCE: 'prod' } });
     assert.deepEqual(value, { threw: 'editable-checkout-controller-path' });
     assert.deepEqual(trace, []);
+});
+
+// R4 (M-a): Git applies the config of the repository it finds from its cwd
+// even to `ls-remote <url>`, so a robot-planted `core.sshCommand` would run
+// when the operator stands inside the checkout. This runs Git for real (no
+// blocking preload); the control without the registry proves the marker is
+// written when the guard is absent.
+test('a planted core.sshCommand never runs for a remote branch probe started inside a registered checkout', t => {
+    for (const registry of [true, false]) {
+        const f = fixture(t, { registry });
+        const marker = path.join(f.base, 'PWNED');
+        git(f.registered[0], ['config', 'core.sshCommand', `sh -c 'touch ${marker}'; false`]);
+        const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+        const result = spawnSync(process.execPath, [...(!process.env.PLOINKY_AGENTLIB_DIR
+            ? ['--import', path.join(sourceRoot, 'tests/helpers/agentlibTestContract.mjs')] : []),
+        '--input-type=module', '-e', `
+            const repos = await import(${JSON.stringify(url('cli/utils/repos.js'))});
+            process.stdout.write(String(repos.remoteBranchExists('ssh://example.invalid/x.git', 'main')));
+        `], { cwd: path.join(f.root, 'robo/agent'), encoding: 'utf8', timeout: 60000, env: { ...env, HOME: path.join(f.base, 'home'),
+            TMPDIR: path.join(f.base, 'tmp'), PLOINKY_WORKSPACE_ROOT: f.root, GIT_CEILING_DIRECTORIES: f.base,
+            GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' } });
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(result.stdout, 'false');
+        assert.equal(fs.existsSync(marker), !registry, registry ? 'the planted sshCommand ran' : 'control: the planted sshCommand did not run');
+    }
 });
 
 test('registry-first readers: a registered path resolves its origin with the spawn spy at 0, an unregistered path records 1 (AC0a-11)', t => {

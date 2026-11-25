@@ -89,6 +89,8 @@ const DEFAULT_WAIT_MS = 2_000;
 const MAX_WAIT_MS = 60_000;
 const DEFAULT_POLL_MS = 25;
 
+export const CONTROLLER_CHECKOUT_CODE = 'editable-checkout-controller-path';
+
 export function skillExportError(code, message, extra = {}) {
     return Object.assign(new Error(message), { code, ...extra });
 }
@@ -496,6 +498,9 @@ export function withSkillExportLocks(folders, callback, options = {}) {
     const discovered = new Set(options.exclusions?.commonDir ? targets.map(target => options.exclusions.commonDir(target)).filter(Boolean) : []);
     for (const target of targets) {
         if (options.exclusions?.hostBoundary) continue;
+        // A journal inside a controller-owned checkout is never trusted to
+        // name a Git directory to lock.
+        if (options.controllerCheckout?.(target)) continue;
         const pending = peekJournalCommonDir(target);
         if (pending) discovered.add(pending);
     }
@@ -535,6 +540,15 @@ export function withSkillExportLocks(folders, callback, options = {}) {
             handle.assertSafeTarget();
             if (options.exclusions?.hostBoundary && exists(journalPath(handle))) {
                 throw skillExportError('SKILL_EXPORT_RECOVERY_REQUIRED', 'A pending skill export appeared before host exclusions refresh; confined recovery is required.');
+            }
+            // Recovery re-reads Git directories with Git (cwd in the folder).
+            // In a registered editable checkout (the caller injects the
+            // predicate; this module imports only built-ins) the journal is
+            // preserved and refused before any Git process.
+            if (exists(journalPath(handle)) && options.controllerCheckout?.(handle.root)) {
+                throw skillExportError(CONTROLLER_CHECKOUT_CODE,
+                    `A pending skill export in ${handle.root} is inside a registered editable checkout; it is preserved and not recovered through Git.`,
+                    { outcome: 'recovery-required', journal: journalPath(handle) });
             }
             handle.recovery = recoverSkillExportTransaction(handle, options);
         }
@@ -1661,7 +1675,7 @@ export function publishSkillExports(handle, spec) {
 }
 
 /** Single-folder entry point: lock, recover, publish and release one folder. */
-export function syncManagedSkillExports({ folder, owner, sources, beforeMove = null, afterMove = null, linker, manifest, claude, gitignore, exclusions, config, policy, removeNames, retain, consumer, authority, executor, hooks = {}, lock: lockOptions = {} }) {
+export function syncManagedSkillExports({ folder, owner, sources, beforeMove = null, afterMove = null, linker, manifest, claude, gitignore, exclusions, config, policy, removeNames, retain, consumer, authority, executor, hooks = {}, lock: lockOptions = {}, controllerCheckout = null }) {
     if (!owner || (policy !== 'remove' && !Array.isArray(sources))) throw new Error('Skill exports require an owner and sources array');
     if (policy !== 'remove') normalizeSources(sources);
     const lock = { ...lockOptions, authority: lockOptions.authority ?? authority ?? null, executor: lockOptions.executor ?? executor ?? null };
@@ -1675,13 +1689,13 @@ export function syncManagedSkillExports({ folder, owner, sources, beforeMove = n
             if (handle.recovery.status === 'quarantined') result.diagnostics.push({ name: handle.recovery.transaction, reason: 'transaction-quarantined' });
         }
         return result;
-    }, { ...lock, exclusions });
+    }, { ...lock, exclusions, controllerCheckout });
 }
 
 /** Republish only the local exclusions derived from verified owned output,
  * under the folder's locks: no skill publication and no source access. Used
  * by the host after a container run deferred them. */
-export function refreshSkillExportExclusions(folder, { exclusions, authority = null, lock = {}, stagingRoot = null } = {}) {
+export function refreshSkillExportExclusions(folder, { exclusions, authority = null, lock = {}, stagingRoot = null, controllerCheckout = null } = {}) {
     if (!exclusions) throw new Error('refreshSkillExportExclusions requires an exclusions planner');
     let roots;
     try { roots = exportRoots(folder, { create: false }); } catch (error) { if (error.code === 'ENOENT') roots = null; else throw error; }
@@ -1689,7 +1703,7 @@ export function refreshSkillExportExclusions(folder, { exclusions, authority = n
     return withSkillExportLocks([roots.root], ([handle]) => {
         const result = publishSkillExports(handle, { owner: 'exclusions', policy: 'exclusions-only', exclusions, lock });
         return { folder: handle.root, exclusions: result.exclusions, transaction: result.transaction, recovery: handle.recovery };
-    }, { ...lock, exclusions, authority: lock.authority ?? authority, create: false, stagingRoot });
+    }, { ...lock, exclusions, authority: lock.authority ?? authority, create: false, stagingRoot, controllerCheckout });
 }
 
 /** Read-only state for UIs: pending or quarantined transactions and the lock. */

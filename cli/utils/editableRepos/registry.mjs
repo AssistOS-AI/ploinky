@@ -119,26 +119,46 @@ function ancestors(value) {
 const within = (value, base) => value === base || value.startsWith(`${base}${path.sep}`);
 
 /**
+ * The path the OS, and so Git, opens for `value` relative to `base`, without
+ * lexical normalisation first: a `..` after a symlink climbs from the
+ * symlink's target, never from the spelling. The deepest existing prefix of
+ * the raw spelling is resolved by realpath; a missing remainder is appended
+ * (lexically, which only ever moves it closer to that real prefix).
+ */
+export function physicalPath(value, base = process.cwd()) {
+    const raw = String(value);
+    const parts = (path.isAbsolute(raw) ? raw : `${base}${path.sep}${raw}`).split(path.sep);
+    for (let count = parts.length; count > 0; count--) {
+        let real = null;
+        try { real = fs.realpathSync.native(parts.slice(0, count).join(path.sep) || path.sep); }
+        catch (error) { if (!['ENOENT', 'ENOTDIR', 'ELOOP', 'EACCES', 'ENAMETOOLONG'].includes(error.code)) throw error; }
+        if (real) {
+            const tail = parts.slice(count).filter(Boolean).join(path.sep);
+            return { real, tail, full: tail ? path.resolve(real, tail) : real };
+        }
+    }
+    return { real: path.sep, tail: raw, full: path.resolve(path.sep, raw) };
+}
+
+/**
  * The registered checkout that is `directory` or contains it, as
  * `{ entry, exact }`, or null. Matching uses, in turn: the lexical path (which
  * still protects a registered path while it is absent or replaced), the
- * dev:ino of every lexical and physical ancestor (symlinked, bind-mounted and
- * differently cased spellings), and a case-insensitive comparison of the
- * physical spelling for a tail that does not exist yet. One registry read per
- * call; `entries` lets a single discovery pass reuse the snapshot it read.
+ * dev:ino of every lexical ancestor and of every ancestor of the physical
+ * path (symlinked, dotted, bind-mounted and differently cased spellings), and
+ * a case-insensitive comparison of the physical spelling for a tail that does
+ * not exist yet. One registry read per call; `entries` lets a single
+ * discovery pass reuse the snapshot it read.
  */
 export function findRegisteredCheckout(directory, { entries = null, ...options } = {}) {
     const list = entries || readEditableRegistry(options);
     if (!list.length) return null;
     const candidate = path.resolve(directory);
-    let existing = candidate;
-    while (!nativePhysical(existing)) existing = path.dirname(existing);
-    const real = nativePhysical(existing);
-    const tail = path.relative(existing, candidate);
+    const { real, tail } = physicalPath(directory);
     const projected = (tail ? path.join(real, tail) : real).toLowerCase();
-    const chains = [ancestors(candidate), ancestors(real)].map(chain => chain.map((value, index) => ({
+    const chains = [[candidate, false], [real, Boolean(tail)]].map(([start, missing]) => ancestors(start).map((value, index) => ({
         identity: fileIdentity(value),
-        exact: index === 0 && !tail,
+        exact: index === 0 && !missing,
     })));
     const matches = new Map();
     for (const entry of list) {
@@ -169,48 +189,54 @@ export function registeredCheckoutContaining(directory, options = {}) {
     return findRegisteredCheckout(directory, options)?.entry || null;
 }
 
-// The repositories a `.git` entry in `directory` names, and whether Git's
-// upward discovery stops there (any gitfile or symlink, or a directory with
-// HEAD; a bare `.git/info` directory is passed over, as Git does).
+function readPointer(file) {
+    try { return fs.readFileSync(file, 'utf8').slice(0, 4096); }
+    catch (error) { if (['ENOENT', 'ENOTDIR', 'EISDIR', 'EACCES'].includes(error.code)) return null; throw error; }
+}
+
+// The repositories Git would open from `directory` at this discovery level,
+// and whether its upward discovery stops there. A `.git` entry (directory,
+// symlink or gitfile) is followed to its git directory and that directory's
+// `commondir`; without one, the directory itself may be a git directory whose
+// `commondir` names the repository. Every pointer is resolved physically.
 function gitEntry(directory) {
     const dotGit = path.join(directory, '.git');
     let stat;
     // An ancestor this process cannot read is one Git cannot use either.
     try { stat = fs.lstatSync(dotGit, { throwIfNoEntry: false }); }
     catch (error) { if (['ENOTDIR', 'EACCES', 'EPERM'].includes(error.code)) return { targets: [], stop: false }; throw error; }
-    if (!stat) return { targets: [], stop: false };
-    const targets = [dotGit];
-    let gitDir = dotGit;
-    if (stat.isFile()) {
-        // A gitfile names the repository Git will actually open.
-        const match = /^gitdir:\s*(.+?)\s*$/mu.exec(fs.readFileSync(dotGit, 'utf8').slice(0, 4096));
-        if (!match) return { targets, stop: true };
-        gitDir = path.resolve(directory, match[1]);
-        targets.push(gitDir);
+    const targets = [];
+    let gitDir = directory;
+    if (stat) {
+        targets.push(dotGit);
+        gitDir = dotGit;
+        if (stat.isFile()) {
+            const match = /^gitdir:\s*(.+?)\s*$/mu.exec(readPointer(dotGit) || '');
+            if (!match) return { targets, stop: true };
+            gitDir = physicalPath(match[1], directory).full;
+            targets.push(gitDir);
+        }
     }
-    try { targets.push(path.resolve(gitDir, fs.readFileSync(path.join(gitDir, 'commondir'), 'utf8').slice(0, 4096).trim())); }
-    catch (error) { if (!['ENOENT', 'ENOTDIR', 'EISDIR', 'EACCES'].includes(error.code)) throw error; }
-    const stop = !stat.isDirectory() || Boolean(fs.lstatSync(path.join(dotGit, 'HEAD'), { throwIfNoEntry: false }));
-    return { targets, stop };
+    const commondir = readPointer(path.join(gitDir, 'commondir'));
+    if (commondir !== null && commondir.trim()) targets.push(physicalPath(commondir.trim(), gitDir).full);
+    const hasHead = Boolean(fs.lstatSync(path.join(gitDir, 'HEAD'), { throwIfNoEntry: false }));
+    if (!stat) return { targets, stop: hasHead && (commondir !== null || Boolean(fs.lstatSync(path.join(directory, 'objects'), { throwIfNoEntry: false }))) };
+    return { targets, stop: !stat.isDirectory() || hasHead };
 }
 
 /**
  * The registered checkout whose repository a Git process started in
  * `directory` (as `-C`, cwd or a clone source) would use, or null. Besides the
- * directory itself, the first `.git` entry on its lexical and on its physical
- * ancestor chain is followed (symlink, gitfile, commondir), as Git discovery
- * would.
+ * directory itself, discovery is followed up its lexical and its physical
+ * ancestor chain to the first level where Git would stop (see gitEntry).
  */
 export function registeredRepositoryFor(directory, options = {}) {
     const entries = options.entries || readEditableRegistry(options);
     if (!entries.length) return null;
     const scoped = { ...options, entries };
-    const candidate = path.resolve(directory);
-    const direct = registeredCheckoutContaining(candidate, scoped);
+    const direct = registeredCheckoutContaining(directory, scoped);
     if (direct) return direct;
-    let existing = candidate;
-    while (!nativePhysical(existing)) existing = path.dirname(existing);
-    for (const chain of [ancestors(candidate), ancestors(nativePhysical(existing))]) {
+    for (const chain of [ancestors(path.resolve(directory)), ancestors(physicalPath(directory).real)]) {
         for (const ancestor of chain) {
             const { targets, stop } = gitEntry(ancestor);
             for (const target of targets) {
@@ -227,8 +253,10 @@ export function registeredRepositoryFor(directory, options = {}) {
  * The local path Git would open for a repository URL argument, or null when
  * the value is a remote transport. Git treats as a local path, relative to
  * its cwd, anything that is neither `scheme://` nor a scp-like `host:path`
- * missing on disk, and decodes `file://` URLs ignoring the host. An
- * undecodable file URL gives `invalid`, which callers refuse.
+ * missing on disk, and takes a `file://` URL's path (after any host) with
+ * percent-decoding. The path is resolved physically from the raw spelling, so
+ * `..` and `%2e%2e` segments climb as the OS climbs. An undecodable or
+ * hostless-pathless file URL gives `invalid`, which callers refuse.
  */
 export function localRepositorySource(value, { cwd = process.cwd() } = {}) {
     const raw = String(value || '').trim();
@@ -236,12 +264,15 @@ export function localRepositorySource(value, { cwd = process.cwd() } = {}) {
     const scheme = /^([A-Za-z][A-Za-z0-9+.-]*):\/\//u.exec(raw);
     if (scheme) {
         if (scheme[1].toLowerCase() !== 'file') return null;
-        try { return path.resolve(decodeURIComponent(new URL(raw).pathname)); }
+        const rest = raw.slice(scheme[0].length);
+        const slash = rest.indexOf('/');
+        if (slash === -1) return 'invalid';
+        try { return physicalPath(decodeURIComponent(rest.slice(slash)), path.sep).full; }
         catch { return 'invalid'; }
     }
     const colon = raw.indexOf(':');
     const slash = raw.indexOf('/');
-    const local = path.resolve(cwd, raw);
+    const local = physicalPath(raw, cwd).full;
     // `git clone host:path` still opens an existing local `host:path` first.
     if (colon > 0 && (slash === -1 || colon < slash) && !fs.lstatSync(local, { throwIfNoEntry: false })) return null;
     return local;
@@ -262,9 +293,12 @@ export function assertNotRegisteredSource(value, { cwd = process.cwd(), label = 
     };
     if (local === 'invalid') throw refuse();
     const entries = readEditableRegistry(options);
-    // Git also tries `<path>.git` and `<path>/.git` for a local source.
-    for (const candidate of [local, `${local}.git`]) {
-        if (registeredRepositoryFor(candidate, { ...options, entries })) throw refuse();
+    // Git also tries the raw spelling with `.git` appended, and `<path>/.git`
+    // (followed by registeredRepositoryFor).
+    const suffixed = localRepositorySource(`${String(value).trim()}.git`, { cwd });
+    for (const candidate of [local, suffixed, `${local}.git`]) {
+        if (candidate === 'invalid') throw refuse();
+        if (candidate && registeredRepositoryFor(candidate, { ...options, entries })) throw refuse();
     }
 }
 

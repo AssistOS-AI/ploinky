@@ -30,7 +30,7 @@ import {
 } from '../../../../agentlib/contract.mjs';
 import { boxMcpSdkStampSection, needsNpmInstall, withoutBoxMcpSdk } from '../../../../ploinky-box/agent-dependencies/mcp-sdk.mjs';
 import { dependencyStoreError, canonicalDigest, canonicalValue, sha256Hex } from './canonical.mjs';
-import { collectGitInputs, desiredPinsFor, PIN_SECTIONS } from './gitPins.mjs';
+import { assertGitInputsAllowed, collectGitInputs, desiredPinsFor, PIN_SECTIONS } from './gitPins.mjs';
 import { parseGitDependencySpec, rewriteSpecToCommit } from './gitSpec.mjs';
 import { containerNpmPolicy } from './npmPolicy.mjs';
 
@@ -338,6 +338,7 @@ function finishPlan(kind, contract, effectiveManifest, installManifest, git, pro
 export function buildSeedInstallPlan({ provider, globalPackage, sdkBundle = null, agentLibSelection, pinState = {} }) {
     const effective = canonicalValue(filterProviders(globalPackage, sdkBundle, 'globalDeps/package.json'));
     const binding = { scope: 'global' };
+    assertGitInputsAllowed(effective);
     const git = collectGitInputs(effective, binding);
     const pins = desiredPinsFor(pinState, git.entries);
     const contract = canonicalValue({
@@ -403,6 +404,7 @@ export function buildAgentInstallPlan({
         sha256: agentPackage?.sha256 || null,
     };
     const binding = { scope: 'registration', registration: registrationId, packageSource: packageSource.relativePath };
+    assertGitInputsAllowed(effective);
     const git = collectGitInputs(effective, binding);
     const pins = desiredPinsFor(pinState, git.entries);
     const contract = canonicalValue({

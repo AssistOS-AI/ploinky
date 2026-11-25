@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 
 import {
     lsRemoteQuery,
@@ -224,4 +226,50 @@ test('dependency store git: pin state commits atomically with compare-and-replac
     fs.writeFileSync(file, '{broken');
     assert.throws(() => readPinState(file), { code: 'PLOINKY_DEPS_PIN_STATE_CORRUPT' });
     assert.deepEqual(fs.readdirSync(path.dirname(file)).filter((name) => name.endsWith('.tmp')), []);
+});
+
+// A git+file dependency on a registered editable checkout is refused when the
+// install is planned, with a named error, so neither a pin lookup nor npm ever
+// receives the original spec (npm would hand its URL to Git itself). Each run
+// is a child process because the workspace root is fixed when config.js loads.
+test('install planning refuses a Git dependency that names a registered editable checkout', (t) => {
+    const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pins-registered-')));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const ws = path.join(base, 'ws');
+    const robo = path.join(ws, 'robo');
+    fs.mkdirSync(path.join(ws, '.ploinky/data'), { recursive: true });
+    fs.mkdirSync(path.join(robo, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(robo, 'd1/d2'), { recursive: true });
+    fs.symlinkSync('d1/d2', path.join(robo, 'l'));
+    fs.mkdirSync(path.join(ws, 'other/.git'), { recursive: true });
+    fs.writeFileSync(path.join(ws, '.ploinky/data/editable-repos.json'), JSON.stringify({ version: 1, entries: [{
+        name: 'robo', path: 'robo', origin: 'https://github.com/example/robo.git', branch: 'main',
+        management: 'controller', robotEditable: true, state: 'active' }] }));
+    const storeUrl = file => new URL(`../../cli/utils/dependencies/store/${file}`, import.meta.url).href;
+    const script = `
+        const pins = await import(${JSON.stringify(storeUrl('gitPins.mjs'))});
+        const plans = await import(${JSON.stringify(storeUrl('installContract.mjs'))});
+        const robo = ${JSON.stringify(robo)};
+        const out = {};
+        const specs = { file: 'git+file://' + robo + '#main', dotted: 'git+file://' + robo + '/l/../..#main',
+            noSlashes: 'git+file:' + robo + '#main', unsupportedHost: 'git+file://elsewhere' + robo,
+            other: 'git+file://' + ${JSON.stringify(path.join(ws, 'other'))} + '#main', https: 'git+https://github.com/example/x.git#main' };
+        for (const [key, spec] of Object.entries(specs)) {
+            try { pins.assertGitInputsAllowed({ dependencies: { dep: spec } }); out[key] = 'allowed'; }
+            catch (error) { out[key] = error.code; }
+        }
+        const manifest = { dependencies: { dep: specs.dotted } };
+        try { plans.buildSeedInstallPlan({ provider: {}, globalPackage: manifest, agentLibSelection: {} }); out.seed = 'planned'; }
+        catch (error) { out.seed = error.code; }
+        try { plans.buildAgentInstallPlan({ provider: {}, globalPackage: {}, registration: 'r1', agentLibSelection: {},
+            agentPackage: { selection: 'root', relativePath: 'package.json', sha256: null, manifest } }); out.agent = 'planned'; }
+        catch (error) { out.agent = error.code; }
+        process.stdout.write(JSON.stringify(out));
+    `;
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+        cwd: ws, encoding: 'utf8', env: { ...process.env, PLOINKY_WORKSPACE_ROOT: ws, HOME: path.join(base, 'home') } });
+    assert.equal(result.status, 0, result.stderr);
+    const refused = 'PLOINKY_DEPS_GIT_SOURCE_REGISTERED';
+    assert.deepEqual(JSON.parse(result.stdout), { file: refused, dotted: refused, noSlashes: refused, unsupportedHost: refused,
+        other: 'allowed', https: 'allowed', seed: refused, agent: refused });
 });
