@@ -1,7 +1,7 @@
 import path from 'path';
 import { SECRETS_FILE } from '../config.js';
 import { readSecretsFile } from './encryptedSecretsFile.js';
-import { findEnvFile, loadEnvFile } from './masterKey.js';
+import { findEnvFile, loadEnvFile, resolveGeneratedMasterKeyRoot } from './masterKey.js';
 import { debugLog } from '../utils.js';
 import { REPOS_SOURCE_ENV } from '../reposSource.mjs';
 
@@ -198,7 +198,14 @@ export function formatMissingSecretsError(missingSecrets, profileName) {
     lines.push('To provide secrets, either:');
     lines.push('  1. Set environment variables before running ploinky');
     lines.push('  2. Store them with `ploinky var <NAME> <value>`');
-    const envFilePath = findEnvFile() || path.join(process.cwd(), '.env');
+    // A .env inside a registered checkout is ignored, so the fallback names the
+    // workspace root, not the current directory, which may be inside one.
+    let envFilePath = findEnvFile();
+    if (!envFilePath) {
+        let root = process.cwd();
+        try { root = resolveGeneratedMasterKeyRoot(); } catch (_) { /* keep the current directory */ }
+        envFilePath = path.join(root, '.env');
+    }
     lines.push(`  3. Add them to ${envFilePath}`);
     lines.push('');
     lines.push('Example:');

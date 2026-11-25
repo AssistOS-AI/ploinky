@@ -102,7 +102,7 @@ function skippedEnvReason(directory, state, startDir) {
     }
     if (!state.registry.paths) return null;
     const checkout = registeredCheckoutContaining(directory, state.registry.paths);
-    return checkout ? `it lies inside the registered editable checkout ${checkout} of the workspace ${state.root}` : null;
+    return checkout ? `it lies inside the registered editable checkout ${checkout} of the workspace ${state.root}, where robots can write` : null;
 }
 
 function findEnvFile(startDir = process.cwd()) {
@@ -116,7 +116,7 @@ function findEnvFile(startDir = process.cwd()) {
             if (!reason) return candidate;
             if (!skippedEnvFileWarnings.has(candidate)) {
                 skippedEnvFileWarnings.add(candidate);
-                console.error(`[ploinky] Ignoring ${candidate}: ${reason}, and robots can write there. Searching further up for a .env.`);
+                console.error(`[ploinky] Ignoring ${candidate}: ${reason}. Searching further up for a .env.`);
             }
         }
         if (current === root) {
@@ -551,6 +551,7 @@ export {
     MASTER_KEY_VAR,
     parseKeyValueFile,
     parseKeyValueText,
+    resolveGeneratedMasterKeyRoot,
     resolveMasterKey,
     resolveMasterKeySeed,
     sanitizeManagedMasterKeyEnvironment,

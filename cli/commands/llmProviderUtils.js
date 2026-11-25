@@ -4,6 +4,7 @@ import { fileURLToPath } from 'url';
 import { debugLog } from '../utils/utils.js';
 import { resolveAgentLibPath } from '../../agentlib/runtime.mjs';
 import { REPOS_SOURCE_ENV } from '../utils/reposSource.mjs';
+import { MASTER_KEY_VAR, findEnvFile } from '../utils/security/masterKey.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -22,7 +23,18 @@ function resolveLlmConfigPath() {
 }
 
 function findEnvFileUpwards(startDir = process.cwd(), filename = DEFAULT_ENV_FILENAME) {
-    let current = startDir ? path.resolve(startDir) : process.cwd();
+    const start = startDir ? path.resolve(startDir) : process.cwd();
+    if (filename === DEFAULT_ENV_FILENAME) {
+        // The workspace walk skips a `.env` inside a registered editable
+        // checkout, which robots can write (see masterKey.js `findEnvFile`).
+        try {
+            return findEnvFile(start);
+        } catch (error) {
+            debugLog('findEnvFileUpwards: workspace refused', error?.message || error);
+            return null;
+        }
+    }
+    let current = start;
     const { root } = path.parse(current);
 
     while (true) { // eslint-disable-line no-constant-condition
@@ -49,8 +61,11 @@ function resolveEnvFilePath(envPathOrDir) {
                 if (stats.isDirectory()) {
                     const candidate = path.join(resolved, DEFAULT_ENV_FILENAME);
                     if (fs.existsSync(candidate)) {
-                        return candidate;
+                        // Guarded: a skipped `.env` yields the next one up.
+                        return findEnvFileUpwards(resolved, DEFAULT_ENV_FILENAME);
                     }
+                } else if (path.basename(resolved) === DEFAULT_ENV_FILENAME) {
+                    return findEnvFileUpwards(path.dirname(resolved), DEFAULT_ENV_FILENAME);
                 } else {
                     return resolved;
                 }
@@ -140,6 +155,9 @@ function populateProcessEnvFromEnvFile(envPath) {
     Object.entries(envVars).forEach(([keyName, fileValue]) => {
         // The workspace .env is agent-writable; it never selects the repository source.
         if (keyName === REPOS_SOURCE_ENV) return;
+        // Nor does it supply the master key: resolveMasterKeySeed reads the
+        // trusted walked-up .env itself, and a copy here would override it.
+        if (keyName === MASTER_KEY_VAR) return;
         if (typeof fileValue === 'string' && fileValue.trim().length > 0) {
             if (!process.env[keyName] || !process.env[keyName].trim().length) {
                 //console.log(`Set var: ${keyName}=${fileValue}`)
