@@ -25,7 +25,13 @@ LIBC.inotify_init1.argtypes = [ctypes.c_int]
 LIBC.inotify_init1.restype = ctypes.c_int
 LIBC.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
 LIBC.inotify_add_watch.restype = ctypes.c_int
+LIBC.linkat.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+LIBC.linkat.restype = ctypes.c_int
 HAVE_RENAMEAT2 = hasattr(LIBC, 'renameat2')
+HAVE_STATX = hasattr(LIBC, 'statx')
+if HAVE_STATX:
+    LIBC.statx.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_uint, ctypes.c_void_p]
+    LIBC.statx.restype = ctypes.c_int
 if HAVE_RENAMEAT2:
     LIBC.renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
     LIBC.renameat2.restype = ctypes.c_int
@@ -35,6 +41,9 @@ IN_DELETE_SELF, IN_MOVE_SELF, IN_UNMOUNT, IN_Q_OVERFLOW, IN_IGNORED = 0x400, 0x8
 IN_MASK_ADD = 0x20000000
 NAMED = ((IN_CREATE, 'create'), (IN_DELETE, 'delete'), (IN_MOVED_FROM, 'moved_from'), (IN_MOVED_TO, 'moved_to'))
 RENAME_NOREPLACE = 1
+AT_FDCWD, AT_SYMLINK_FOLLOW = -100, 0x400
+AT_SYMLINK_NOFOLLOW, AT_EMPTY_PATH = 0x100, 0x1000
+STATX_INO, STATX_BTIME = 0x100, 0x800
 SYS_OPENAT2 = 437
 RESOLVE_FLAGS = 0x08 | 0x04 | 0x02  # RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS
 O_PATH = getattr(os, 'O_PATH', 0o10000000)
@@ -84,9 +93,35 @@ def path_parts(value):
     return parts
 
 
+def statx_id(dirfd, name):
+    """(dev, ino, birth time in ns or None) of `name` in `dirfd`, or of `dirfd` itself; never follows a symlink.
+
+    The birth time distinguishes an inode number the filesystem reused after the original entry was deleted.
+    """
+    if not HAVE_STATX:
+        info = os.stat(name, dir_fd=dirfd, follow_symlinks=False) if name else os.fstat(dirfd)
+        return info.st_dev, info.st_ino, None
+    buffer = ctypes.create_string_buffer(256)
+    flags = AT_SYMLINK_NOFOLLOW | (0 if name else AT_EMPTY_PATH)
+    if LIBC.statx(dirfd, name, flags, STATX_INO | STATX_BTIME, buffer):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+    mask, = struct.unpack_from('I', buffer, 0)
+    ino, = struct.unpack_from('Q', buffer, 32)
+    seconds, nanos = struct.unpack_from('qI', buffer, 80)
+    major, minor = struct.unpack_from('II', buffer, 136)
+    return os.makedev(major, minor), ino, (seconds * 1000000000 + nanos) if mask & STATX_BTIME else None
+
+
 def identity(fd):
-    info = os.fstat(fd)
-    return info.st_dev, info.st_ino
+    return statx_id(fd, b'')
+
+
+def stat_id(parent, name):
+    try:
+        return statx_id(parent, name)
+    except FileNotFoundError:
+        return None
 
 
 def mount_id(fd):
@@ -128,6 +163,13 @@ def symlink_refusal(parent, name, code):
     if code == errno.ELOOP or (info is not None and stat.S_ISLNK(info.st_mode)):
         return Refusal('symlink_in_path', code)
     return None
+
+
+def link_fd(fd, dstfd, name):
+    """Hard-link exactly the inode behind `fd`; no name lookup in the source directory is involved."""
+    if LIBC.linkat(AT_FDCWD, b'/proc/self/fd/%d' % fd, dstfd, name, AT_SYMLINK_FOLLOW):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
 
 
 def open_beneath(parent, name):
@@ -188,10 +230,12 @@ def read_entry(parent, name):
         return {'type': 'absent'}
     if stat.S_ISLNK(info.st_mode):
         target = os.readlink(name, dir_fd=parent)
+        ident = stat_id(parent, name)
         after = lstat_at(parent, name)
-        if after is None or (info.st_ino, info.st_ctime_ns) != (after.st_ino, after.st_ctime_ns):
+        if after is None or ident is None or (info.st_ino, info.st_ctime_ns) != (after.st_ino, after.st_ctime_ns) \
+                or ident[1] != info.st_ino:
             raise Refusal('content_changed')
-        return {'type': 'symlink', 'data': b64(target), 'dev': info.st_dev, 'ino': info.st_ino}
+        return {'type': 'symlink', 'data': b64(target), 'dev': info.st_dev, 'ino': info.st_ino, 'btime': ident[2]}
     if stat.S_ISDIR(info.st_mode):
         return {'type': 'directory', 'dev': info.st_dev, 'ino': info.st_ino}
     if not stat.S_ISREG(info.st_mode):
@@ -214,7 +258,8 @@ def read_entry(parent, name):
         if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
             raise Refusal('content_changed')
         return {'type': 'file', 'data': b64(b''.join(chunks)), 'mode': 0o755 if after.st_mode & 0o111 else 0o644,
-                'actualMode': stat.S_IMODE(after.st_mode), 'dev': after.st_dev, 'ino': after.st_ino}
+                'actualMode': stat.S_IMODE(after.st_mode), 'dev': after.st_dev, 'ino': after.st_ino,
+                'btime': identity(fd)[2]}
     finally:
         os.close(fd)
 
@@ -232,8 +277,12 @@ def content_equal(actual, expected):
     return True
 
 
-def same_identity(info, ident):
-    return info is not None and ident is not None and (info.st_dev, info.st_ino) == tuple(ident)
+def same_identity(found, ident):
+    """Compare (dev, ino, birth time) triples. Without a birth time no identity is ever proven equal."""
+    if found is None or ident is None:
+        return False
+    found, ident = tuple(found), tuple(ident)
+    return len(found) == 3 and found == ident and found[2] is not None
 
 
 class Monitor:
@@ -362,7 +411,6 @@ class Change:
             raise Refusal('invalid_writer_request')
         self.temp = b'.ploinky-tmp-%s-%d' % (op, index)
         self.old = (b'.ploinky-bak-%s-%d' if self.after['type'] != 'absent' else b'.ploinky-tra-%s-%d') % (op, index)
-        self.restore = b'.ploinky-rst-%s-%d' % (op, index)
         self.parent = None
         self.chain = []
         self.missing = []
@@ -370,7 +418,9 @@ class Change:
         self.created_dirs = []
         self.created_fd = None
         self.created_id = None
-        self.temp_unproven = False
+        # Identities journaled before the entry got a live name: our temp entries, and restored copies.
+        self.created_ids = set()
+        self.restore_ids = set()
         self.displaced = False
         self.displaced_entry = None
         self.restored = False
@@ -442,7 +492,11 @@ def parse_changes(request, op_name):
 
 
 class Session:
-    """Descriptors, monitor and journal shared by one apply or recover run."""
+    """Descriptors, monitor and journal shared by one apply or recover run.
+
+    Store rule: only entries this process created in the store, or the original identified by an open descriptor
+    (hard-linked through that descriptor), ever enter the operation directory. Nothing is renamed into it by name.
+    """
 
     def __init__(self, request, op_name):
         self.request = request
@@ -453,8 +507,9 @@ class Session:
         self.anchor = anchor_of(WORKSPACE_FD)
         self.step = 'prepare'
         self.index = None
-        self.quarantined = 0
         self.effects = False
+        # Foreign entries our verified unlink removed in the race window: never part of a verified undo.
+        self.foreign_unlinked = []
 
     def close(self):
         if self.monitor:
@@ -504,29 +559,78 @@ class Session:
                 self.monitor.expect(fd, bit, name)
 
         details = action(mark) or {}
+        barrier('done', step, change.index)
         self.journal('outcome', step=step, index=change.index, **details)
         barrier('after', step, change.index)
         self.monitor.check()
         barrier('checked', step, change.index)
 
-    def quarantine(self, parent, name, info, index):
-        """Move one of our own live artifacts into the store, prove its identity there, then dispose of it."""
-        while True:
-            qname = b'q-%d-%d' % (index, self.quarantined)
-            self.quarantined += 1
-            if lstat_at(self.op, qname) is None:
-                break
-        rename_noreplace(parent, name, self.op, qname)
-        moved = lstat_at(self.op, qname)
-        if moved is None or (moved.st_dev, moved.st_ino) != (info.st_dev, info.st_ino):
-            # A foreign entry took the name between our lstat and the rename: give it back untouched.
-            rename_noreplace(self.op, qname, parent, name)
-            raise Failure('foreign_artifact')
-        if stat.S_ISDIR(moved.st_mode):
-            os.rmdir(qname, dir_fd=self.op)
+    def stage(self, change, step, content, **details):
+        """Create a new entry inside the private store and journal its identity before it gets any live name."""
+        name = b'stage-%d-%s' % (change.index, os.urandom(6).hex().encode())
+        kind = content['type']
+        if kind == 'file':
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                         dir_fd=self.op)
+        elif kind == 'symlink':
+            os.symlink(decode(content['data']), name, dir_fd=self.op)
+            fd = os.open(name, O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=self.op)
         else:
-            os.unlink(qname, dir_fd=self.op)
-        sync_dir(parent)
+            os.mkdir(name, 0o755, dir_fd=self.op)
+            fd = os.open(name, DIR_FLAGS, dir_fd=self.op)
+        ident = identity(fd)
+        self.journal('created', step=step, index=change.index, identity=list(ident), staged=name.decode(), **details)
+        barrier('staged', step, change.index)
+        if kind == 'file':
+            write_all(fd, decode(content['data']))
+            os.fchmod(fd, content.get('actualMode', content['mode']))
+            os.fsync(fd)
+        sync_dir(self.op)
+        return name, fd, ident
+
+    def remove_owned(self, parent, name, ident, index):
+        """Remove one of our own live entries in place. It never enters the store.
+
+        The entry is verified on an open descriptor, re-verified by name, then unlinked. The descriptor's link
+        count proves the unlink removed our inode; if a foreign entry took the name in between, that is reported.
+        """
+        fd = os.open(name, O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+        try:
+            info = os.fstat(fd)
+            if not same_identity(identity(fd), ident):
+                raise Failure('foreign_artifact')
+            if not same_identity(stat_id(parent, name), ident):
+                raise Failure('foreign_artifact')
+            if stat.S_ISDIR(info.st_mode):
+                os.rmdir(name, dir_fd=parent)
+                removed = os.fstat(fd).st_nlink == 0
+            else:
+                os.unlink(name, dir_fd=parent)
+                removed = os.fstat(fd).st_nlink == info.st_nlink - 1
+            sync_dir(parent)
+            if not removed:
+                self.journal('foreign_unlinked', index=index, name=b64(name))
+                self.foreign_unlinked.append({'index': index, 'name': b64(name)})
+                raise Failure('foreign_unlinked')
+            self.journal('removed', index=index, identity=list(ident))
+        finally:
+            os.close(fd)
+
+    def clean_staging(self):
+        """Remove staged entries that never got a live name (a crash between creation and placement)."""
+        for name in os.listdir(self.op):
+            if not name.startswith('stage-'):
+                continue
+            raw = name.encode()
+            info = lstat_at(self.op, raw)
+            ident = stat_id(self.op, raw)
+            if info is None or ident is None:
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                os.rmdir(raw, dir_fd=self.op)
+            else:
+                os.unlink(raw, dir_fd=self.op)
+            self.journal('removed', identity=list(ident), staged=name)
         sync_dir(self.op)
 
 
@@ -552,7 +656,7 @@ def preflight(session, changes, root):
             raise Refusal('unsupported_entry')
         if not content_equal(change.observed, change.before):
             raise Refusal('content_changed')
-        for name in (change.temp, change.old, change.restore):
+        for name in (change.temp, change.old):
             if lstat_at(change.parent, name) is not None:
                 raise Refusal('operation_name_in_use')
 
@@ -569,7 +673,7 @@ def apply(request, dry_run):
         except OSError as exc:
             raise Refusal('checkout_missing' if exc.errno == errno.ENOENT else 'io_error', exc.errno) from exc
         session.fds.extend(root_chain)
-        # Backups and trash are captured into the store by rename, so it must share the checkout's mount.
+        # Staged entries leave the store by rename and originals enter it by hard link: one mount is required.
         if anchor_of(STORE_FD) != session.anchor:
             raise Refusal('atomic_rename_unavailable')
         try:
@@ -599,7 +703,7 @@ def arm(session, changes, root_chain, root_labels):
     for change in changes:
         depth = len(change.chain)
         labels = root_labels + [change.label(position + 1) for position in range(depth)]
-        names = {change.missing[0]} if change.missing else {change.leaf, change.temp, change.old, change.restore}
+        names = {change.missing[0]} if change.missing else {change.leaf, change.temp, change.old}
         session.monitor.add_chain(root_chain + change.chain, labels, names)
 
 
@@ -626,30 +730,40 @@ def run_effects(session, changes, root_chain, root_labels):
             return refuse_journaled(session, 'content_changed')
         if not content_equal(again, change.observed) or again.get('ino') != change.observed.get('ino'):
             return refuse_journaled(session, 'content_changed')
-    # Prove same-filesystem no-replace rename before touching live paths.
+    # Prove same-filesystem no-replace rename and descriptor hard links before touching live paths.
     try:
         session.persist(b'probe-a', b'')
         rename_noreplace(session.op, b'probe-a', session.op, b'probe-b')
+        probe = os.open(b'probe-b', O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=session.op)
+        try:
+            link_fd(probe, session.op, b'probe-c')
+            births = identity(probe)[2]
+        finally:
+            os.close(probe)
         os.unlink(b'probe-b', dir_fd=session.op)
+        os.unlink(b'probe-c', dir_fd=session.op)
     except OSError:
         return refuse_journaled(session, 'atomic_rename_unavailable')
+    if births is None:
+        # Without birth times a reused inode number cannot be told from ours, so nothing could be undone safely.
+        return refuse_journaled(session, 'identity_unavailable')
     created = {}
     try:
         for change in changes:
             create_parents(session, change, root_chain, root_labels, created)
             if change.after['type'] != 'absent':
-                session.effect('temp', change, lambda mark, c=change: create_temp(c, mark),
-                               [(change.parent, IN_CREATE, change.temp)])
+                session.effect('temp', change, lambda mark, c=change: create_temp(session, c, mark),
+                               [(change.parent, IN_MOVED_TO, change.temp)])
             if change.before['type'] != 'absent':
-                session.effect('displace', change, lambda mark, c=change: displace(c, mark),
-                               [(change.parent, IN_MOVED_FROM, change.leaf), (change.parent, IN_MOVED_TO, change.old)])
+                session.effect('displace', change, lambda mark, c=change: displace(session, c, mark),
+                               [(change.parent, IN_CREATE, change.old), (change.parent, IN_DELETE, change.leaf)])
             if change.after['type'] != 'absent':
-                session.effect('publish', change, lambda mark, c=change: publish(c, mark),
-                               [(change.parent, IN_MOVED_FROM, change.temp), (change.parent, IN_MOVED_TO, change.leaf)])
+                session.effect('publish', change, lambda mark, c=change: publish(session, c, mark),
+                               [(change.parent, IN_CREATE, change.leaf), (change.parent, IN_DELETE, change.temp)])
         for change in changes:
             if change.displaced:
                 session.effect('capture', change, lambda mark, c=change: capture(session, c, mark),
-                               [(change.parent, IN_MOVED_FROM, change.old)])
+                               [(change.parent, IN_DELETE, change.old)])
         session.step, session.index = 'complete', None
         barrier('final', 'complete', None)
         # Every rename that returned before this instant has queued its event, so the check below sees it.
@@ -665,7 +779,7 @@ def run_effects(session, changes, root_chain, root_labels):
             info = os.fstat(change.created_fd)
             inodes.append({'path': change.path, 'ino': info.st_ino, 'ctimeNs': str(info.st_ctime_ns)})
     session.journal('complete', inodes=inodes, checkedAt=checked_at)
-    # The original entries were verified in the store; the independent before-images stay in before.json.
+    # The captured originals were verified by descriptor; the independent before-images stay in before.json.
     # This is private-store housekeeping after completion, so a failure here never changes the outcome.
     for change in changes:
         try:
@@ -690,19 +804,22 @@ def create_parents(session, change, root_chain, root_labels, created):
         if key not in created:
 
             def make(mark, parent=current, name=part, dir_key=key):
-                os.mkdir(name, 0o755, dir_fd=parent)
-                mark()
-                fd = walk(parent, [name], session.anchor)[0]
+                staged, fd, ident = session.stage(change, 'mkdir', {'type': 'directory'}, dir=b64(dir_key))
                 session.fds.append(fd)
+                rename_noreplace(session.op, staged, parent, name)
+                mark()
+                if anchor_of(fd) != session.anchor:
+                    raise Failure('cross_device')
                 created[dir_key] = fd
-                change.created_dirs.append({'parent': parent, 'name': name, 'key': dir_key, 'id': identity(fd)})
+                change.created_dirs.append({'parent': parent, 'name': name, 'key': dir_key, 'id': ident})
                 sync_dir(parent)
-                return {'dir': b64(dir_key), 'identity': list(identity(fd))}
+                sync_dir(session.op)
+                return {'dir': b64(dir_key), 'identity': list(ident)}
 
-            session.effect('mkdir', change, make, [(current, IN_CREATE, part)])
+            session.effect('mkdir', change, make, [(current, IN_MOVED_TO, part)])
         current = created[key]
         last = offset == len(change.missing) - 1
-        names = {change.leaf, change.temp, change.old, change.restore} if last else {change.missing[offset + 1]}
+        names = {change.leaf, change.temp, change.old} if last else {change.missing[offset + 1]}
         watch_created(session, change, root_chain, root_labels, created, offset, names)
     change.parent = current
 
@@ -714,106 +831,113 @@ def watch_created(session, change, root_chain, root_labels, created, offset, nam
     session.monitor.add_chain(chain, labels, names)
 
 
-def create_temp(change, mark):
-    data = decode(change.after['data'])
-    if change.after['type'] == 'file':
-        fd = os.open(change.temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
-                     dir_fd=change.parent)
-        mark()
-        change.created_fd = fd
-        write_all(fd, data)
-        os.fchmod(fd, change.after.get('actualMode', change.after['mode']))
-        os.fsync(fd)
-    else:
-        os.symlink(data, change.temp, dir_fd=change.parent)
-        mark()
-        fd = os.open(change.temp, O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=change.parent)
-        change.created_fd = fd
-        if not stat.S_ISLNK(os.fstat(fd).st_mode) or os.readlink(change.temp, dir_fd=change.parent) != data:
-            raise Failure('content_changed')
-    change.created_id = identity(fd)
-    sync_dir(change.parent)
-    return {'identity': list(change.created_id)}
-
-
-def displace(change, mark):
-    rename_noreplace(change.parent, change.leaf, change.parent, change.old)
+def create_temp(session, change, mark):
+    staged, fd, ident = session.stage(change, 'temp', change.after)
+    change.created_fd = fd
+    change.created_id = ident
+    change.created_ids.add(ident)
+    rename_noreplace(session.op, staged, change.parent, change.temp)
     mark()
-    change.displaced = True
     sync_dir(change.parent)
+    sync_dir(session.op)
+    return {'identity': list(ident)}
+
+
+def relink(session, parent, source, ident, target_dir, target, index, mark=None, on_link=None):
+    """Give the descriptor-verified inode at `source` the name `target`, then drop `source`.
+
+    Nothing is renamed by name, so an entry substituted at `source` after the check can never be carried to
+    `target`: the new name always refers to exactly the verified inode. The old name is unlinked only after it is
+    re-verified, and the descriptor's link count proves which inode lost a name.
+    """
+    fd = os.open(source, O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+    try:
+        if not same_identity(identity(fd), ident):
+            raise Failure('foreign_artifact')
+        link_fd(fd, target_dir, target)
+        sync_dir(target_dir)
+        if on_link:
+            on_link()
+        links = os.fstat(fd).st_nlink
+        if not same_identity(stat_id(parent, source), ident):
+            raise Failure('foreign_artifact')
+        barrier('verified', session.step, session.index)
+        os.unlink(source, dir_fd=parent)
+        sync_dir(parent)
+        if os.fstat(fd).st_nlink != links - 1:
+            session.journal('foreign_unlinked', index=index, name=b64(source))
+            session.foreign_unlinked.append({'index': index, 'name': b64(source)})
+            raise Failure('foreign_unlinked')
+        if mark:
+            mark()
+    finally:
+        os.close(fd)
+
+
+def displace(session, change, mark):
+    original = original_id(change)
+
+    def linked():
+        change.displaced = True
+
+    relink(session, change.parent, change.leaf, original, change.parent, change.old, change.index, mark, linked)
     entry = read_entry(change.parent, change.old)
     change.displaced_entry = entry
-    # A concurrent edit between preflight and this rename would otherwise be captured as the "original".
-    if (entry.get('dev'), entry.get('ino')) != (change.observed['dev'], change.observed['ino']) \
-            or not content_equal(entry, change.observed):
+    # A concurrent in-place edit between preflight and the link would otherwise be captured as the "original".
+    found = (entry.get('dev'), entry.get('ino'), entry.get('btime'))
+    if not same_identity(found, original) or not content_equal(entry, change.observed):
         raise Failure('content_changed')
-    return {'identity': [entry['dev'], entry['ino']]}
+    return {'identity': list(found)}
 
 
-def publish(change, mark):
-    rename_noreplace(change.parent, change.temp, change.parent, change.leaf)
-    mark()
-    sync_dir(change.parent)
-    if not same_identity(lstat_at(change.parent, change.leaf), change.created_id):
-        raise Failure('content_changed')
+def publish(session, change, mark):
+    relink(session, change.parent, change.temp, change.created_id, change.parent, change.leaf, change.index, mark)
     return {'identity': list(change.created_id)}
 
 
 def capture(session, change, mark):
+    """Move the displaced original out of the live tree without ever admitting an unverified entry to the store."""
     name = b'orig-%d' % change.index
-    rename_noreplace(change.parent, change.old, session.op, name)
-    mark()
-    sync_dir(change.parent)
-    sync_dir(session.op)
-    if not same_identity(lstat_at(session.op, name), (change.observed['dev'], change.observed['ino'])):
-        raise Failure('content_changed')
+    relink(session, change.parent, change.old, original_id(change), session.op, name, change.index, mark)
     return {'stored': name.decode()}
 
 
 def original_id(change):
     image = change.observed or {}
-    return (image['dev'], image['ino']) if 'ino' in image else None
+    return (image['dev'], image['ino'], image.get('btime')) if 'ino' in image else None
 
 
-def ours(session, change, parent, name, info):
-    """Recognize one of our created entries: by journaled identity, or after a crash by its exact bytes."""
-    if info is None or same_identity(info, original_id(change)):
-        return False
-    if change.created_id is not None:
-        return same_identity(info, change.created_id)
-    if change.temp_unproven and change.after['type'] != 'absent':
-        try:
-            return content_equal(read_entry(parent, name), change.after)
-        except Refusal:
-            return False
-    return False
+def ours(change, info):
+    """One of our temp entries, recognized only by an identity journaled before it had a live name."""
+    return info is not None and not same_identity(info, original_id(change)) \
+        and any(same_identity(info, ident) for ident in change.created_ids)
 
 
-def restored_copy(parent, name, change):
-    try:
-        return content_equal(read_entry(parent, name), change.observed)
-    except Refusal:
-        return False
+def restore_from_name(session, change, parent):
+    """Put the original back from its backup name: the leaf gets exactly the descriptor-verified inode."""
+
+    def linked():
+        change.restored = True
+
+    relink(session, parent, change.old, original_id(change), parent, change.leaf, change.index, on_link=linked)
 
 
 def restore_bytes(session, change, parent):
-    """Explicit recovery only: rebuild the original from the protected before-image."""
+    """Explicit recovery only: rebuild the original from the protected before-image, staged in the store."""
     session.journal('intent', step='restore', index=change.index)
-    data = decode(change.observed['data'])
-    if change.observed['type'] == 'file':
-        fd = os.open(change.restore, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
-                     dir_fd=parent)
-        try:
-            write_all(fd, data)
-            os.fchmod(fd, change.observed.get('actualMode', change.observed['mode']))
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-    else:
-        os.symlink(data, change.restore, dir_fd=parent)
-    rename_noreplace(parent, change.restore, parent, change.leaf)
+    staged, fd, ident = session.stage(change, 'restore', change.observed)
+    os.close(fd)
+    change.restore_ids.add(ident)
+    try:
+        rename_noreplace(session.op, staged, parent, change.leaf)
+    except OSError:
+        # The leaf was taken meanwhile: the staged copy is ours and private, so it is simply discarded.
+        os.unlink(staged, dir_fd=session.op)
+        session.journal('removed', index=change.index, identity=list(ident))
+        raise
     sync_dir(parent)
-    session.journal('outcome', step='restore', index=change.index)
+    sync_dir(session.op)
+    session.journal('outcome', step='restore', index=change.index, identity=list(ident))
 
 
 def reconcile(session, change, parent, mode):
@@ -826,26 +950,34 @@ def reconcile(session, change, parent, mode):
     store_name = b'orig-%d' % change.index
     try:
         for _attempt in range(256):
-            leaf = lstat_at(parent, change.leaf)
-            temp = lstat_at(parent, change.temp)
-            old = lstat_at(parent, change.old)
-            rst = lstat_at(parent, change.restore)
-            stored = lstat_at(session.op, store_name)
+            leaf = stat_id(parent, change.leaf)
+            temp = stat_id(parent, change.temp)
+            old = stat_id(parent, change.old)
+            stored = stat_id(session.op, store_name)
+            leaf_original = same_identity(leaf, original)
             try:
-                if temp is not None and ours(session, change, parent, change.temp, temp):
-                    session.quarantine(parent, change.temp, temp, change.index)
-                elif rst is not None and restored_copy(parent, change.restore, change):
-                    session.quarantine(parent, change.restore, rst, change.index)
-                elif leaf is not None and ours(session, change, parent, change.leaf, leaf):
-                    session.quarantine(parent, change.leaf, leaf, change.index)
-                elif leaf is None and old is not None and same_identity(old, original):
-                    rename_noreplace(parent, change.old, parent, change.leaf)
-                    change.restored = True
-                    sync_dir(parent)
-                elif leaf is None and stored is not None and same_identity(stored, original):
+                if ours(change, temp):
+                    session.remove_owned(parent, change.temp, temp, change.index)
+                elif ours(change, leaf):
+                    session.remove_owned(parent, change.leaf, leaf, change.index)
+                elif leaf is not None and same_identity(old, original) \
+                        and any(same_identity(leaf, ident) for ident in change.restore_ids):
+                    # An earlier recovery rebuilt the original from bytes; the original itself is back: prefer it.
+                    session.remove_owned(parent, change.leaf, leaf, change.index)
+                elif leaf_original and same_identity(old, original):
+                    # The same original under both names: drop our backup link.
+                    session.remove_owned(parent, change.old, original, change.index)
+                elif leaf is not None and stored is not None and same_identity(stored, original) \
+                        and (leaf_original or any(same_identity(leaf, ident) for ident in change.restore_ids)):
+                    os.unlink(store_name, dir_fd=session.op)
+                    sync_dir(session.op)
+                elif leaf is None and same_identity(old, original):
+                    restore_from_name(session, change, parent)
+                elif leaf is None and same_identity(stored, original):
                     rename_noreplace(session.op, store_name, parent, change.leaf)
                     change.restored = True
                     sync_dir(parent)
+                    sync_dir(session.op)
                 elif leaf is None and change.displaced and not change.restored and change.observed['type'] != 'absent':
                     if os.fstat(parent).st_nlink == 0:
                         return {'status': 'incomplete', 'reason': 'parent_removed', 'errno': errno.ENOENT}
@@ -854,14 +986,18 @@ def reconcile(session, change, parent, mode):
                     restore_bytes(session, change, parent)
                     change.restored = True
                 else:
-                    return verify_path(change, parent, leaf, temp, old, rst, mode)
+                    return verify_path(change, parent, leaf, temp, old, mode)
             except (FileExistsError, FileNotFoundError):
-                # A concurrent rename changed the names between our lstat and our no-replace rename: look again.
+                # A concurrent rename changed the names between our lstat and our syscall: look again.
                 if os.fstat(parent).st_nlink == 0:
                     return {'status': 'incomplete', 'reason': 'parent_removed', 'errno': errno.ENOENT}
             except Refusal as exc:
                 # A rename of the entry while we read it changes its ctime; that is movement, not new content.
                 if exc.code != 'content_changed':
+                    raise
+            except Failure as exc:
+                # A name changed between our check and our descriptor check: the state moved on, look again.
+                if exc.code != 'foreign_artifact':
                     raise
             if mode == 'recover':
                 session.monitor.check()
@@ -878,8 +1014,8 @@ def reconcile(session, change, parent, mode):
         return {'status': 'unverified', 'reason': exc.code}
 
 
-def verify_path(change, parent, leaf, temp, old, rst, mode):
-    if temp is not None or old is not None or rst is not None:
+def verify_path(change, parent, leaf, temp, old, mode):
+    if temp is not None or old is not None:
         return {'status': 'unverified', 'reason': 'foreign_artifact'}
     if not change.displaced or change.observed['type'] == 'absent':
         return {'status': 'settled'}
@@ -898,20 +1034,21 @@ def verify_path(change, parent, leaf, temp, old, rst, mode):
     return {'status': 'unverified', 'reason': 'leaf_conflict'}
 
 
-def remove_created_dirs(dirs):
+def remove_created_dirs(session, dirs):
     """Remove directories we created, newest first. rmdir never removes foreign contents."""
     problems = []
     for item in reversed(dirs):
         parent = item['parent']
         try:
-            info = lstat_at(parent, item['name'])
+            info = stat_id(parent, item['name'])
             if info is not None and same_identity(info, item['id']):
-                os.rmdir(item['name'], dir_fd=parent)
-                sync_dir(parent)
+                session.remove_owned(parent, item['name'], item['id'], item.get('index'))
         except OSError as exc:
             if exc.errno == errno.ENOENT and os.fstat(parent).st_nlink == 0:
                 continue
             problems.append({'dir': b64(item['key']), 'errno': exc.errno})
+        except Failure as exc:
+            problems.append({'dir': b64(item['key']), 'reason': exc.code})
     return problems
 
 
@@ -938,7 +1075,11 @@ def undo(session, changes, exc):
         results.append(result)
         if result['status'] == 'settled':
             session.journal('path_settled', index=change.index)
-    dirs = remove_created_dirs([item for change in changes for item in change.created_dirs])
+    dirs = remove_created_dirs(session, [dict(item, index=change.index) for change in changes for item in change.created_dirs])
+    try:
+        session.clean_staging()
+    except OSError as cleanup_error:
+        dirs.append({'staging': True, 'errno': cleanup_error.errno})
     residual = []
     for change in changes:
         if change.created_fd is not None:
@@ -948,23 +1089,58 @@ def undo(session, changes, exc):
             os.close(change.created_fd)
             change.created_fd = None
     states = {result['status'] for result in results}
-    outcome = 'unverified' if 'unverified' in states or dirs else 'incomplete' if 'incomplete' in states else 'verified'
+    lost = session.foreign_unlinked
+    outcome = 'unverified' if 'unverified' in states or dirs or lost else 'incomplete' if 'incomplete' in states else 'verified'
     unresolved = [result for result in results if result['status'] != 'settled']
     notes = [{'index': result['index'], 'path': result['path'], 'note': result['note']} for result in results if result.get('note')]
     session.journal('undo_' + outcome, code=code, step=step, errno=err, paths=[c.path for c in changes],
-                    unresolved=unresolved, dirs=dirs, residual=residual, notes=notes)
+                    unresolved=unresolved, dirs=dirs, residual=residual, notes=notes, foreignUnlinked=lost)
     return {'exit': 4, 'code': code, 'state': 'recovery-required', 'undo': outcome, 'step': step, 'errno': err,
             'path': failed, 'paths': [c.path for c in changes], 'unresolved': unresolved, 'dirs': dirs,
-            'residual': residual, 'notes': notes, 'evidence': monitor.evidence[:20], 'walk': WALK['mode']}
+            'residual': residual, 'notes': notes, 'foreignUnlinked': lost, 'evidence': monitor.evidence[:20],
+            'walk': WALK['mode']}
+
+
+class TornJournal(Exception):
+    def __init__(self, length):
+        super().__init__('journal_torn')
+        self.length = length
+
+
+def parse_journal(data):
+    """Parse the append-only journal. A final fragment without a newline is a write cut short by a crash.
+
+    A fragment that an earlier recovery terminated is followed by a `journal_torn` record and skipped.
+    """
+    lines = data.split(b'\n')
+    tail = lines.pop()
+    if tail.strip():
+        raise TornJournal(len(tail))
+    entries = []
+    pending = None
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            if pending is not None:
+                raise Refusal('invalid_recovery_journal')
+            pending = line
+            continue
+        if pending is not None and entry.get('event') != 'journal_torn':
+            raise Refusal('invalid_recovery_journal')
+        pending = None
+        entries.append(entry)
+    if pending is not None:
+        raise Refusal('invalid_recovery_journal')
+    return entries
 
 
 def load_operation(session, request):
     saved = json.loads(session.load(b'request.json'))
     images = json.loads(session.load(b'before.json'))
-    try:
-        entries = [json.loads(line) for line in session.load(b'journal.jsonl').splitlines() if line.strip()]
-    except ValueError as exc:
-        raise Refusal('invalid_recovery_journal') from exc
+    entries = parse_journal(session.load(b'journal.jsonl'))
     if saved.get('operationId') != request['operationId'] or saved.get('checkoutPath') != request.get('checkoutPath'):
         raise Refusal('invalid_recovery_journal')
     changes = parse_changes(saved, session.op_name)
@@ -974,24 +1150,32 @@ def load_operation(session, request):
         change.observed = image
     dirs = []
     settled = set()
+    created = {}
+    removed = set()
     for entry in entries:
+        event = entry.get('event')
+        if event == 'removed':
+            removed.add(tuple(entry.get('identity', ())))
         index = entry.get('index')
         change = changes[index] if isinstance(index, int) and 0 <= index < len(changes) else None
-        if entry.get('event') == 'path_settled' and change:
-            settled.add(index)
-        if not change or entry.get('event') not in ('intent', 'outcome'):
+        if not change:
             continue
-        if entry.get('step') == 'temp':
-            if entry['event'] == 'outcome':
-                change.created_id = tuple(entry['identity'])
-                change.temp_unproven = False
-            elif change.created_id is None:
-                change.temp_unproven = True
-        if entry.get('step') == 'displace' and entry['event'] == 'intent':
+        if event == 'path_settled':
+            settled.add(index)
+        elif event == 'created':
+            ident = tuple(entry['identity'])
+            if entry.get('step') == 'temp':
+                change.created_ids.add(ident)
+                change.created_id = ident
+                created[ident] = change
+            elif entry.get('step') == 'restore':
+                change.restore_ids.add(ident)
+            elif entry.get('step') == 'mkdir':
+                dirs.append({'key': decode(entry['dir']), 'id': ident, 'index': index})
+                created[ident] = change
+        elif event == 'intent' and entry.get('step') == 'displace':
             change.displaced = True
-        if entry.get('step') == 'mkdir' and entry['event'] == 'outcome':
-            dirs.append({'key': decode(entry['dir']), 'id': tuple(entry['identity'])})
-    return entries, changes, settled, dirs
+    return entries, changes, settled, dirs, created, removed
 
 
 def recover(request):
@@ -1003,41 +1187,96 @@ def recover(request):
         except FileNotFoundError as exc:
             raise Refusal('unknown_operation', exc.errno) from exc
         session.fds.append(session.op)
-        entries, changes, settled, dirs = load_operation(session, request)
+        # From here on the operation exists: nothing below may answer "refused".
+        if lstat_at(session.op, b'journal.jsonl') is None:
+            # The journal is written before the first live effect, so without it nothing live ever changed.
+            session.journal('recovery_complete', reason='no_effects')
+            return {'exit': 0, 'code': 'settled', 'state': 'settled', 'terminal': 'no_effects'}
+        try:
+            entries, changes, settled, dirs, created, removed = load_operation(session, request)
+        except TornJournal as torn:
+            fd = os.open(b'journal.jsonl', os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=session.op)
+            try:
+                write_all(fd, b'\n')
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            session.journal('journal_torn', length=torn.length)
+            return recovery_result(session, 'unverified', [{'status': 'unverified', 'reason': 'journal_torn'}], 'load_journal')
+        except (Refusal, OSError, ValueError, KeyError, TypeError) as exc:
+            reason = getattr(exc, 'code', 'invalid_recovery_journal')
+            return recovery_result(session, 'unverified', [{'status': 'unverified', 'reason': reason,
+                                                            'errno': getattr(exc, 'errno', None)}], 'load_journal')
         terminal = [entry['event'] for entry in entries if entry.get('event') in ('complete', 'refused', 'recovery_complete')]
         if terminal:
             return {'exit': 0, 'code': 'settled', 'state': 'settled', 'terminal': terminal[-1]}
         pending = [change for change in changes if change.index not in settled]
         session.journal('recovery_attempt', pending=[change.index for change in pending])
-        return run_recovery(session, request, changes, pending, dirs)
+        return run_recovery(session, request, changes, pending, dirs, created, removed)
     finally:
         session.close()
 
 
-def recovery_result(session, outcome, results, step=None, err=None, evidence=None):
+def recovery_result(session, outcome, results, step=None, err=None, evidence=None, residual=None):
     unresolved = [result for result in results if result['status'] != 'settled']
-    session.journal('recovery_' + outcome, step=step, errno=err, unresolved=unresolved, evidence=(evidence or [])[:20])
+    session.journal('recovery_' + outcome, step=step, errno=err, unresolved=unresolved, evidence=(evidence or [])[:20],
+                    residual=residual or [])
     if outcome == 'complete':
-        return {'exit': 0, 'code': 'recovered', 'state': 'recovered', 'walk': WALK['mode']}
+        return {'exit': 0, 'code': 'recovered', 'state': 'recovered', 'walk': WALK['mode'], 'residual': residual or []}
     return {'exit': 4, 'code': 'recovery_' + outcome, 'state': 'recovery-required', 'undo': outcome, 'step': step,
-            'errno': err, 'unresolved': unresolved, 'evidence': (evidence or [])[:20], 'walk': WALK['mode']}
+            'errno': err, 'unresolved': unresolved, 'evidence': (evidence or [])[:20], 'walk': WALK['mode'],
+            'residual': residual or []}
 
 
-def run_recovery(session, request, changes, pending, dirs):
+def sweep_settled(session, change, root):
+    """For a path undo already settled, drop names that are provably ours and left behind by a later foreign
+    rename: a temp entry by journaled identity, or a backup name that is a second link of the original the leaf
+    holds. Foreign entries are never touched; an unreachable parent is simply skipped."""
     try:
-        root_chain, root_labels = open_root(request, session.anchor)
-    except OSError as exc:
-        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
-            results = [{'status': 'incomplete', 'index': c.index, 'path': c.path, 'errno': exc.errno} for c in pending]
-            return recovery_result(session, 'incomplete', results, 'fresh_walk', exc.errno)
-        raise
-    session.fds.extend(root_chain)
-    root = root_chain[-1]
-    session.monitor = Monitor()
-    session.monitor.named = False
-    session.monitor.add_chain(root_chain, root_labels)
+        fds, missing = open_parent(root, change, session.anchor)
+    except (OSError, Refusal):
+        return
+    session.fds.extend(fds)
+    if missing:
+        return
+    parent = fds[-1] if fds else root
+    original = original_id(change)
+    try:
+        temp = stat_id(parent, change.temp)
+        if ours(change, temp):
+            session.remove_owned(parent, change.temp, temp, change.index)
+        if same_identity(stat_id(parent, change.leaf), original) and same_identity(stat_id(parent, change.old), original):
+            session.remove_owned(parent, change.old, original, change.index)
+    except (OSError, Failure):
+        pass
+
+
+def journaled_residual(session, created, removed):
+    """Entries we created (journaled before they got a live name) that no run ever proved removed."""
+    entries = parse_journal(session.load(b'journal.jsonl'))
+    removed = removed | {tuple(entry.get('identity', ())) for entry in entries if entry.get('event') == 'removed'}
+    return [{'index': change.index, 'path': change.path, 'identity': list(ident)}
+            for ident, change in created.items() if ident not in removed]
+
+
+def run_recovery(session, request, changes, pending, dirs, created, removed):
     results = []
+    problems = []
     try:
+        session.clean_staging()
+        try:
+            root_chain, root_labels = open_root(request, session.anchor)
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+                results = [{'status': 'incomplete', 'index': c.index, 'path': c.path, 'errno': exc.errno} for c in pending]
+                return recovery_result(session, 'incomplete', results, 'fresh_walk', exc.errno,
+                                       residual=journaled_residual(session, created, removed))
+            raise
+        session.fds.extend(root_chain)
+        root = root_chain[-1]
+        session.monitor = Monitor()
+        session.monitor.named = False
+        session.monitor.add_chain(root_chain, root_labels)
         for change in pending:
             fds, missing = open_parent(root, change, session.anchor)
             session.fds.extend(fds)
@@ -1059,27 +1298,42 @@ def run_recovery(session, request, changes, pending, dirs):
             results.append(result)
             if result['status'] == 'settled':
                 session.journal('path_settled', index=change.index)
-        problems = []
+                if lstat_at(session.op, b'orig-%d' % change.index) is not None:
+                    os.unlink(b'orig-%d' % change.index, dir_fd=session.op)
+        pending_indexes = {change.index for change in pending}
+        for change in changes:
+            if change.index not in pending_indexes:
+                sweep_settled(session, change, root)
         for item in dirs:
             parts = item['key'].split(b'/')
             try:
                 fds = walk(root, parts[:-1], session.anchor)
-            except OSError:
+            except (OSError, Refusal):
                 continue
             session.fds.extend(fds)
             item.update(parent=fds[-1] if fds else root, name=parts[-1])
-            problems.extend(remove_created_dirs([item]))
+            problems.extend(remove_created_dirs(session, [item]))
         session.monitor.check()
     except Failure as exc:
         return recovery_result(session, 'unverified', results, 'relocated_during_recovery', exc.err,
-                               session.monitor.evidence)
+                               session.monitor.evidence if session.monitor else [],
+                               residual=journaled_residual(session, created, removed))
+    except (Refusal, OSError) as exc:
+        # The operation exists and may be partly restored: report it, keep its state, never answer "refused".
+        failure = {'status': 'unverified', 'reason': getattr(exc, 'code', 'io_error'),
+                   'errno': getattr(exc, 'err', None) if isinstance(exc, Refusal) else exc.errno}
+        return recovery_result(session, 'unverified', results + [failure], 'recovery_walk', failure['errno'],
+                               residual=journaled_residual(session, created, removed))
+    residual = journaled_residual(session, created, removed)
     states = {result['status'] for result in results}
     if 'unverified' in states or problems:
-        return recovery_result(session, 'unverified', results + [{'status': 'unverified', 'dirs': problems}])
+        return recovery_result(session, 'unverified', results + [{'status': 'unverified', 'dirs': problems}],
+                               residual=residual)
     if 'incomplete' in states:
         first = next(result for result in results if result['status'] == 'incomplete')
-        return recovery_result(session, 'incomplete', results, first.get('step', 'restore'), first.get('errno'))
-    return recovery_result(session, 'complete', results)
+        return recovery_result(session, 'incomplete', results, first.get('step', 'restore'), first.get('errno'),
+                               residual=residual)
+    return recovery_result(session, 'complete', results, residual=residual)
 
 
 def main(request):

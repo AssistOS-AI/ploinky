@@ -21,6 +21,7 @@ const PROTECTED = { dirs: ['.ploinky', '.data', '.ploinky-box', 'protected-src']
 // Masked paths are empty read-only mounts in the mover namespace; protected-src is a read-only view of itself.
 const MASK_LISTING = { '.ploinky': [], '.data': [], '.ploinky-box': [], 'protected-src': ['index.js'] };
 const STORE = path.join('.ploinky', 'data', 'writer-ops');
+const STORE_FILES = ['before.json', 'journal.jsonl', 'request.json'];
 const ARTIFACT = /^\.ploinky-(?:tmp|bak|tra|rst)-/u;
 const ABSENT = { type: 'absent' };
 const file = data => ({ type: 'file', data, mode: 0o644 });
@@ -156,7 +157,10 @@ async function relocationRun(t, { targetIterations, minOps, seed }) {
             `${name} must be a separate mount in the mover namespace: ${JSON.stringify(ready)}`);
     }
     const tally = { ops: 0, applied: 0, refused: {}, verified: 0, residual: 0, movedAfterRestore: 0, recovered: 0, other: [],
-        verifiedWithMoveInside: 0, appliedWithMoveInside: [], renamesAfterFinalCheck: 0 };
+        verifiedWithMoveInside: 0, appliedWithMoveInside: [], renamesAfterFinalCheck: 0, unverifiedAfterSubstitution: 0,
+        opsWithSubstitution: 0, storeChecks: 0, substituteDeletedReported: 0 };
+    let substitutedBefore = 0;
+    let deletedBefore = 0;
     const logOffset = { value: 0 };
     let current = 'v0';
     let extra = false;
@@ -187,28 +191,49 @@ async function relocationRun(t, { targetIterations, minOps, seed }) {
             tally.renamesAfterFinalCheck += intervals.filter(([start, end]) => start > span.window[1] && end < span.completeAt).length;
         }
         assert.deepEqual(tally.appliedWithMoveInside, [], 'a rename committed inside an applied operation was not detected');
+        // Substitution of a reserved name is not a pure move: only then may undo stay unverified until recovery.
+        const substituted = counts.substituted - substitutedBefore;
+        substitutedBefore = counts.substituted;
+        if (substituted) tally.opsWithSubstitution += 1;
+        // Residual race (no unlink by descriptor on Linux): a robot file swapped onto a reserved name between the
+        // writer's re-verification and its unlink is lost. Every such loss must be detected and journaled.
+        const deleted = counts.substituteDeleted - deletedBefore;
+        deletedBefore = counts.substituteDeleted;
+        if (deleted) {
+            const events = fs.readFileSync(path.join(f.operationStore, operationId, 'journal.jsonl'), 'utf8');
+            assert.match(events, /"event":"foreign_unlinked"/u, `op ${tally.ops}: a robot entry vanished without a journaled report`);
+            tally.substituteDeletedReported += deleted;
+        }
         if (result.exit === 0) {
             tally.applied += 1;
             current = next;
             extra = !extra;
         } else if (result.exit === 1) {
             tally.refused[result.code] = (tally.refused[result.code] || 0) + 1;
-        } else if (result.exit === 4 && result.undo === 'verified' && result.code === 'relocated_during_write') {
+        } else if (result.exit === 4 && result.undo === 'verified' && (result.code === 'relocated_during_write' || substituted)) {
             tally.verified += 1;
             if (result.residual?.length) tally.residual += 1;
             if (result.notes?.length) tally.movedAfterRestore += 1;
+        } else if (result.exit === 4 && result.undo === 'unverified' && substituted) {
+            tally.unverifiedAfterSubstitution += 1;
         } else {
             tally.other.push(result);
         }
         assert.deepEqual(tally.other, [], `move-only relocation must end applied, refused or verified undo: ${JSON.stringify(result)}`);
+        if (result.exit === 4) {
+            const recovered = await recoverOperation({ workspace: f.workspace, checkout: f.checkout, operationStore: f.operationStore, operationId });
+            assert.deepEqual([recovered.exit, recovered.code], [0, 'recovered'], `op ${tally.ops}: ${JSON.stringify(recovered)} after ${JSON.stringify(result)}`);
+            tally.recovered += 1;
+        }
         assert.equal(fs.readFileSync(path.join(f.checkout, 'sub', 'file'), 'utf8'), current, `op ${tally.ops}: ${JSON.stringify(result)}`);
         assert.equal(fs.existsSync(path.join(f.checkout, 'sub', 'extra')), extra, `op ${tally.ops}: ${JSON.stringify(result)}`);
         assert.deepEqual(artifacts(f.workspace).filter(item => !item.includes(`${path.sep}${STORE}${path.sep}`)), []);
         assert.deepEqual(fs.readdirSync(f.sibling), [], 'no entry may remain in the sibling checkout');
-        if (result.exit === 4) {
-            const recovered = await recoverOperation({ workspace: f.workspace, checkout: f.checkout, operationStore: f.operationStore, operationId });
-            assert.deepEqual([recovered.exit, recovered.code], [0, 'recovered'], JSON.stringify(recovered));
-            tally.recovered += 1;
+        // The protected store holds nothing but the operation record once the operation is settled.
+        const opDir = path.join(f.operationStore, operationId);
+        if (fs.existsSync(opDir)) {
+            assert.deepEqual(fs.readdirSync(opDir).sort(), STORE_FILES, `op ${tally.ops} store: ${JSON.stringify(result)}`);
+            tally.storeChecks += 1;
         }
         if (tally.ops % 25 === 0) assert.deepEqual(protectedSnapshot(f.workspace), protectedBefore);
         if (counts.completed >= targetIterations && tally.ops >= minOps) break;
@@ -228,6 +253,9 @@ async function relocationRun(t, { targetIterations, minOps, seed }) {
     for (const kind of ['cross', 'within', 'final']) assert.ok(stopped.counts[kind] > 0, `${kind} moves completed`);
     assert.ok(tally.applied > 0, 'some operations completed between moves');
     assert.ok(tally.verified > 0, 'some operations overlapped a move and were undone');
+    assert.ok(tally.verifiedWithMoveInside > 0, 'a committed rename fell inside at least one undone operation');
+    assert.ok(stopped.counts.substituted > 0, 'the mover substituted reserved names during writes');
+    t.diagnostic(`ops overlapping a committed move: ${tally.verifiedWithMoveInside} of ${tally.ops}; substitution ops: ${tally.opsWithSubstitution}`);
     return summary;
 }
 

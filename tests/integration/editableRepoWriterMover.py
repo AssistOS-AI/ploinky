@@ -30,6 +30,7 @@ random.seed(int(seed))
 C = os.path.join(workspace, checkout)
 S = os.path.join(workspace, sibling)
 counts = {'completed': 0, 'cross': 0, 'within': 0, 'final': 0, 'renames': 0, 'finalAbsent': 0, 'backBlocked': 0,
+          'substituted': 0, 'substituteIdle': 0, 'substituteDeleted': 0,
           'protectedAttempts': 0, 'protectedSuccesses': 0, 'protectedErrors': {}, 'failures': []}
 
 
@@ -117,6 +118,70 @@ def final():
     return True
 
 
+def substitute():
+    """Robot attack on reserved names: move a writer backup or trash entry aside, put our own file or directory
+    under its name, then remove ours and give the writer's entry back."""
+    sub = os.path.join(C, 'sub')
+    try:
+        names = [name for name in os.listdir(sub) if name.startswith(('.ploinky-bak-', '.ploinky-tra-'))]
+    except FileNotFoundError:
+        names = []
+    if not names:
+        counts['substituteIdle'] += 1
+        return False
+    reserved = os.path.join(sub, names[0])
+    aside = os.path.join(S, 'subst-aside')
+    try:
+        rename(reserved, aside)
+    except FileNotFoundError:
+        return False
+    try:
+        swap(reserved, aside)
+    except OSError as exc:
+        # Something took our substitute or the writer's entry: a test failure, recorded rather than a crash.
+        counts['failures'].append({'substitute': errno.errorcode.get(exc.errno, exc.errno), 'name': names[0]})
+        if os.path.lexists(aside) and not os.path.lexists(reserved):
+            back(aside, reserved)
+    return True
+
+
+def swap(reserved, aside):
+    as_directory = counts['substituted'] % 2 == 1
+    created = None
+    try:
+        if as_directory:
+            os.mkdir(reserved)
+            with open(os.path.join(reserved, 'inner'), 'w', encoding='ascii') as handle:
+                handle.write('robot')
+        else:
+            fd = os.open(reserved, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            os.write(fd, b'robot')
+            os.close(fd)
+        created = os.lstat(reserved).st_ino
+    except FileExistsError:
+        pass
+    except FileNotFoundError:
+        # The writer's verified unlink of its backup name hit our freshly swapped-in file (see the oracle).
+        counts['substituteDeleted'] += 1
+    dwell()
+    if created is not None:
+        try:
+            info = os.lstat(reserved)
+        except FileNotFoundError:
+            info = None
+            counts['substituteDeleted'] += 1
+        if info is not None and info.st_ino == created:
+            if as_directory:
+                os.unlink(os.path.join(reserved, 'inner'))
+                os.rmdir(reserved)
+            else:
+                os.unlink(reserved)
+        elif info is not None:
+            counts['failures'].append({'substitute': 'name held by another entry'})
+    back(aside, reserved)
+    counts['substituted'] += 1
+
+
 def attempt(action, label):
     counts['protectedAttempts'] += 1
     try:
@@ -157,7 +222,7 @@ def main():
     mounts = {name: mount_id(os.path.join(workspace, name)) for name in protected['dirs'] + protected['files']}
     emit('ready', rootMount=root_mount, mounts=mounts, pid=os.getpid())
     command = control(True)
-    kinds = (cross, within, final, cross, within, final, into_protected)
+    kinds = (cross, within, final, substitute, cross, within, final, substitute, into_protected)
     step = 0
     while command != 'stop':
         if command == 'pause':
@@ -171,6 +236,8 @@ def main():
             step += 1
             if action is into_protected:
                 into_protected()
+            elif action is substitute:
+                substitute()
             elif action() is not False:
                 counts['completed'] += 1
         idle_end = time.monotonic() + random.uniform(0, 0.06)
