@@ -1,4 +1,6 @@
 import { randomBytes } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { captureContent } from '../../utils/editableRepos/capture.mjs';
 import { createPrivateStore } from '../../utils/editableRepos/privateStore.mjs';
@@ -10,6 +12,72 @@ import { readTree, treeDelta, verifyTreeBlobs } from './rollbackTarget.mjs';
 
 const id = () => randomBytes(16).toString('hex');
 const failure = (message, recoveryRequired = false) => Object.assign(new Error(message), { recoveryRequired });
+const directoryFlags = fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
+const fileFlags = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
+const statOptions = { bigint: true, throwIfNoEntry: false };
+
+function samePatchEntry(before, after) {
+    return after && before.dev === after.dev && before.ino === after.ino && before.mode === after.mode
+        && before.size === after.size && before.ctimeNs === after.ctimeNs && before.mtimeNs === after.mtimeNs;
+}
+
+function readPatchFile(fd, stat) {
+    // Match the writer's upper bound for a before-image.
+    if (stat.nlink !== 1n || stat.size > 128n * 1024n * 1024n || (stat.mode & 0o7000n)) {
+        throw failure('recovery_patch_changed', true);
+    }
+    const data = Buffer.allocUnsafe(Number(stat.size));
+    for (let offset = 0; offset < data.length;) {
+        const count = fs.readSync(fd, data, offset, data.length - offset, offset);
+        if (!count) throw failure('recovery_patch_changed', true);
+        offset += count;
+    }
+    return { type: 'file', data, mode: stat.mode & 0o111n ? 0o755 : 0o644, actualMode: Number(stat.mode & 0o777n) };
+}
+
+// Read through pinned workspace-relative directories and recheck their names.
+// A missing patch or patch directory is left for the writer's absent precondition.
+function readFailedPatch({ workspaceRoot, entry }, filename) {
+    const changed = () => failure('recovery_patch_changed', true);
+    const checkout = path.relative(workspaceRoot, entry.path);
+    if (!checkout || path.isAbsolute(checkout) || checkout.split(path.sep)[0] === '..') throw changed();
+    const parts = [...checkout.split(path.sep), '.git', 'ploinky-failed', filename];
+    const opened = [];
+    let mount;
+    let content = { type: 'absent' };
+    function inspect(target, isFile, optional = false) {
+        const before = fs.lstatSync(target, statOptions);
+        if (!before && optional) return false;
+        if (!(isFile ? before?.isFile() : before?.isDirectory())) throw changed();
+        const fd = fs.openSync(target, isFile ? fileFlags : directoryFlags);
+        opened.push({ fd, target, before });
+        const mountId = /^mnt_id:\s+(\d+)$/mu.exec(fs.readFileSync(`/proc/self/fdinfo/${fd}`, 'utf8'))?.[1];
+        mount ??= mountId;
+        if (!mountId || mountId !== mount || !samePatchEntry(before, fs.fstatSync(fd, statOptions))) throw changed();
+        if (isFile) content = readPatchFile(fd, before);
+        return true;
+    }
+    try {
+        inspect(path.resolve(workspaceRoot), false);
+        let missing;
+        for (const [index, part] of parts.entries()) {
+            const target = `/proc/self/fd/${opened.at(-1).fd}/${part}`;
+            if (!inspect(target, index === parts.length - 1, index >= parts.length - 2)) {
+                missing = target;
+                break;
+            }
+        }
+        if (missing && fs.lstatSync(missing, statOptions)) throw changed();
+        for (const { target, before } of opened.toReversed()) {
+            if (!samePatchEntry(before, fs.lstatSync(target, statOptions))) throw changed();
+        }
+        return content;
+    } catch {
+        throw changed();
+    } finally {
+        for (const { fd } of opened.reverse()) fs.closeSync(fd);
+    }
+}
 
 export async function readLive(prep, options = {}) {
     const directories = directoryVersions(prep.entry, prep.captureOptions);
@@ -26,8 +94,9 @@ function writerArgs(ctx, operationId) {
 async function write(ctx, role, changes) {
     if (!changes.length) return [];
     const operationId = id();
-    ctx.save({ pendingWriter: { operationId, role } });
-    const result = await (ctx.api.applyDelta || applyDelta)({ ...writerArgs(ctx, operationId), changes });
+    ctx.save({ pendingWriter: { operationId, role, guarded: Boolean(ctx.withWriterClaim) } });
+    const apply = () => (ctx.api.applyDelta || applyDelta)({ ...writerArgs(ctx, operationId), changes });
+    const result = await (ctx.withWriterClaim ? ctx.withWriterClaim(apply) : apply());
     if (result.exit === 4) throw failure(result.code, true);
     ctx.save({ pendingWriter: null, ...(role === 'apply' && result.exit === 0 ? { liveChanged: true } : {}) });
     if (result.exit !== 0) throw failure(result.code);
@@ -75,10 +144,23 @@ export function resumePreparation(ctx) {
 export async function recoverPendingWriter(ctx) {
     const pending = ctx.record.pendingWriter;
     if (!pending) return;
-    const result = await (ctx.api.recoverOperation || recoverOperation)(writerArgs(ctx, pending.operationId));
+    const disposition = ctx.journal.writerDisposition(pending.operationId);
+    // Old helpers had no quiescence claim. A dead parent does not prove its
+    // helper has exited, even if that helper has not yet created a journal.
+    if (!pending.guarded && !ctx.legacyWriterRunEnded && disposition !== 'finished') {
+        throw failure('writer_quiescence_required', true);
+    }
+    if (pending.role === 'apply' && (disposition === 'private' || disposition === 'absent')) {
+        ctx.save({ pendingWriter: null });
+        return;
+    }
+    ctx.prep ??= ctx.api.resumePreparation(ctx);
+    const recover = () => (ctx.api.recoverOperation || recoverOperation)(writerArgs(ctx, pending.operationId));
+    const result = await (ctx.withWriterClaim ? ctx.withWriterClaim(recover) : recover());
     // The intent is durable before the helper makes its own operation directory.
     if (result.exit !== 0 && result.code !== 'unknown_operation') throw failure(result.code, true);
-    ctx.save({ pendingWriter: null });
+    const noEffect = result.code === 'unknown_operation' || ['refused', 'no_effects'].includes(result.terminal);
+    ctx.save({ pendingWriter: null, ...(pending.role === 'apply' && !noEffect ? { liveChanged: true } : {}) });
 }
 
 export async function restoreMaterial(ctx) {
@@ -98,11 +180,12 @@ export async function restoreMaterial(ctx) {
     if (prep.entry.state === 'legacy-copy') {
         ctx.journal.saveLegacyPatch(patch);
     } else {
-        const path = '.git/ploinky-failed/' + opId + '.patch';
+        const filename = opId + '.patch';
         const after = { type: 'file', data: patch, mode: 0o644 };
-        const already = await (ctx.api.applyDelta || applyDelta)({ ...writerArgs(ctx, id()),
-            changes: [{ path, before: after, after }], dryRun: true });
-        if (already.exit !== 0) await write(ctx, 'patch', [{ path, before: { type: 'absent' }, after }]);
+        const before = readFailedPatch(prep, filename);
+        if (before.type === 'absent' || !before.data.equals(patch)) {
+            await write(ctx, 'patch', [{ path: '.git/ploinky-failed/' + filename, before, after }]);
+        }
     }
     await write(ctx, 'restore', treeDelta(prep.store, live, prep.rollback));
     const restored = await ctx.api.readLive(prep);

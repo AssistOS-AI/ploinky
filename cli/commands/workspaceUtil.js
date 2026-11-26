@@ -2053,6 +2053,7 @@ function ensureGraphNodesEnabled(graph, reg, {
   unavailableNodeIds = new Set(),
   logLine = (line) => console.log(line),
   supersededNoWaitRuns = [],
+  stoppedKeys = new Set(),
   readRuntimePredecessorImpl = readRuntimePredecessor,
   writeRuntimePredecessorImpl = writeRuntimePredecessor,
   retireRuntimePredecessorImpl = retireRuntimePredecessor,
@@ -2092,8 +2093,9 @@ function ensureGraphNodesEnabled(graph, reg, {
     const expectedExecution = hasExplicitExecutionMode
       ? resolveGraphNodeExecutionRecord(node, executionRecordOptions)
       : resolveRetainedGraphNodeExecutionRecord(node, existing.rec, executionRecordOptions);
-    const executionChanged = executionRecordDiffers(existing.rec, expectedExecution);
-    const profileChanged = Boolean(node.profile && existing.rec.profile !== node.profile);
+    const keepStopped = stoppedKeys.has(existing.key);
+    const executionChanged = !keepStopped && executionRecordDiffers(existing.rec, expectedExecution);
+    const profileChanged = !keepStopped && Boolean(node.profile && existing.rec.profile !== node.profile);
     const executionDifferences = executionChanged
       ? executionRecordDifferences(existing.rec, expectedExecution)
       : [];
@@ -2124,7 +2126,7 @@ function ensureGraphNodesEnabled(graph, reg, {
     const hardwareUnavailable = unavailableNodeIds.has(node.id)
       && (runtimeReplacementOptions?.containerExistsImpl || dockerSvc.containerExists)(existing.key);
     let runtimeReason = '';
-    if (!executionChanged && !profileChanged) {
+    if (!keepStopped && !executionChanged && !profileChanged) {
       runtimeReason = hardwareUnavailable
         ? 'hardwareUnavailable'
         : superseded
@@ -3012,6 +3014,19 @@ function workspaceStartTargets({ graph, registry, additionalNodes }) {
   return [...graph.nodes.values(), ...(additionalNodes || [])].map(node => graphNodeRegistryKey(node, registry));
 }
 
+export function assertRollbackStartGraph(start, runningKeys, stoppedKeys) {
+  const targets = workspaceStartTargets(start);
+  if (targets.length !== runningKeys.size + stoppedKeys.size
+      || new Set(targets).size !== targets.length
+      || targets.some(key => !runningKeys.has(key) && !stoppedKeys.has(key))) {
+    throw new Error('restore_runtime_graph_changed');
+  }
+  const keyOf = nodeId => graphNodeRegistryKey(start.graph.nodes.get(nodeId), start.registry);
+  if (blockingEdgesFromGraph(start.graph, keyOf).some(edge => runningKeys.has(edge.fromKey) && stoppedKeys.has(edge.toKey))) {
+    throw new Error('restore_required_runtime_stopped');
+  }
+}
+
 function sourcePreparationTargets(staticAgent) {
   // A child can prepare an existing, scoped graph. Its owner must prepare any
   // missing sources before delegating a start whose target set can be proved.
@@ -3034,6 +3049,9 @@ async function startWorkspace(staticAgentArg, portArg, {
   expectedConsumerKeys,
   noWaitLaunches,
   onPreparedIdentity,
+  rollbackStoppedKeys,
+  onRuntimeLaunch,
+  originallyStopped,
 } = {}) {
   // Acquire every declared dependency source before resolving the complete
   // graph. A fresh workspace cannot admit repositories that do not exist yet.
@@ -3045,7 +3063,11 @@ async function startWorkspace(staticAgentArg, portArg, {
     staticAgentArg || workspaceSvc.getConfig()?.static?.agent || '',
   ).trim();
   const consumerKeys = expectedConsumerKeys === undefined ? null : new Set(expectedConsumerKeys);
+  if (rollbackStoppedKeys && !consumerKeys) throw new Error('restore_runtime_graph_changed');
+  const stoppedKeys = new Set(rollbackStoppedKeys);
+  const mayLaunch = key => !rollbackStoppedKeys || consumerKeys.has(key);
   const observesLaunch = key => beforeStart && (!consumerKeys || consumerKeys.has(key));
+  const recordsLaunch = key => onRuntimeLaunch && originallyStopped?.includes(key);
   if (!requestedStaticAgent) {
     throw new Error('start: missing static agent or port. Usage: start <staticAgent> <port> (first time).');
   }
@@ -3100,6 +3122,7 @@ async function startWorkspace(staticAgentArg, portArg, {
       .map(({ containerName, pid }) => `${containerName} (${pid ? `pid ${pid}` : 'pid not yet published'})`).join(', ')}`);
   }
   const lockedStart = preflightWorkspaceStartRuntimeCapabilities(staticAgentArg);
+  if (rollbackStoppedKeys) assertRollbackStartGraph(lockedStart, consumerKeys, stoppedKeys);
   if (preserveSources) {
     const missing = lockedStart.skippedEnabledAgents[0] || lockedStart.unresolvedDependencies[0];
     if (missing) throw sourceMovementRefused(missing.ref || missing.parentRef, 'required agent source could not be resolved');
@@ -3283,9 +3306,8 @@ async function startWorkspace(staticAgentArg, portArg, {
 
     const waitClassification = classifyDependencyGraphWaitMode(dependencyGraph);
     const extraRuntimeNodes = lockedStart.additionalNodes;
-    const mpsGraphNodes = () => [...dependencyGraph.nodes.values(), ...extraRuntimeNodes].map((node) => {
-      return { key: graphNodeRegistryKey(node, reg, dockerSvc.getAgentContainerName), node };
-    });
+    const mpsGraphNodes = () => [...dependencyGraph.nodes.values(), ...extraRuntimeNodes]
+      .map(node => ({ key: graphNodeRegistryKey(node, reg, dockerSvc.getAgentContainerName), node }));
     const prepareGraphMps = async () => recordMpsGraphPreparation(
       await prepareMpsGraph({ nodes: mpsGraphNodes(), networkLifecycleCapability }),
       { availability: graphAvailability, unavailableNodeIds },
@@ -3300,6 +3322,7 @@ async function startWorkspace(staticAgentArg, portArg, {
       supersededNoWaitRuns,
       runtimeReplacementReason: mpsReplacementReason,
       onPreparedIdentity,
+      stoppedKeys,
     });
     workspacePreparationLease = preparedGraph?.preparedGeneration?.preparationLease || null;
     if (preparedGraph?.preparedGeneration?.selector?.state !== 'inactive') {
@@ -3310,10 +3333,12 @@ async function startWorkspace(staticAgentArg, portArg, {
     // exists. This hook may populate values consumed by startup config
     // providers, but it must never observe raw candidate files before their
     // coordinated generation has been captured and validated.
-    try {
-      runStaticAgentPreinstall(cfg0.static.agent);
-    } catch (preErr) {
-      throw new Error(`start: static preinstall preflight failed: ${preErr?.message || preErr}`);
+    if (mayLaunch(admittedStaticContainer)) {
+      try {
+        runStaticAgentPreinstall(cfg0.static.agent);
+      } catch (preErr) {
+        throw new Error(`start: static preinstall preflight failed: ${preErr?.message || preErr}`);
+      }
     }
 
     try {
@@ -3349,7 +3374,7 @@ async function startWorkspace(staticAgentArg, portArg, {
       {
         deferredNodeIds: waitClassification.noWait,
         additionalNodes: extraRuntimeNodes,
-        graphEnableOptions: { unavailableNodeIds, supersededNoWaitRuns, onPreparedIdentity },
+        graphEnableOptions: { unavailableNodeIds, supersededNoWaitRuns, onPreparedIdentity, stoppedKeys },
         runtimeReplacementReason: mpsReplacementReason,
       },
     );
@@ -3475,6 +3500,8 @@ async function startWorkspace(staticAgentArg, portArg, {
             networkLifecycleCapability,
             preserveSources,
             expectedImageId: expectedImages ? restartImageFor(expectedImages, name) : undefined,
+            ...(recordsLaunch(name) ? { stageAlongsidePredecessor: false,
+              onRuntimeLaunch: launch => onRuntimeLaunch({ key: name, ...launch }) } : {}),
           });
           workspaceMpsRuntimes.push(runtimeResult);
           if (runtimeResult?.requiresEdgeActivation === true
@@ -3554,7 +3581,7 @@ async function startWorkspace(staticAgentArg, portArg, {
     };
 
     const { readyAgentKeys: graphReadyKeys, deferredNoWaitWaves } = await launchWorkspaceGraphWaves({
-      graphWaves,
+      graphWaves: graphWaves.map(wave => wave.filter(nodeId => mayLaunch(registryNameByNodeId.get(nodeId)))),
       nodes: dependencyGraph.nodes,
       noWaitNodeIds,
       registryNameByNodeId,
@@ -3579,7 +3606,7 @@ async function startWorkspace(staticAgentArg, portArg, {
       names: allNames,
       graphRegistryNames,
       loadManifest: loadRegistryManifest,
-      isRuntimeRunning: isRegistryRuntimeRunning,
+      isRuntimeRunning: rollbackStoppedKeys ? mayLaunch : isRegistryRuntimeRunning,
     });
     if (additionalStartup.inactiveManual.length) {
       cfg = await mergeRoutingConfig((current) => {
@@ -3605,7 +3632,8 @@ async function startWorkspace(staticAgentArg, portArg, {
       console.log(`[start] Retaining ${activeManualNames.length} explicitly active manual agent(s): ${activeManualNames.join(', ')}`);
     }
     const additional = await launchAdditionalRuntimes({
-      additionalNames: [...additionalStartup.automatic, ...activeManualNames],
+      additionalNames: rollbackStoppedKeys ? allNames.filter(name => mayLaunch(name) && !graphRegistryNames.has(name))
+        : [...additionalStartup.automatic, ...activeManualNames],
       availability: graphAvailability,
       launch: (names, options) => updateRoutes(names, options),
       readinessEntryFor: (result) => buildBlockingReadinessEntryFromNode({
@@ -3719,9 +3747,12 @@ async function startWorkspace(staticAgentArg, portArg, {
           reportHardwareOutcome(knownOutcome);
           continue;
         }
-        const launchProof = observesLaunch(registryName) ? () => beforeStart({
-          key: registryName, record: reg[registryName], manifest: node.manifest, agentPath: node.agentPath,
-        }) : undefined;
+        const launchProof = observesLaunch(registryName) ? async () => {
+          const record = reg[registryName];
+          await beforeStart({ key: registryName, record, manifest: node.manifest, agentPath: node.agentPath });
+          if (recordsLaunch(registryName)) onRuntimeLaunch({ key: registryName, record,
+            containerName: registryName, runtime: getRuntimeForAgent(node.manifest) });
+        } : undefined;
         const expectedImageId = expectedImages ? restartImageFor(expectedImages, registryName) : undefined;
         try {
           const { proof, exited } = await spawnNoWaitWorker({

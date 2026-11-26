@@ -3,8 +3,9 @@ import { createHash } from 'node:crypto';
 import { getRuntimeForAgent, isSandboxRuntime } from '../../sandbox/docker/common.js';
 import { resolveLlmRuntimeAdmissionContext, isLlmRuntimeManifest } from '../../sandbox/docker/llmRuntimeIntegration.js';
 import { inspectLocalImageId, normalizeImageId } from '../../sandbox/docker/runtimeImageIdentity.js';
-import { assertExactContainerOwnership, IMMUTABLE_CONTAINER_ID, inspectExactContainerById,
+import { assertExactContainerOwnership, IMMUTABLE_CONTAINER_ID,
     OCI_LOG_RUNTIMES } from '../../sandbox/docker/containerOwnership.js';
+import { inspectExactContainer } from '../../sandbox/docker/containerFleet.js';
 import { workspaceNetworkIdentity } from '../../sandbox/networkIdentity.js';
 import { observeSandboxRuntime } from '../../sandbox/bwrap/bwrapFleet.js';
 import { resolveManifestRuntimeProfile } from '../../utils/runtime/profileService.js';
@@ -38,25 +39,28 @@ function profileFor(manifest, record) {
 }
 
 export function observeRunningInstance(key, record, {
-    workspaceRoot, inspectContainer = inspectExactContainerById, observeSandbox = observeSandboxRuntime,
+    workspaceRoot, inspectContainer = inspectExactContainer, observeSandbox = observeSandboxRuntime,
 } = {}) {
-    const { instanceId, enableGeneration } = record;
-    if (isSandboxRuntime(record.runtime)) {
-        const runtime = instanceId && enableGeneration ? observeSandbox(key, {
-            expectedIdentity: { instanceId, enableGeneration, runtimeKind: record.runtime },
+    const { instanceId, enableGeneration, containerId, runtime } = record;
+    if (isSandboxRuntime(runtime) || !runtime) {
+        const native = instanceId && enableGeneration ? observeSandbox(key, {
+            expectedIdentity: { instanceId, enableGeneration },
         }) : null;
-        const current = runtime?.state === 'live-exact' ? runtime.record : null;
+        if (native && !['absent', 'live-exact'].includes(native.state)) throw new Error('runtime_identity_unproven');
+        const current = native?.state === 'live-exact' ? native.record : null;
         return { instanceId, enableGeneration, pid: current?.pid, start: current?.processIdentity, imageId: null };
     }
-    const { containerId, runtime } = record;
     if (!IMMUTABLE_CONTAINER_ID.test(containerId || '') || !OCI_LOG_RUNTIMES.includes(runtime)) {
         return { instanceId, enableGeneration, containerId: null, imageId: null };
     }
     const inspected = inspectContainer(runtime, containerId);
     if (!inspected) return { instanceId, enableGeneration, containerId: null, imageId: null };
+    if (typeof inspected.State?.Running !== 'boolean' || inspected.State.Restarting === true) throw new Error('runtime_identity_unproven');
+    if (!inspected.State.Running) return { instanceId, enableGeneration, containerId: null, imageId: null };
     assertExactContainerOwnership(key, record, inspected, containerId, workspaceNetworkIdentity(workspaceRoot).hash);
-    const imageId = inspected.State?.Running === true ? normalizeImageId(inspected.Image) || null : null;
-    return { instanceId, enableGeneration, containerId: imageId ? containerId : null, imageId };
+    const imageId = normalizeImageId(inspected.Image);
+    if (!imageId) throw new Error('running_image_unproven');
+    return { instanceId, enableGeneration, containerId, imageId };
 }
 
 export function observeSelectedImage(manifest, record, { inspectSelectedImage = inspectLocalImageId } = {}) {

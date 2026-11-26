@@ -93,6 +93,16 @@ test('prepares repo and target refusals before any restart scope', () => {
     }
 });
 
+test('Router callers require a registered robot-editable target and operator scope is preserved', () => {
+    for (const registryEntry of [null, { robotEditable: false }]) {
+        for (const requestSource of ['browser', 'agent']) {
+            assert.equal(run({ requestSource, registryEntry }).reasons[0]?.code, 'repository_not_editable');
+            assert.equal(run({ requestSource, registryEntry: { robotEditable: true } }).kind, 'none');
+        }
+        assert.equal(run({ requestSource: 'cli', registryEntry }).kind, 'none');
+    }
+});
+
 test('manifest container change targets only the folder and its enabled aliases', () => {
     const preparedTree = tree('new', { 'alpha/manifest.json': 'edited' }, {
         manifests: { ...manifests, alpha: { container: 'alpha:next' } },
@@ -232,4 +242,74 @@ test('planner uses captured dependencies and enforces same-operation revision pr
     assert.equal(await verifyAgentUpdateConsumer(prepared, dependencies), true);
     betaSource = Buffer.from('{"version":"changed"}');
     await assert.rejects(verifyAgentUpdateConsumer(prepared, dependencies), { code: 'content_changed' });
+});
+
+test('browser write planning and hash-only re-verification bind identical inputs until editability is revoked', async t => {
+    const { prepareAgentUpdate, verifyAgentUpdatePreparation } = await import('../../cli/commands/agentUpdate/planningInputs.mjs');
+    const { computeTreeOid, hashBlob } = await import('../../cli/utils/editableRepos/capture.mjs');
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'write-plan-')));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const source = path.join(root, repo);
+    fs.mkdirSync(path.join(source, 'alpha'), { recursive: true });
+    const baseCommit = 'b'.repeat(40);
+    const upstream = 'c'.repeat(40);
+    const manifest = Buffer.from('{}');
+    const old = Buffer.from('old');
+    const next = Buffer.from('new');
+    const snapshot = content => {
+        const entries = [['alpha/manifest.json', manifest], ['alpha/code.js', content]].map(([file, data]) =>
+            ({ path: Buffer.from(file), mode: '100644', oid: hashBlob(data) }));
+        return { entries, projectedTree: computeTreeOid(entries), readBlob: item => item.oid === hashBlob(manifest) ? manifest : content };
+    };
+    const live = snapshot(old);
+    const updated = snapshot(next);
+    const store = {
+        listTree: commit => (commit === upstream ? updated : live).entries.map(item => ({ ...item, name: item.path, type: 'file' })),
+        projectTree: commit => commit === upstream ? updated : live,
+        run(args) {
+            if (args[0] === 'merge-base') return Buffer.alloc(0);
+            assert.deepEqual(args, ['cat-file', 'blob', hashBlob(manifest)]);
+            return manifest;
+        },
+    };
+    const entry = { name: repo, path: source, registered: true, robotEditable: true, agentFolders: ['alpha'], branch: 'main' };
+    const checkout = { commit: baseCommit, symbolicRef: 'refs/heads/main', index: { checksum: 'index-digest' } };
+    let fetches = 0;
+    const modes = [];
+    const deps = {
+        resolveSource: () => ({ ...entry }), readRegistered: () => [entry], createStore: () => store,
+        readRegistry: () => ({ alpha: { type: 'agent', repoName: repo, agentName: 'alpha', instanceId: 'id', enableGeneration: '1' } }),
+        readMetadata: () => checkout, readRouting: () => ({ routes: {} }), readPolicy: () => ({}),
+        observeRunning: () => ({ instanceId: 'id', enableGeneration: '1', containerId: 'running', imageId: 'image' }),
+        observeSelected: () => ({ hasImage: true, selectedImage: 'image' }), observeHardware: () => ({ hostRequired: false }),
+        collectSources: () => [{ repo: 'managed', sourceClass: 'managed', head: baseCommit }],
+        fetchCandidate: () => { fetches++; return { commit: upstream }; },
+        capture(_entry, options) { modes.push(options.mode); return { ...live, mode: options.mode }; },
+    };
+    const boundFields = p => ({
+        repo: p.repo, agent: p.agent, entry: p.entry, preparedTree: p.candidate.projectedTree, liveTree: p.live.projectedTree,
+        checkout: { commit: p.checkout.commit, symbolicRef: p.checkout.symbolicRef, index: p.checkout.index.checksum },
+        fetchedCommit: p.fetchedCommit, rollbackTree: p.rollback.projectedTree, deployedGeneration: p.deployed?.deployedGeneration,
+        plan: p.plan, hardware: p.hardware,
+    });
+    const request = { repo, agent: 'alpha', workspaceRoot: root, requestSource: 'browser', operationId: 'd'.repeat(32) };
+    const planned = await prepareAgentUpdate({ ...request, fetch: true }, deps);
+    const verified = await verifyAgentUpdatePreparation(planned, deps);
+    assert.deepEqual(modes, ['write', 'hash-only']);
+    assert.equal(fetches, 1);
+    assert.deepEqual(boundFields(planned), boundFields(verified));
+    assert.equal(digestPlanInput(boundFields(planned)), planned.inputDigest);
+    assert.equal(digestPlanInput(boundFields(verified)), verified.inputDigest);
+    assert.equal(planned.inputDigest, verified.inputDigest);
+
+    entry.robotEditable = false;
+    for (const requestSource of ['browser', 'agent']) {
+        const refused = await prepareAgentUpdate({ ...request, requestSource }, deps);
+        assert.equal(refused.plan.reasons[0].code, 'repository_not_editable');
+    }
+    entry.registered = false;
+    const refused = await prepareAgentUpdate(request, deps);
+    assert.equal(refused.plan.reasons[0].code, 'repository_not_editable');
+    assert.deepEqual(modes, ['write', 'hash-only'], 'ineligible Router targets are refused before capture');
+    assert.notEqual((await prepareAgentUpdate({ ...request, requestSource: 'cli', noWrite: true }, deps)).plan.kind, 'refused');
 });

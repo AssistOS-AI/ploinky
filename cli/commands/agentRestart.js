@@ -21,6 +21,7 @@ import { advanceReservation, recoverReservation, releaseReservation } from '../u
 import {
     startWorkspace, settleWorkspaceBeforeRestart, waitForManifestReadiness, activatePreparedRuntimeAfterReadiness,
     cleanupFailedPreparedRuntime, admitDirectAgentRuntimeManifest,
+    assertRollbackStartGraph, preflightWorkspaceStartRuntimeCapabilities,
 } from './workspaceUtil.js';
 import {
     ACCEPT_FAILED_DRAIN_FLAG, refreshRouteAgentPath,
@@ -51,7 +52,7 @@ export function restartEnabledAgent(key, options = {}) {
 }
 
 export async function restartAgent(agentName, {
-    acceptedFailedDrain, exactRecord = null, beforeStart, beforeDowntime, expectedImageId, preserveSources = false,
+    acceptedFailedDrain, exactRecord = null, beforeStart, beforeDowntime, expectedImageId, preserveSources = false, onRuntimeLaunch,
 } = {}) {
     const registryRecord = exactRecord || agentsSvc.resolveEnabledAgentRecord(agentName);
     let resolved;
@@ -96,6 +97,7 @@ export async function restartAgent(agentName, {
         throw new Error(`${ACCEPT_FAILED_DRAIN_FLAG} applies only to a managed container; ${agentRuntime} runtimes have no targeted drain.`);
     }
     const launchInput = { key: containerName, record: registryRecord?.record, manifest, agentPath: path.dirname(resolved.manifestPath) };
+    const recordLaunch = onRuntimeLaunch ? launch => onRuntimeLaunch({ key: containerName, ...launch }) : undefined;
     if (expectedImageId && isSandboxRuntime(agentRuntime)) {
         throw new Error(`Agent '${agentName}' does not launch a container image.`);
     }
@@ -142,6 +144,7 @@ export async function restartAgent(agentName, {
                         networkLifecycleCapability,
                         expectedPredecessor: registeredRuntimeTuple(registryRecord?.record),
                         preserveSources,
+                        onRuntimeLaunch: recordLaunch,
                     });
                     try {
                         await waitForManifestReadiness({
@@ -206,6 +209,7 @@ export async function restartAgent(agentName, {
                     networkLifecycleCapability,
                     expectedPredecessor: registeredRuntimeTuple(registryRecord?.record),
                     preserveSources,
+                    onRuntimeLaunch: recordLaunch,
                 });
                 const {
                     containerName: newContainerName,
@@ -268,7 +272,8 @@ export async function restartAgent(agentName, {
             }, () => reconcileExactHardwareInstance({
                 key: registryRecord.containerName,
                 record: structuredClone(registryRecord.record),
-            }, { origin: 'cli', acceptedFailedDrain, beforeStart, beforeDowntime, expectedImageId, preserveSources }));
+            }, { origin: 'cli', acceptedFailedDrain, beforeStart, beforeDowntime, expectedImageId, preserveSources,
+                onRuntimeLaunch: recordLaunch }));
             console.log('✓ Agent restarted.');
             return result;
         } catch (e) {
@@ -282,9 +287,10 @@ export async function restartAgent(agentName, {
 
 export async function restartWorkspace({
     beforeStart, beforeDowntime, onPreparedIdentity, expectedImages, expectedConsumerKeys, recoverReservation: recoveryId,
-    preserveSources = true,
+    preserveSources = true, rollbackStoppedKeys, onRuntimeLaunch, originallyStopped,
 } = {}, {
     readConfig = workspaceSvc.getConfigSnapshot, verifySources = verifyWorkspaceSourcesPresent,
+    readStartGraph = preflightWorkspaceStartRuntimeCapabilities,
     settle = settleWorkspaceBeforeRestart, inactivate = inactivateEdgeRoutingGeneration,
     publishResult = writeCoreResult,
     resolvePort = resolvePersistedRouterPort, recover = recoverReservation,
@@ -305,6 +311,9 @@ export async function restartWorkspace({
             throw error;
         }
     }
+    if (rollbackStoppedKeys?.length) {
+        assertRollbackStartGraph(readStartGraph(cfg.static.agent), new Set(expectedConsumerKeys), new Set(rollbackStoppedKeys));
+    }
     resolvePort();
     const carrier = recoveryId ? await recover({
         kind: 'recovery', reservationId: recoveryId, inspectLease: inspectWorkspaceStartLock,
@@ -323,7 +332,7 @@ export async function restartWorkspace({
         inactivate('cli-workspace-restart');
         console.log('[restart] Stopping Router and configured agents...');
         stopRouter();
-        const stopped = stopAgents();
+        const stopped = rollbackStoppedKeys ? stopAgents({ excludedKeys: rollbackStoppedKeys }) : stopAgents();
         if (stopped.length) {
             console.log('[restart] Stopped containers:');
             for (const name of stopped) console.log(` - ${name}`);
@@ -332,7 +341,7 @@ export async function restartWorkspace({
         }
         const result = await start(undefined, undefined, {
             restarting: true, killRouterIfRunning: stopRouter, preserveSources, beforeStart, expectedImages,
-            expectedConsumerKeys, noWaitLaunches, onPreparedIdentity,
+            expectedConsumerKeys, noWaitLaunches, onPreparedIdentity, rollbackStoppedKeys, onRuntimeLaunch, originallyStopped,
         });
         if (noWaitLaunches) {
             await waitForNoWait({ operation: 'workspace-restart' });

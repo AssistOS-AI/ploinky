@@ -49,9 +49,14 @@ async function fixture(t, options = {}) {
     const newTool = { agent: 'alpha', tool: 'new', source: 'mcp-config', createdBy: 'router:boot' };
     const originalTools = [{ agent: 'alpha', tool: 'old', source: 'admin' }];
     let policy = [...originalTools];
+    function interruptBeforeMutation() {
+        assert.equal(authority.markReservationRecoveryIfForeign({ reason: 'host-stop', carrier: null }).marked, true);
+        throw new Error('interrupted');
+    }
     const api = {
         plan(request) {
             order.push('plan');
+            if (options.interrupt === 'before-journal') interruptBeforeMutation();
             prep = { repo: 'fixture', entry: { name: 'fixture', path: root }, workspaceRoot: root, plan,
                 request, candidate: proposed, live: proposed, rollback: before, instanceRepos: { alpha: 'fixture', beta: 'other' },
                 otherSourceSnapshots: options.whole ? { other: peer } : {} };
@@ -115,16 +120,41 @@ async function fixture(t, options = {}) {
             }
         },
     };
+    if (options.noEffectWriter) {
+        const { recoverPendingWriter } = await import('../../cli/commands/agentUpdate/material.mjs');
+        api.resumePreparation = () => { throw new Error('no_effect_recovery_consulted_checkout'); };
+        api.applyCandidate = ctx => {
+            const writerId = '7'.repeat(32);
+            ctx.save({ pendingWriter: { operationId: writerId, role: 'apply', guarded: options.noEffectWriter !== 'legacy' } });
+            if (!['absent', 'legacy'].includes(options.noEffectWriter)) {
+                const directory = path.join(ctx.journal.writers, writerId);
+                fs.mkdirSync(directory, { mode: 0o700 });
+                const first = options.noEffectWriter !== 'settled-empty' ? { event: 'prepared', paths: ['YQ=='] }
+                    : { event: 'recovery_complete', reason: 'no_effects' };
+                const events = [first];
+                if (options.noEffectWriter === 'staged') {
+                    events.push({ event: 'created', step: 'temp', index: 0, staged: 'stage-0-0123456789ab' });
+                }
+                fs.writeFileSync(path.join(directory, 'journal.jsonl'), events.map(e => JSON.stringify(e) + '\n').join(''), { mode: 0o600 });
+            }
+            throw new Error('interrupted');
+        };
+        api.recoverPendingWriter = recoverPendingWriter;
+        api.recoverOperation = () => options.noEffectWriter === 'absent' ? { exit: 1, code: 'unknown_operation' }
+            : { exit: 0, code: 'recovered' };
+    }
     if (options.spyMetadata) api.syncMetadata = () => { metadataCalls++; return { status: 'staged' }; };
     const opId = '8'.repeat(32);
     const request = { viaHost: options.host, repo: 'fixture', agent: 'alpha', operationId: opId, requestSource: 'cli' };
-    const services = { admission: authority, api, workspaceRoot: root, inspectLease: () => null };
-    return { run: () => runAgentUpdate(request, services), authority, order,
+    const services = { admission: authority, api, workspaceRoot: root, inspectLease: () => null,
+        beforeMutation: options.interrupt === 'after-journal' ? interruptBeforeMutation : options.beforeMutation };
+    return { run: () => runAgentUpdate(request, services), authority, order, liveTree: () => active.projectedTree,
         recover: async overrides => {
             dead.add(pid++);
             return runAgentUpdate({ recover: opId, requestSource: 'cli', ...overrides }, services);
         },
         finish: (carrier, graph) => finishHostAgentUpdate(opId, graph, { ...services, carrier }), metadataCalls: () => metadataCalls,
+        journalFile: path.join(dataDir, 'agent-updates/operations', opId, 'journal.json'),
         baseline: () => JSON.parse(fs.readFileSync(path.join(dataDir, 'agent-updates/baselines/fixture.json'), 'utf8')),
         journal: () => JSON.parse(fs.readFileSync(path.join(dataDir, 'agent-updates/operations', opId, 'journal.json'), 'utf8')) };
 }
@@ -247,4 +277,59 @@ test('directory ctime detects a transient source file that no longer exists at r
     const key = Buffer.from('alpha').toString('hex');
     const before = { entries: [], directories: { [key]: '1:2:3' } };
     assert.deepEqual(changedDuringLaunch(before, { entries: [], directories: { [key]: '1:2:4' } }), ['alpha']);
+});
+
+for (const [scenario, options] of [
+    ['before creating its journal', { interrupt: 'before-journal' }],
+    ['after recording verified rollback material', { interrupt: 'after-journal' }],
+    ['after an apply intent whose writer never started', { noEffectWriter: 'absent' }],
+    ['after writer preparation and before its first live intent', { noEffectWriter: 'prepared' }],
+    ['after private inode staging and before its first live placement', { noEffectWriter: 'staged' }],
+    ['after a durable no-effects writer recovery and before clearing intent', { noEffectWriter: 'settled-empty' }],
+]) {
+    test(`typed recovery releases an operation interrupted ${scenario} without undoing live edits`, async t => {
+        const f = await fixture(t, options);
+        const robotEdit = f.liveTree();
+        assert.equal((await f.run()).exit, 4);
+        assert.equal(f.authority.showReservation().phase, 'recovery-required');
+        const recovered = await f.recover({ repo: 'fixture', agent: 'alpha' });
+        assert.equal(recovered.exit, 0, JSON.stringify(recovered));
+        assert.equal(recovered.outcome, 'released');
+        assert.equal(recovered.codeActivated, false);
+        assert.equal(f.liveTree(), robotEdit);
+        assert.ok(!f.order.includes('restore') && !f.order.includes('restart'));
+        assert.equal(f.authority.showReservation(), null);
+    });
+}
+
+test('pre-mutation verification failure leaves a settled refusal receipt for retention', async t => {
+    const f = await fixture(t, { beforeMutation() { throw new Error('edge_generation_changed'); } });
+    const outcome = await f.run();
+    assert.equal(outcome.exit, 1);
+    assert.equal(f.authority.showReservation(), null);
+    assert.deepEqual(f.journal().terminal, outcome);
+});
+
+test('typed recovery distinguishes a never-started journal from a lost post-mutation journal', async t => {
+    const absent = await fixture(t, { interrupt: 'before-journal' });
+    assert.equal((await absent.run()).exit, 4);
+    assert.equal((await absent.recover()).outcome, 'released');
+    assert.equal(absent.journal().terminal.outcome, 'released');
+    const lost = await fixture(t, { fail: true, restoreMismatch: true });
+    assert.equal((await lost.run()).exit, 4);
+    fs.unlinkSync(lost.journalFile);
+    const outcome = await lost.recover();
+    assert.equal(outcome.exit, 4);
+    assert.deepEqual(outcome.warnings, ['update_journal_missing']);
+    assert.equal(lost.authority.showReservation().phase, 'recovery-required');
+});
+
+test('legacy pending writer with no proven terminal or ended Box cannot be released on missing writer state', async t => {
+    const f = await fixture(t, { noEffectWriter: 'legacy' });
+    assert.equal((await f.run()).exit, 4);
+    const outcome = await f.recover();
+    assert.equal(outcome.exit, 4);
+    assert.deepEqual(outcome.warnings, ['writer_quiescence_required']);
+    assert.ok(!f.order.includes('restore'));
+    assert.equal(f.authority.showReservation().phase, 'recovery-required');
 });

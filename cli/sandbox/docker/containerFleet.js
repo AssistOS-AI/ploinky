@@ -496,10 +496,11 @@ function stopSandboxRuntimes(runtimeKeys, { timeout }) {
     return outcomes;
 }
 
-function stopConfiguredAgents({ fast = false } = {}) {
+function stopConfiguredAgents({ fast = false, excludedKeys = [] } = {}) {
     const agents = loadAgents();
     const entries = Object.entries(agents || {})
-        .filter(([name, rec]) => rec && (rec.type === 'agent' || rec.type === 'agentCore') && typeof name === 'string' && !name.startsWith('_'));
+        .filter(([name, rec]) => rec && (rec.type === 'agent' || rec.type === 'agentCore')
+            && !name.startsWith('_') && !excludedKeys.includes(name));
 
     // Handle sandbox (bwrap/seatbelt) agents first
     const bwrapStopped = [];

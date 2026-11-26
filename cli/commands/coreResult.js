@@ -13,11 +13,14 @@ function normalizeAgentUpdate(result) {
     if (!updateExits.has(exitCode) || !updateScopes.has(restartScope) || typeof codeActivated !== 'boolean'
         || (operationId !== null && (typeof operationId !== 'string' || !noncePattern.test(operationId)))) return null;
     if (hostContinuation === null) return { exitCode, restartScope, codeActivated, operationId, hostContinuation };
-    const { reservationId, tokenFile, opId } = hostContinuation;
+    const { reservationId, tokenFile, opId, preserveStopped } = hostContinuation;
     if (restartScope !== 'whole' || ![0, 3, 5].includes(exitCode) || opId !== operationId || !noncePattern.test(opId)
         || typeof reservationId !== 'string' || !noncePattern.test(reservationId)
-        || tokenFile !== `.ploinky/data/reservations/${reservationId}/token`) return null;
-    return { exitCode, restartScope, codeActivated, operationId, hostContinuation: { reservationId, tokenFile, opId } };
+        || tokenFile !== `.ploinky/data/reservations/${reservationId}/token`
+        || (preserveStopped !== undefined && (preserveStopped !== true || exitCode !== 3))) return null;
+    return { exitCode, restartScope, codeActivated, operationId, hostContinuation: {
+        reservationId, tokenFile, opId, ...(preserveStopped ? { preserveStopped } : {}),
+    } };
 }
 
 function normalizeCoreResult(kind, result) {

@@ -94,6 +94,10 @@ function hasUnpersistedTool(instance, preparedTree, persistedPolicy) {
         tools.some(tool => !Object.hasOwn(persistedPolicy, `${routeKey} ${tool}`))));
 }
 
+export function requiresEditableTarget(requestSource, registryEntry) {
+    return (requestSource === 'agent' || requestSource === 'browser') && registryEntry?.robotEditable !== true;
+}
+
 // Runtime identity is independent from the selected image reference. A mutable
 // tag can move while all instance identities and source paths remain unchanged.
 export function classifyAgentUpdate({
@@ -127,7 +131,7 @@ export function classifyAgentUpdate({
     const refuse = (code, detail) => result('refused', [], [{ code, ...(detail ? { detail } : {}) }]);
 
     if (hostOnly) return refuse('host_only');
-    if (requestSource === 'agent' && !registryEntry) return refuse('repository_not_editable');
+    if (requiresEditableTarget(requestSource, registryEntry)) return refuse('repository_not_editable');
     const absent = enabled.find(({ agent }) => !Object.hasOwn(preparedTree.manifests, agent));
     if (absent) return refuse('enabled_agent_removed', absent.key);
     const baked = changes.find(file => (registryEntry?.imageBaked || []).some(glob => matchesGlob(file, glob)));

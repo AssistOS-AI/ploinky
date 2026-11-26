@@ -200,7 +200,8 @@ test('GET lists exact registered, enabled targets once across aliases', async ()
             missing: { repo: 'editable', agent: 'missing', hostPath: path.join(root, 'missing'), container: 'missing' },
         } },
     };
-    const entries = [{ name: 'editable', path: root }];
+    const entries = [{ name: 'editable', path: root, robotEditable: true },
+        { name: 'other', path: path.dirname(outside), robotEditable: false }];
     const agents = [{ repo: 'editable', agent: 'agent', updatable: true, drift: null }];
     assert.deepEqual(listAgentUpdateTargets(active, { entries }), agents);
     assert.deepEqual((await dispatch({ method: 'GET', options: {

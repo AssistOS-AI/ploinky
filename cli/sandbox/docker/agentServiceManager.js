@@ -4074,6 +4074,7 @@ function ensureAgentService(agentName, manifest, agentPath, options = {}) {
             }, { preparationLease: options.preparationLease });
             sandboxRuntimeIdentity = runtimeIdentity;
             sandboxStagedRegistryRecord = capturePreparedRegistryRecord(containerName, runtimeIdentity);
+            options.onRuntimeLaunch?.({ containerName, runtime: agentRuntime, record: runtimeIdentity });
             sandboxRequiresEdgeActivation = requiresEdgeActivation;
             sandboxCleanupReceipt = beginCandidateLifecycle({
                 runtimeKind: agentRuntime,
@@ -4677,6 +4678,7 @@ function ensureAgentService(agentName, manifest, agentPath, options = {}) {
         clearLivenessState(containerName);
     }
 
+        options.onRuntimeLaunch?.({ containerName, runtime, record: runtimeIdentity });
         started = startAgentContainer(agentName, manifest, agentPath, {
             publish: additionalPorts,
             publishMappings: additionalPortMappings,

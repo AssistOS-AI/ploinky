@@ -31,11 +31,30 @@ function successor(before, after) {
     return Boolean(after.pid && after.start && (after.pid !== before?.pid || after.start !== before?.start));
 }
 
-export function verifyRuntimeSet({ previous, current, restarted, expectedImages, dependencies = [] }) {
+export function hasLiveRuntime(identity) {
+    return Boolean(identity?.containerId || (identity?.pid && identity?.start));
+}
+
+export function rollbackRuntimeKeys(instances, original) {
+    const running = [];
+    const stopped = [];
+    for (const key of instances) {
+        if (!original[key]?.instanceId || !original[key]?.enableGeneration) throw new Error('original_runtime_unproven');
+        (hasLiveRuntime(original[key]) ? running : stopped).push(key);
+    }
+    return { running, stopped };
+}
+
+export function verifyRuntimeSet({ previous, current, restarted, expectedImages, dependencies = [], stopped = [] }) {
     const expected = [...new Set([...Object.keys(previous), ...dependencies])].sort();
     if (!isDeepStrictEqual(Object.keys(current).sort(), expected)) throw new Error('instance_set_changed');
     for (const key of Object.keys(previous)) {
-        if (!restarted.includes(key)) {
+        if (stopped.includes(key)) {
+            const identity = current[key];
+            if (!identity.instanceId || !identity.enableGeneration || hasLiveRuntime(identity)) {
+                throw new Error('restore_stopped_runtime_unproven');
+            }
+        } else if (!restarted.includes(key)) {
             if (!isDeepStrictEqual(previous[key], current[key])) throw new Error('unrelated_instance_changed');
         } else {
             if (!successor(previous[key], current[key])) throw new Error('successor_identity_unproven');

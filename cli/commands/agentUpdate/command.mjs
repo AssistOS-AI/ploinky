@@ -3,6 +3,7 @@ import { AGENT_UPDATE_HOST_PREVIEW_ENV, parseAgentUpdateRef } from '../updateReq
 import { writeCoreResult } from '../coreResult.js';
 import { PLOINKY_WORKSPACE_ROOT } from '../../utils/config.js';
 import { requireInitializedWorkspace } from '../bootstrapPolicy.mjs';
+import { sanitizeControlDiagnosticText } from '../../utils/diagnosticText.js';
 
 const UPDATE_EXITS = new Set([0, 1, 3, 4, 5]);
 
@@ -22,7 +23,7 @@ export function printAgentUpdateResult(result, {
     if (result.plan) write(`${JSON.stringify(result.plan, null, 2)}\n`);
     if (result.recoveryId) writeError(`Recover with: ploinky update agent --recover ${result.recoveryId}\n`);
     for (const warning of result.warnings || []) writeError(`${warning}\n`);
-    if (result.windowPaths?.length) writeError(`Launch window: ${result.windowPaths.join(', ')}\n`);
+    if (result.windowPaths?.length) writeError(`Launch window: ${sanitizeControlDiagnosticText(result.windowPaths.join(', '))}\n`);
 }
 
 export async function runAgentUpdateCommand(request, {

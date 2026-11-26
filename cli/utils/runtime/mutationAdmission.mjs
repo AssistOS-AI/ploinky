@@ -303,6 +303,20 @@ export function createMutationAdmission({
         return runWithClaim(state, claim, fn);
     }
 
+    // Keep cleanup decisions and publication under the same lock as admission.
+    // The callback gets only the protected operation ID, never its capability.
+    function withAgentUpdateRetentionLock(fn, { failFast = false, requireQuiescent = false } = {}) {
+        return state.locked(actor => {
+            const reservation = readReservation();
+            if (reservation?.kind === 'agent-update' && !RESERVATION_ID.test(reservation.opId || '')) {
+                throw state.invalid('Invalid agent update operation ID in reservation');
+            }
+            if (!requireQuiescent || !workersPresent(actor, { excludeHeld: true })) {
+                return fn(reservation?.opId ?? null);
+            }
+        }, { failFast });
+    }
+
     function recoveryAllowed(r, actor, kind, id, leaseToken) {
         if (!r || r.scope !== actor.scope) return false;
         const same = sameGeneration(r, actor);
@@ -424,6 +438,7 @@ export function createMutationAdmission({
             const token = randomBytes(32);
             const next = withOwner({
                 id: newId(), kind, ...(kind === 'workflow' ? { runId } : { opId }),
+                ...(kind === 'agent-update' ? { agentUpdateJournalWritten: false } : {}),
                 ownerTokenHash: hash(token), phase: 'reserved', recoveryReason: null,
                 instanceSet: [...new Set(instanceSet)], hostTransfer: marker ? { markerId: marker.markerId } : null,
                 ...(marker ? { hostTransferMarker: marker, agentUpdateHostHash: kind === 'agent-update' ? marker.hostTokenHash : undefined } : {}),
@@ -484,6 +499,8 @@ export function createMutationAdmission({
                     throw admissionError('PLOINKY_RESERVATION_INVALID', 'Invalid update instance set');
                 }
                 next.instanceSet = [...new Set(options.instanceSet)];
+                // The runner persists its journal before granting the first live mutation.
+                if (options.journalWritten === true) next.agentUpdateJournalWritten = true;
             }
             state.write(reservationPath, next);
             return next;
@@ -568,9 +585,11 @@ export function createMutationAdmission({
                     if (r) throw blocked(r, null, BOX_MUTATION_RESERVED);
                     throw admissionError(BOX_MUTATION_RESERVED, 'The named reservation is not recoverable');
                 }
+                const writerRunEnded = r.legacyWriterRunEnded || state.provesEndedBoxRun(r, actor, { afterQuiescence });
                 bindHostGeneration(actor, afterQuiescence);
                 const next = withOwner({
-                    ...r, phase: 'recovery-required',
+                    ...r, ...(writerRunEnded && r.kind === 'agent-update' ? { legacyWriterRunEnded: true } : {}),
+                    phase: 'recovery-required',
                     recoveryGrant: { ...requested, hostTokenHash }, hostOwnerHash: hostTokenHash,
                 }, actor, 'host');
                 return { status: 'recovery', ...carrierFor(publishRecovery(r, next).id) };
@@ -690,8 +709,9 @@ export function createMutationAdmission({
                 }
                 throw admissionError(BOX_MUTATION_RESERVED, 'The named reservation is not recoverable');
             }
+            const writerRunEnded = r.legacyWriterRunEnded || state.provesEndedBoxRun(r, actor);
             const recovering = withOwner({
-                ...r, kind, ...(kind === 'workflow' ? { runId } : {}),
+                ...r, ...(writerRunEnded && kind === 'agent-update' ? { legacyWriterRunEnded: true } : {}), kind, ...(kind === 'workflow' ? { runId } : {}),
                 phase: 'reserved', recoveryGrant: { kind, id }, hostContinuation: false,
                 agentUpdateHostHash: transferred ? hostHash(hostToken) : undefined,
             }, actor);
@@ -704,14 +724,14 @@ export function createMutationAdmission({
 
     return {
         assertMutationAdmitted, withMutationClaim, showReservation, requiresStartTargets, acquireReservation, agentUpdateHostAuthority, advanceReservation,
-        releaseReservation, markReservationRecoveryIfForeign, recordWorkflowDeployIntent,
+        releaseReservation, markReservationRecoveryIfForeign, recordWorkflowDeployIntent, withAgentUpdateRetentionLock,
         enterHostMutation, exitHostMutation, rebindReservation, recoverReservation, canRecoverReservation,
     };
 }
 
 export const {
     assertMutationAdmitted, withMutationClaim, showReservation, requiresStartTargets, acquireReservation, agentUpdateHostAuthority, advanceReservation,
-    releaseReservation, markReservationRecoveryIfForeign, recordWorkflowDeployIntent,
+    releaseReservation, markReservationRecoveryIfForeign, recordWorkflowDeployIntent, withAgentUpdateRetentionLock,
     enterHostMutation, exitHostMutation, rebindReservation, recoverReservation, canRecoverReservation,
 } = createMutationAdmission();
 

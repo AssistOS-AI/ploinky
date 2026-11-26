@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { PLOINKY_WORKSPACE_ROOT } from '../../utils/config.js';
 import { readAgentRegistrySnapshot } from '../../utils/agentRegistrySnapshot.js';
@@ -11,7 +12,7 @@ import { fetchUpstream } from '../../utils/editableRepos/trustedFetch.mjs';
 import { runWithRepositoryResolutionScope } from '../../utils/agentRepositorySource.mjs';
 import { activeAgentLibSelection } from '../../sandbox/agentLibGrant.js';
 import { AGENTLIB_ENV } from '../../../agentlib/contract.mjs';
-import { classifyAgentUpdate, digestPlanInput, validAgentUpdateBaseline } from './plan.mjs';
+import { classifyAgentUpdate, digestPlanInput, requiresEditableTarget, validAgentUpdateBaseline } from './plan.mjs';
 import { capturePlanningSnapshot, decodePlanningObject, loadSnapshotManifests, planningError,
     pathRootFromEntry, readPlanningFile, readStoredSnapshot } from './planningSnapshots.mjs';
 import { importCheckoutHead } from './planningHead.mjs';
@@ -21,6 +22,7 @@ import { collectEnabledSources, createManifestReader, enabledRegistryEntries, pl
 import { describePlanningPrivileges, hostPlanningFacts, observeRunningInstance, observeSelectedImage,
     readPersistedPolicy } from './planningRuntime.mjs';
 import { selectRollbackTarget } from './rollbackTarget.mjs';
+import { retirePreviewCapture } from './retention.mjs';
 export { persistPreview, previewAgentUpdate } from './planningPreview.mjs';
 
 const CORE_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
@@ -193,15 +195,21 @@ export function observeRuntimeIdentities({ workspaceRoot = PLOINKY_WORKSPACE_ROO
 }
 
 export async function prepareAgentUpdate({ repo, agent, requestSource = 'cli', viaHost = false, noWrite = false,
-    fetch = false, operationId, pinnedCommit = null, workspaceRoot = PLOINKY_WORKSPACE_ROOT } = {}, dependencies = {}) {
+    fetch = false, operationId, preview = false, pinnedCommit = null, workspaceRoot = PLOINKY_WORKSPACE_ROOT } = {}, dependencies = {}) {
     if (!safeName(repo) || !safeName(agent)) throw planningError('invalid_agent_ref');
     if (noWrite && fetch) throw planningError('fetch_requires_write');
     if (operationId && !safeName(operationId)) throw planningError('invalid_operation_id');
-    const request = { repo, agent, requestSource, viaHost, workspaceRoot, operationId };
+    const request = { repo, agent, requestSource, viaHost, workspaceRoot, operationId, ...(preview && { preview }) };
     if (isHostSource(repo)) return { ...refusedPreparation(repo, request, 'host_only'), noWrite };
-    const result = await runWithRepositoryResolutionScope(() =>
-        collectPreparation(request, { noWrite, fetch, pinnedCommit }, dependencies));
-    return { ...result, noWrite };
+    const previewCapture = preview && !noWrite ? { id: randomBytes(16).toString('hex') } : null;
+    try {
+        const result = await runWithRepositoryResolutionScope(() =>
+            collectPreparation(request, { noWrite, fetch, pinnedCommit, previewCapture }, dependencies));
+        return { ...result, noWrite, ...(previewCapture && { previewCapture }) };
+    } catch (error) {
+        if (previewCapture) retirePreviewCapture({ previewCapture });
+        throw error;
+    }
 }
 
 async function collectPreparation(request, options, {
@@ -212,7 +220,7 @@ async function collectPreparation(request, options, {
     observeSelected = observeSelectedImage, observeHardware = hostPlanningFacts, resolveAgent,
 } = {}) {
     const { repo, agent, requestSource, workspaceRoot, operationId } = request;
-    const { noWrite, fetch, pinnedCommit } = options;
+    const { noWrite, fetch, pinnedCommit, previewCapture } = options;
     const registered = readRegistered({ workspaceRoot });
     let entry;
     try { entry = resolveSource(repo, registered, { workspaceRoot }); }
@@ -221,7 +229,8 @@ async function collectPreparation(request, options, {
         throw error;
     }
     if (isHostSource(repo, entry)) return refusedPreparation(repo, request, 'host_only');
-    if ((requestSource === 'agent' || fetch || pinnedCommit) && !entry.registered) {
+    const registryEntry = entry.registered ? entry : null;
+    if (requiresEditableTarget(requestSource, registryEntry) || ((fetch || pinnedCommit) && !registryEntry)) {
         return refusedPreparation(repo, request, 'repository_not_editable');
     }
     const captureOptions = { agentFolders: entry.agentFolders };
@@ -239,8 +248,11 @@ async function collectPreparation(request, options, {
     const targetInstances = instances.filter(instance => instance.repo === repo);
     const instanceRepos = Object.fromEntries(instances.map(instance => [instance.key, sources.get(instance.repo).name]));
     const store = createStore(entry.name, { workspaceRoot });
-    const ref = operationId ? `refs/ploinky/operations/${operationId}/candidate` : 'refs/ploinky/capture';
+    if (previewCapture) previewCapture.store = store;
+    const refId = previewCapture?.id ?? operationId;
+    const ref = refId ? `refs/ploinky/operations/${refId}/candidate` : 'refs/ploinky/capture';
     const live = await capture(entry, { ...captureOptions, mode: noWrite ? 'hash-only' : 'write', store, ref });
+    if (previewCapture) previewCapture.projectedTree = live.projectedTree;
     const checkout = readHead(entry, readMetadata);
     const deployedRecord = readUpdateRecord(workspaceRoot, 'deployed', entry.name);
     const baselineRecord = readUpdateRecord(workspaceRoot, 'baselines', entry.name);
@@ -275,7 +287,7 @@ async function collectPreparation(request, options, {
     const enabledSources = await collectSources({ repo, entry, live, instances, registered, workspaceRoot });
     const routeManifestDigests = readRouteManifestDigests(routing, instances, { repo, entry, candidate, workspaceRoot });
     const state = { ...earlier, ...launch, instances, persistedPolicy, routeManifestDigests,
-        preparedTree: candidate, registryEntry: entry.registered ? entry : null, enabledSources, hardware };
+        preparedTree: candidate, registryEntry, enabledSources, hardware };
     let plan = classifyAgentUpdate(classifyOptions(repo, request, state));
     if (plan.kind !== 'refused' && !candidate.manifests[agent]) return refusedPreparation(repo, request, 'agent_not_found');
     if (!['none', 'refused'].includes(plan.kind)) {
@@ -304,7 +316,7 @@ async function collectPreparation(request, options, {
         const remote = resolveSource(dependency.ref.split('/')[0], registered, { workspaceRoot });
         participating.set(remote.path, remote);
     }
-    const otherSourceSnapshots = operationId && !noWrite
+    const otherSourceSnapshots = operationId && !noWrite && !request.preview
         ? await captureLaunchSources({ entries: participating.values(), entry, enabledSources, workspaceRoot,
             operationId, capture, createStore }) : {};
     return { repo, agent, workspaceRoot, request, plan, entry, candidate, prepared: candidate, live, captureOptions, noWrite,

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { hasLiveRuntime } from './launchProof.mjs';
 
 export function captureReceipt(capture) {
     const digest = createHash('sha256');
@@ -22,11 +23,11 @@ export async function hostSourceReceipts(ctx, expected) {
     return receipts;
 }
 
-export function verifyHostReadyInstances(previous, current) {
+export function verifyHostReadyInstances(previous, current, { stopped = [] } = {}) {
     if (!isDeepStrictEqual(Object.keys(previous).sort(), Object.keys(current).sort())) throw new Error('host_instance_set_changed');
     for (const [key, before] of Object.entries(previous)) {
         const now = current[key];
-        if (!now.instanceId || !now.enableGeneration || !(now.containerId || (now.pid && now.start))
-            || before.imageId !== now.imageId) throw new Error('host_instance_unproven');
+        if (!now.instanceId || !now.enableGeneration || before.imageId !== now.imageId
+            || hasLiveRuntime(now) === stopped.includes(key)) throw new Error('host_instance_unproven');
     }
 }

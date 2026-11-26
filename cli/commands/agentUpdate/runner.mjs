@@ -5,6 +5,8 @@ import * as admission from '../../utils/runtime/mutationAdmission.mjs';
 import { syncMetadata } from '../../utils/agentUpdates/metadataSeam.mjs';
 import { updateFailureCode as reason } from './failure.mjs';
 import { operationStore } from './store.mjs';
+import { retirePreviewCapture, sweepAgentUpdateHistory, sweepPreparedPreviews } from './retention.mjs';
+import { sweepRouterAgentUpdateFiles } from '../../server/agentUpdateOperationFiles.mjs';
 import * as material from './material.mjs';
 import * as runtime from './runtimeEffects.mjs';
 import { isDeepStrictEqual } from 'node:util';
@@ -34,9 +36,12 @@ async function dependencies(overrides) {
     };
 }
 
-function context(request, opId, api, workspaceRoot) {
+function context(request, opId, api, workspaceRoot, authority) {
     return {
         request, api, opId, workspaceRoot, journal: api.operationStore(workspaceRoot, opId), record: {},
+        withWriterClaim(fn) {
+            return authority.withMutationClaim({ operation: 'agent-update-writer', requireQuiescenceOnOwnerDeath: true }, fn);
+        },
         save(fields) {
             const next = { ...this.record, ...fields };
             this.journal.write(next);
@@ -54,7 +59,11 @@ function recoveryResult(ctx, error) {
 
 async function execute(ctx, authority, carrier, hooks) {
     const { api, opId } = ctx;
-    const prep = await api.plan({ ...ctx.request, operationId: opId, workspaceRoot: ctx.workspaceRoot });
+    const retention = { opId, withAuthority: authority };
+    sweepPreparedPreviews(ctx.workspaceRoot, retention);
+    sweepRouterAgentUpdateFiles(ctx.workspaceRoot, retention);
+    sweepAgentUpdateHistory(ctx.workspaceRoot, retention);
+    const prep = await api.plan({ ...ctx.request, preview: false, operationId: opId, workspaceRoot: ctx.workspaceRoot });
     ctx.prep = prep;
     const display = api.display(prep, { includeChangedPaths: false });
     const plan = prep.plan;
@@ -62,6 +71,7 @@ async function execute(ctx, authority, carrier, hooks) {
     await api.verify(prep);
     if (plan.kind === 'none' && !prep.fetchedCommit) return result(0, 'none', display);
     ctx.journal.initialize();
+    ctx.save({ opId, request: prep.request, repo: prep.repo, display, ownedDeps: [], downtime: false, events: [] });
     await api.verifyMaterial(ctx);
     const deps = plan.missingDependencies;
     const original = plan.boundInputs.runtimeIdentities;
@@ -76,7 +86,7 @@ async function execute(ctx, authority, carrier, hooks) {
     ctx.event('rollback-material-verified');
     await hooks.beforeMutation?.(display);
     await api.verify(prep);
-    authority.advanceReservation('mutating', { carrier, hostSettlementRequired: ctx.viaHost && plan.kind === 'whole',
+    authority.advanceReservation('mutating', { carrier, journalWritten: true, hostSettlementRequired: ctx.viaHost && plan.kind === 'whole',
         instanceSet: [...plan.instances, ...deps.map(dep => dep.key)] });
     ctx.mutating = true;
     try {
@@ -97,12 +107,35 @@ async function execute(ctx, authority, carrier, hooks) {
     }
 }
 
-async function recover(ctx) {
+async function recover(ctx, authority) {
     ctx.mutating = true;
-    ctx.record = ctx.journal.load();
+    const reservation = authority.showReservation();
+    ctx.legacyWriterRunEnded = reservation.legacyWriterRunEnded === true;
+    const record = ctx.journal.load({ allowMissing: true });
+    if (!record) {
+        if (reservation.agentUpdateJournalWritten !== false) throw new Error('update_journal_missing');
+        const released = result(0, 'released');
+        ctx.journal.initialize({ resumeEmpty: true });
+        ctx.save({ opId: ctx.opId, terminal: released });
+        return released;
+    }
+    ctx.record = record;
     if (ctx.record.opId !== ctx.opId) throw new Error('update_operation_mismatch');
     if (ctx.record.terminal) return ctx.record.terminal;
-    ctx.prep = ctx.api.resumePreparation(ctx);
+    if (record.pendingWriter) await ctx.api.recoverPendingWriter(ctx);
+    // These flags and receipts precede the live operations they identify.
+    // A planning capture by itself does not authorize replacing the checkout.
+    if (record.downtime === false && !record.liveChanged && !record.pendingWriter && !record.pendingDependency
+        && !record.pendingIdentity && Array.isArray(record.ownedDeps) && !record.ownedDeps.length
+        && !record.failedTree && !record.hostEvidence && Array.isArray(record.events)
+        && record.events.every(event => event.type === 'rollback-material-verified' || event.type === 'failed'
+            || (event.type === 'live-applied' && event.paths?.length === 0)
+            || (event.type === 'restarting' && !event.recovering))) {
+        const released = result(0, 'released');
+        ctx.save({ terminal: released });
+        return released;
+    }
+    ctx.prep ??= ctx.api.resumePreparation(ctx);
     const recovered = await undo(ctx, new Error('recovered_interrupted_update'));
     ctx.save(ctx.record.hostEvidence && ctx.viaHost ? { hostOutcome: recovered } : { terminal: recovered });
     return recovered;
@@ -136,17 +169,29 @@ export async function runAgentUpdate(request, options = {}) {
         }
         if (request.plan) {
             const preview = async () => {
-                const prep = await api.plan({ ...request, workspaceRoot, operationId: opId });
-                const display = request.noWrite || prep.plan.kind === 'refused' ? api.display(prep) : await api.persistPreview(prep);
-                return prep.plan.kind === 'refused' ? result(1, prep.plan.reasons[0].code, display) : result(0, 'preview', display);
+                if (!request.noWrite) {
+                    sweepPreparedPreviews(workspaceRoot, { withAuthority: authority });
+                    sweepRouterAgentUpdateFiles(workspaceRoot, { withAuthority: authority });
+                }
+                const prep = await api.plan({ ...request, workspaceRoot, operationId: opId, preview: true });
+                try {
+                    const display = request.noWrite || prep.plan.kind === 'refused'
+                        ? api.display(prep) : await api.persistPreview(prep);
+                    return prep.plan.kind === 'refused'
+                        ? result(1, prep.plan.reasons[0].code, display) : result(0, 'preview', display);
+                } finally {
+                    if (!request.noWrite) retirePreviewCapture(prep);
+                }
             };
             return await (request.noWrite ? preview() : authority.withMutationClaim({ operation: 'agent-update-plan',
                 callerClass: request.requestSource === 'cli' ? 'cli' : 'router-request' }, preview));
         }
-        ctx = context(request, opId, api, workspaceRoot);
+        ctx = context(request, opId, api, workspaceRoot, authority);
         if (request.recover && request.repo) {
-            const prior = ctx.journal.load().request;
-            if (prior.repo !== request.repo || prior.agent !== request.agent) return result(1, 'update_operation_mismatch');
+            const prior = ctx.journal.load({ allowMissing: true });
+            if (prior?.request && (prior.request.repo !== request.repo || prior.request.agent !== request.agent)) {
+                return result(1, 'update_operation_mismatch');
+            }
         }
         carrier = request.recover ? await authority.recoverReservation({ kind: 'agent-update', opId, inspectLease: options.inspectLease || inspectWorkspaceStartLock })
             : await authority.acquireReservation({ kind: 'agent-update', opId, inspectLease: options.inspectLease || inspectWorkspaceStartLock,
@@ -160,14 +205,19 @@ export async function runAgentUpdate(request, options = {}) {
             }
             await options.onAcquired?.(carrier);
             outcome = await withCarrier(carrier, () => authority.withMutationClaim({ operation: 'agent-update', carrier },
-                () => request.recover ? recover(ctx) : execute(ctx, authority, carrier, options)));
+                () => request.recover ? recover(ctx, authority) : execute(ctx, authority, carrier, options)));
             if (ctx.viaHost && ctx.record.hostEvidence && [0, 3, 5].includes(outcome.exit)) {
                 authority.agentUpdateHostAuthority({ opId, carrier, handoff: true });
-                return { ...outcome, hostContinuation: { ...carrier, opId } };
+                return { ...outcome, hostContinuation: { ...carrier, opId,
+                    ...(ctx.record.hostEvidence.stopped?.length ? { preserveStopped: true } : {}) } };
             }
             if (ctx.mutating && outcome.exit !== 4) authority.advanceReservation('settled', { carrier });
         } catch (error) {
             outcome = ctx.mutating ? recoveryResult(ctx, error) : result(1, reason(error), ctx.record.display);
+            if (!ctx.mutating && ctx.record.opId === ctx.opId) {
+                const held = authority.showReservation();
+                if (held?.id === carrier.reservationId && held.phase === 'acquired') ctx.save({ terminal: outcome });
+            }
         }
         const released = authority.releaseReservation({ carrier });
         return !released.released && outcome.exit !== 4 ? recoveryResult(ctx, new Error(released.phase)) : outcome;
@@ -181,7 +231,7 @@ export async function finishHostAgentUpdate(opId, graph, options = {}) {
     const authority = options.admission || admission;
     const carrier = options.carrier || authority.carrierFromEnvironment();
     const api = await dependencies(options.api);
-    const ctx = context({}, opId, api, options.workspaceRoot || PLOINKY_WORKSPACE_ROOT);
+    const ctx = context({}, opId, api, options.workspaceRoot || PLOINKY_WORKSPACE_ROOT, authority);
     authority.agentUpdateHostAuthority({ opId, carrier, finalizing: true });
     try {
         ctx.record = ctx.journal.load();
@@ -190,7 +240,12 @@ export async function finishHostAgentUpdate(opId, graph, options = {}) {
         if (graph === 'failed') throw new Error('host_graph_not_ready');
         ctx.prep = api.resumePreparation(ctx);
         const identities = await api.observe(ctx.prep);
-        verifyHostReadyInstances(hostEvidence.identities, identities);
+        verifyHostReadyInstances(hostEvidence.identities, identities, { stopped: hostEvidence.stopped });
+        if (hostEvidence.stopped?.length) {
+            await api.assertStoppedRuntimeKeys(hostEvidence.stopped, {
+                workspaceRoot: ctx.workspaceRoot, launches: ctx.record.stoppedLaunches,
+            });
+        }
         const tree = hostEvidence.rollback ? ctx.prep.rollback : ctx.prep.candidate;
         const windows = new Set(hostEvidence.windows);
         if (graph === 'unproven' || !isDeepStrictEqual(hostEvidence.identities, identities)) windows.add('host_graph_replaced');

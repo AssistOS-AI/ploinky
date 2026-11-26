@@ -2,9 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isUtf8 } from 'node:buffer';
 import { randomBytes } from 'node:crypto';
-import { assertPrivateDirectoryIfPresent, ensurePrivateDirectory, fsyncDirectory,
-    writePrivateFileAtomically } from '../../../ploinky-box/privateStateFiles.mjs';
+import { fsyncDirectory, writePrivateFileAtomically } from '../../../ploinky-box/privateStateFiles.mjs';
 import { planningError } from './planningSnapshots.mjs';
+import { publishPreparedPreview } from './retention.mjs';
+import { retentionOptions, withUpdateDirectory } from './retentionDirectories.mjs';
 
 const maxChangedPaths = 500;
 
@@ -61,36 +62,30 @@ export function previewAgentUpdate(preparation, { includeChangedPaths = true } =
         ...(referenceUnavailable ? { referenceUnavailable: 'head_not_in_private_store' } : {}) };
 }
 
-export function persistPreview(preparation) {
+export function persistPreview(preparation, options) {
     if (preparation.noWrite) throw planningError('preview_write_forbidden');
     const display = previewAgentUpdate(preparation);
     if (!preparation.store) return { ...display, preparedId: null };
     const { store, workspaceRoot } = preparation;
     const patch = store.run(['diff', '--binary', '--no-ext-diff', '--no-textconv', ...previewTrees(preparation), '--']);
     const preparedId = randomBytes(16).toString('hex');
-    const base = path.join(workspaceRoot, '.ploinky');
-    const chain = [base, path.join(base, 'data'), path.join(base, 'data/agent-updates'),
-        path.join(base, 'data/agent-updates/prepared')];
-    const opts = { subject: 'agent update preview', stateError: message => new Error(message) };
-    for (const directory of chain.slice(0, 3)) {
-        if (!assertPrivateDirectoryIfPresent(fs, directory, opts)) throw planningError('update_state_missing');
-    }
-    const parent = chain.at(-1);
-    ensurePrivateDirectory(fs, parent, opts);
-    const directory = path.join(parent, preparedId);
-    fs.mkdirSync(directory, { mode: 0o700 });
-    fsyncDirectory(fs, parent);
-    const check = () => {
-        for (const item of [...chain, directory]) {
-            if (!assertPrivateDirectoryIfPresent(fs, item, opts)) throw planningError('update_state_missing');
-        }
-    };
     const payload = { ...display, preparedId };
     const json = JSON.stringify(payload, null, 2) + '\n';
-    // The preview ID names only this report, and carries no input binding.
-    for (const [file, bytes] of [['record.json', json], ['review.txt', json], ['changes.patch', patch]]) {
-        writePrivateFileAtomically(fs, directory, path.join(directory, file), bytes, check, opts);
-    }
-    fsyncDirectory(fs, directory);
+    const stage = '.staged-' + preparedId;
+    const created = withUpdateDirectory(workspaceRoot, ['prepared'], parent => {
+        // Staging is exclusive and complete before the admission lock makes it visible.
+        fs.mkdirSync(path.join(parent, stage), { mode: 0o700 });
+        return true;
+    }, { createLeaf: true });
+    if (!created) throw planningError('update_state_missing');
+    const ready = withUpdateDirectory(workspaceRoot, ['prepared', stage], directory => {
+        for (const [file, bytes] of [['review.txt', json], ['changes.patch', patch], ['record.json', json]]) {
+            writePrivateFileAtomically(fs, directory, path.join(directory, file), bytes, () => {}, retentionOptions);
+        }
+        fsyncDirectory(fs, directory);
+        return true;
+    });
+    if (!ready) throw planningError('update_state_missing');
+    publishPreparedPreview(workspaceRoot, preparedId, options);
     return payload;
 }

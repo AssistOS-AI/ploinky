@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { changedDuringLaunch, verifyRuntimeSet } from './launchProof.mjs';
+import { changedDuringLaunch, rollbackRuntimeKeys, verifyRuntimeSet } from './launchProof.mjs';
 import { captureReceipt } from './hostSettlement.mjs';
 import { capturePeers, checkPeers } from './consumerSources.mjs';
 import { addedPolicyEntries } from './runtimeEffects.mjs';
@@ -18,8 +18,9 @@ async function checkContent(ctx, expected, verifyInputs) {
     return live;
 }
 
-async function restartAndObserve(ctx, { expected, initial, images, original, recovering, inodes = [] }) {
+async function restartAndObserve(ctx, { expected, initial, images, original, rollbackKeys, inodes = [] }) {
     const { prep, record, api } = ctx;
+    const recovering = Boolean(rollbackKeys);
     // Writer renames legitimately update parent directories. Begin directory
     // monitoring after those writes and before the first consumer can launch.
     initial = { ...initial, directories: (recovering ? initial : ctx.launchAnchor).directories };
@@ -40,7 +41,19 @@ async function restartAndObserve(ctx, { expected, initial, images, original, rec
     };
     await inspect();
     ctx.event('restarting', { instances: record.plan.instances, predecessors: before, images, recovering });
-    const launchKeys = record.plan.kind === 'whole' ? [...record.plan.instances, ...deps] : record.plan.instances;
+    const restarted = rollbackKeys?.running ?? record.plan.instances;
+    const stopped = rollbackKeys?.stopped ?? [];
+    const launchKeys = record.plan.kind === 'whole' ? [...restarted, ...deps] : restarted;
+    const originallyStopped = recovering ? [] : rollbackRuntimeKeys(record.plan.instances, original).stopped;
+    const onRuntimeLaunch = ({ key, containerName, runtime, record: successor }) => {
+        if (!originallyStopped.includes(key)) return;
+        if (key !== containerName || !successor?.instanceId || !successor.enableGeneration) {
+            throw new Error('stopped_runtime_ownership_unproven');
+        }
+        const launch = { key, containerName, runtime, instanceId: successor.instanceId, enableGeneration: successor.enableGeneration };
+        const prior = record.stoppedLaunches || [];
+        if (!prior.some(entry => isDeepStrictEqual(entry, launch))) ctx.save({ stoppedLaunches: [...prior, launch] });
+    };
     const onPreparedIdentity = ({ key, record: successor }) => {
         if (!deps.includes(key)) return;
         if (!successor?.instanceId || !successor.enableGeneration) throw new Error('dependency_identity_unproven');
@@ -50,7 +63,7 @@ async function restartAndObserve(ctx, { expected, initial, images, original, rec
         ctx.save({ ownedDeps: record.ownedDeps.map(dep => dep === owned
             ? { ...dep, successors: [...(dep.successors || []), tuple] } : dep) });
     };
-    await api.restart({ plan: record.plan, launchKeys, images, onPreparedIdentity,
+    await api.restart({ plan: record.plan, launchKeys, images, onPreparedIdentity, onRuntimeLaunch, originallyStopped, stopped,
         beforeDowntime: async () => {
             await inspect();
             ctx.save({ downtime: true });
@@ -66,11 +79,11 @@ async function restartAndObserve(ctx, { expected, initial, images, original, rec
     for (const dep of recovering ? [] : record.ownedDeps) {
         if (current[dep.key]?.imageId !== dep.identity.imageId) throw new Error('dependency_image_mismatch');
     }
-    verifyRuntimeSet({ previous: original, current, restarted: record.plan.instances, expectedImages: images, dependencies: deps });
+    verifyRuntimeSet({ previous: original, current, restarted, expectedImages: images, dependencies: deps, stopped });
     if (recovering) {
         // A previously launched candidate also has a different id from the original
         // predecessor. Prove that it too was replaced after restore-applied.
-        verifyRuntimeSet({ previous: before, current, restarted: record.plan.instances, expectedImages: images });
+        verifyRuntimeSet({ previous: before, current, restarted, expectedImages: images, stopped });
     }
     ctx.event('ready', { recovering, instances: current });
     const missing = launchKeys.filter(key => !observed.has(key));
@@ -104,6 +117,8 @@ export function writeBaseline(ctx, { identities, unproven, tree }) {
 
 export async function activate(ctx, dependencies) {
     const { api, prep, record } = ctx;
+    const { stopped } = rollbackRuntimeKeys(record.plan.instances, record.original);
+    if (stopped.length) await api.assertStoppedRuntimeKeys(stopped, { workspaceRoot: ctx.workspaceRoot });
     const inodes = await api.applyCandidate(ctx);
     ctx.save({ liveChanged: prep.live.projectedTree !== prep.candidate.projectedTree });
     ctx.launchAnchor = await checkContent(ctx, prep.candidate, true);
@@ -154,8 +169,14 @@ export async function publishMetadata({ api, prep, record }) {
 
 export async function undo(ctx, cause) {
     const { api, prep, record } = ctx;
+    const rollbackKeys = rollbackRuntimeKeys(record.plan.instances, record.original);
     await api.recoverPendingWriter(ctx);
     const restored = await api.restoreMaterial(ctx);
+    if (rollbackKeys.stopped.length) {
+        await api.restoreStoppedRuntimeKeys(rollbackKeys.stopped, record.stoppedLaunches || [], {
+            workspaceRoot: ctx.workspaceRoot, withdrawRoutes: record.plan.kind !== 'whole',
+        });
+    }
     const current = await api.observe(prep);
     if (record.pendingDependency && current[record.pendingDependency]) {
         const identity = current[record.pendingDependency];
@@ -177,12 +198,16 @@ export async function undo(ctx, cause) {
     ctx.event('policy-added', { entries: added });
     await api.restorePolicy(added);
     const { identities, windows, receipts } = await restartAndObserve(ctx, {
-        expected: prep.rollback, initial: restored, images: record.images.running, original: record.original, recovering: true,
+        expected: prep.rollback, initial: restored, images: record.images.running, original: record.original, rollbackKeys,
     });
     if (windows.length) throw new Error('restore_launch_unproven');
     if (!isDeepStrictEqual(await api.readPolicy(), record.policyBefore)) throw new Error('restore_policy_unproven');
+    if (rollbackKeys.stopped.length) await api.assertStoppedRuntimeKeys(rollbackKeys.stopped, {
+        workspaceRoot: ctx.workspaceRoot, launches: record.stoppedLaunches,
+    });
     if (ctx.viaHost && record.plan.kind === 'whole') {
-        ctx.save({ hostEvidence: { identities, receipts, windows, rollback: true } });
+        ctx.save({ hostEvidence: { identities, receipts, windows, rollback: true, stopped: rollbackKeys.stopped } });
     } else writeBaseline(ctx, { identities, unproven: false, tree: prep.rollback });
+    if (record.pendingDependency || record.pendingIdentity) ctx.save({ pendingDependency: null, pendingIdentity: null });
     return result(3, 'rolled-back', record.display, { warnings: [message(cause)] });
 }

@@ -223,7 +223,7 @@ export async function reconcileExactHardwareInstance(captured, {
     deadline = Date.now() + 15 * 60 * 1000,
     authorize = () => true, isCancelled = () => false, mpsLaunch = null, onMpsPlan = () => {}, onMpsResult = () => {},
     acceptedFailedDrain: acceptedFailedDrainInput = null,
-    beforeDowntime, beforeStart, expectedImageId, preserveSources = false,
+    beforeDowntime, beforeStart, expectedImageId, preserveSources = false, onRuntimeLaunch,
 } = {}, {
     loadRegistry = readAgentRegistrySnapshot, loadPlan = readPlan, readPolicy = defaultPolicy,
     policyCheck = assertHardwareApplyInputs, maintenance = withMaintenanceLock, network = withNetworkLifecycleLock,
@@ -276,7 +276,7 @@ export async function reconcileExactHardwareInstance(captured, {
                 phase = 'mps-coordination';
                 return await coordinateMpsLifecycle({ target: captured, options: { origin, expectedToken: capturedToken, deadline, authorize, isCancelled, onMpsPlan, onMpsResult, networkLifecycleCapability: capability },
                     launchTarget: (next) => reconcileExactHardwareInstance(captured, {
-                        ...next, beforeStart, expectedImageId, preserveSources,
+                        ...next, beforeStart, expectedImageId, preserveSources, onRuntimeLaunch,
                     }) });
             }
             const routeKey = captured.record.alias || captured.record.agentName;
@@ -311,6 +311,7 @@ export async function reconcileExactHardwareInstance(captured, {
                 mpsLaunch,
                 expectedImageId,
                 preserveSources,
+                ...(onRuntimeLaunch ? { onRuntimeLaunch, stageAlongsidePredecessor: false } : {}),
             });
             if (mpsLaunch && gpuClient) trackMpsRuntimePending(result, { mpsLaunch, key: captured.key });
             phase = 'readiness';

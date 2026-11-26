@@ -172,3 +172,15 @@ test('host preview context applies only to planning and publishes no host result
         assert.equal(planned.viaHost, flags.includes('--plan'));
     }
 });
+
+test('text output sanitizes terminal controls in launch-window paths while JSON preserves the filename', async () => {
+    const { printAgentUpdateResult } = await import('../../cli/commands/agentUpdate/command.mjs');
+    const name = 'worker/\x1b[2J\r\ncode';
+    const result = { exit: 5, outcome: 'activated-unproven', windowPaths: [name] };
+    let text = '';
+    printAgentUpdateResult(result, { writeError: line => { text += line; } });
+    assert.match(text, /Launch window: worker\/\?\[2J\?\?code\n$/u);
+    let json;
+    printAgentUpdateResult(result, { json: true, write: line => { json = JSON.parse(line); } });
+    assert.deepEqual(json.windowPaths, [name]);
+});

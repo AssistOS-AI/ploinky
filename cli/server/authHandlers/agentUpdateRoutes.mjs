@@ -95,7 +95,7 @@ export function listAgentUpdateTargets(snapshot, { entries = readEditableRegistr
         const source = directoryIfPresent(path.dirname(route.hostPath));
         const agent = directoryIfPresent(route.hostPath);
         if (!source || agent !== path.join(source, route.agent)) continue;
-        if (resolveRegisteredPath(source, { entries })) {
+        if (resolveRegisteredPath(source, { entries })?.robotEditable === true) {
             targets.set(ref, { repo: route.repo, agent: route.agent, updatable: true, drift: null });
         }
     }

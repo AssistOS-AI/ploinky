@@ -1992,7 +1992,9 @@ export function createBoxSupervisor({
         authority.adoptAgentUpdate(generation.engine, generation.containerId, continuation);
         let graph = 'failed';
         try {
-            const reapplied = await reapplyDeclaredGpu(identity, lock, generation, { preserveSources: true, requireWiring: true });
+            const reapplied = await reapplyDeclaredGpu(identity, lock, generation, {
+                preserveSources: true, requireWiring: true, allowReplacement: !continuation.preserveStopped,
+            });
             const finalId = reapplied.generation?.containerId || generation.containerId;
             const finalGeneration = requireAgentUpdateGeneration(identity, finalId, generation.engine.identity);
             if (finalGeneration.hostPort !== generation.hostPort || finalGeneration.mediaHostPort !== generation.mediaHostPort
@@ -3496,7 +3498,9 @@ export function createBoxSupervisor({
      * re-observed here (the replacement, or the previous Box that its rollback
      * created again under a new ID).
      */
-    async function reapplyDeclaredGpu(identity, lock, prepared, { preserveSources = false, requireWiring = false } = {}) {
+    async function reapplyDeclaredGpu(identity, lock, prepared, {
+        preserveSources = false, requireWiring = false, allowReplacement = true,
+    } = {}) {
         const untouched = Object.freeze({ gpuReapplied: null, generation: null });
         let selected;
         try {
@@ -3508,6 +3512,7 @@ export function createBoxSupervisor({
             return untouched;
         }
         if (sameGpuWiring(selected.desired, prepared.gpu)) return untouched;
+        if (!allowReplacement) throw supervisorError('GPU rewiring would replace a restored agent update graph');
         const gpuAgents = selected.desired?.agents ?? [];
         stderr?.write?.(gpuAgents.length
             ? `[ploinky] GPU access required for: ${gpuAgents.join(', ')}. An automatic workspace runtime restart is needed to apply it.\n`

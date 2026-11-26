@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { PolicyStateRepository } from '../../server/policy/PolicyStateRepository.js';
+export { assertStoppedRuntimeKeys, restoreStoppedRuntimeKeys } from './stoppedRuntimes.mjs';
 
 export function readPolicyEntries() {
     const snapshot = new PolicyStateRepository().snapshot();
@@ -50,11 +51,15 @@ export async function disableDependency(key) {
     await disableAgent(key);
 }
 
-export async function restartConsumers({ plan, launchKeys, images, onPreparedIdentity, beforeStart, beforeDowntime }) {
+export async function restartConsumers({ plan, launchKeys, images, onPreparedIdentity, beforeStart, beforeDowntime,
+    onRuntimeLaunch, originallyStopped, stopped,
+}) {
     const { restartEnabledAgent, restartWorkspace } = await import('../agentRestart.js');
     const options = { preserveSources: true, beforeStart, beforeDowntime, onPreparedIdentity };
-    if (plan.kind === 'whole') return restartWorkspace({ ...options, expectedImages: images, expectedConsumerKeys: launchKeys });
-    for (const key of plan.instances) {
-        await restartEnabledAgent(key, { ...options, expectedImageId: images[key] });
+    if (plan.kind === 'whole') return restartWorkspace({ ...options, expectedImages: images, expectedConsumerKeys: launchKeys,
+        rollbackStoppedKeys: stopped.length ? stopped : undefined, onRuntimeLaunch, originallyStopped });
+    for (const key of launchKeys) {
+        const recordLaunch = originallyStopped.includes(key) ? onRuntimeLaunch : undefined;
+        await restartEnabledAgent(key, { ...options, expectedImageId: images[key], onRuntimeLaunch: recordLaunch });
     }
 }
