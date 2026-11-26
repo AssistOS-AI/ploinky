@@ -200,11 +200,37 @@ test('GET lists exact registered, enabled targets once across aliases', async ()
         } },
     };
     const entries = [{ name: 'editable', path: root }];
-    const agents = [{ repo: 'editable', agent: 'agent' }];
+    const agents = [{ repo: 'editable', agent: 'agent', updatable: true, drift: null }];
     assert.deepEqual(listAgentUpdateTargets(active, { entries }), agents);
     assert.deepEqual((await dispatch({ method: 'GET', options: {
         list: () => listAgentUpdateTargets(active, { entries }),
     } })).body, { ok: true, enabled: true, agents });
+});
+
+test('preview responses forward changed files and availability and keep only refusal reason codes', async () => {
+    const { projectAgentUpdateResult } = await import('../../cli/server/agentUpdateResponse.mjs');
+    const changedPaths = [{ path: 'worker/main.js', status: 'M' }];
+    for (const fields of [{ changedPaths, changedPathsTruncated: true }, { changedPathsUnavailable: true }]) {
+        const plan = { kind: 'refused', reasons: [{ code: 'host_required', detail: 'private detail' }] };
+        const projected = projectAgentUpdateResult({ ...terminal, plan: { ...plan, ...fields } });
+        const response = await dispatch({ payload: { ...body, preview: true }, options: {
+            operations: { takeRate: () => true, run: async () => projected },
+        } });
+        assert.deepEqual(response.body.plan, { kind: 'refused', reasons: [{ code: 'host_required' }], ...fields });
+    }
+});
+
+test('long JSON-escaped paths return a truncated preview within the existing worker result limit', () => {
+    const files = createAgentUpdateFiles(workspace);
+    const id = 'c'.repeat(32);
+    files.begin(id, caller, body, {}, {});
+    const prefix = ('\u0001'.repeat(200) + '/').repeat(10);
+    const changedPaths = Array.from({ length: 500 }, (_, index) => ({ path: prefix + index, status: 'M' }));
+    files.finish(id, { ...terminal, plan: { kind: 'targeted', changedPaths, changedPathsTruncated: false } });
+    const plan = files.read(id, caller).result.plan;
+    assert.equal(plan.changedPathsTruncated, true);
+    assert.ok(plan.changedPaths.length > 0 && plan.changedPaths.length < 500);
+    assert.deepEqual(plan.changedPaths, changedPaths.slice(0, plan.changedPaths.length));
 });
 
 test('8 KiB, request schema, caller quota and admission failures apply before worker dispatch', async () => {

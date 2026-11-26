@@ -2,6 +2,7 @@ const planFields = [
     'kind', 'instances', 'missingDependencies', 'otherRepos', 'unreviewedDigest',
     'privilegeDelta', 'surfaces', 'imageChanges', 'revision', 'preparedId',
     'repo', 'agent', 'projectedTree', 'rollbackAvailable', 'referenceUnavailable', 'images',
+    'changedPaths', 'changedPathsTruncated', 'changedPathsUnavailable',
 ];
 const code = /^[A-Za-z][A-Za-z0-9_-]{0,127}$/u;
 const launchWarning = 'activated-unproven: the running code is not proven equal to the reviewed plan';

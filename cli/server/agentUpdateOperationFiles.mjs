@@ -16,6 +16,27 @@ const callerDigest = caller => createHash('sha256').update(caller).digest('hex')
 const directoryFlags = fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
 const directories = ['.ploinky', 'data', 'agent-updates', 'router-operations'];
 
+// Even fewer than 500 long, JSON-escaped paths can fill the worker's result
+// record. Keep the largest prefix that fits alongside the rest of the plan.
+function resultRecord(operationId, result) {
+    const paths = result.plan?.changedPaths;
+    const record = { operationId, result };
+    if (!paths?.length) return record;
+    const plan = { ...result.plan, changedPaths: [] };
+    const limited = { operationId, result: { ...result, plan } };
+    let available = resultBytes - Buffer.byteLength(JSON.stringify(limited));
+    for (const entry of paths) {
+        const bytes = Buffer.byteLength(JSON.stringify(entry)) + (plan.changedPaths.length ? 1 : 0);
+        if (bytes > available) {
+            plan.changedPathsTruncated = true;
+            return limited;
+        }
+        plan.changedPaths.push(entry);
+        available -= bytes;
+    }
+    return record;
+}
+
 export function createAgentUpdateFiles(workspaceRoot) {
     function withDirectory(create, run) {
         const descriptors = [];
@@ -99,7 +120,7 @@ export function createAgentUpdateFiles(workspaceRoot) {
         },
         finish(operationId, result) {
             const written = withDirectory(false, directory => {
-                write(file(directory, operationId, 'result'), { operationId, result }, resultBytes);
+                write(file(directory, operationId, 'result'), resultRecord(operationId, result), resultBytes);
                 return true;
             });
             if (!written) throw new Error('Router agent update controller state is unavailable.');

@@ -56,7 +56,7 @@ async function execute(ctx, authority, carrier, hooks) {
     const { api, opId } = ctx;
     const prep = await api.plan({ ...ctx.request, operationId: opId, workspaceRoot: ctx.workspaceRoot });
     ctx.prep = prep;
-    const display = api.display(prep);
+    const display = api.display(prep, { includeChangedPaths: false });
     const plan = prep.plan;
     if (plan.kind === 'refused') return result(1, plan.reasons[0]?.code || 'refused', display);
     await api.verify(prep);
