@@ -814,6 +814,7 @@ class Session:
         self.preserved = []
         self.rescued = []
         self.unattributed = []
+        self.unread = []
         self.lost_journaled = 0
         self.handled = set()
         self.mode = 'apply'
@@ -927,7 +928,8 @@ class Session:
     def clean_staging(self):
         """Remove staged files that never got a live name (store-only; no directory exists in the store)."""
         for name in os.listdir(self.op):
-            if not name.startswith('stage-'):
+            # A crash inside the pre-effect store probe can leave probe-*; both are store-only, never live.
+            if not name.startswith(('stage-', 'probe-')):
                 continue
             raw = name.encode()
             ident = stat_id(self.op, raw)
@@ -1141,7 +1143,14 @@ def retire(s, change, pd, name, expect, expected, isdir=False, role=None, dir_wd
             s.preserve_record(change, pn.name, 'busy')
             s.handled.add(pn.name)
             return 'busy'
-        raise
+        if exc.errno in (errno.EISDIR, errno.ENOTDIR):
+            # r6 P5: the robot exchanged R with an entry of the other type; give back whatever is at R now.
+            give_back(s, change, pd, pn, name, 'type_changed', isdir=not isdir)
+            return 'type_changed'
+        # r6 P5: any other unlink error is a journaled, classified outcome; the entry stays at R, reported.
+        s.preserve_record(change, pn.name, 'unlink_failed_%s' % errno.errorcode.get(exc.errno, exc.errno))
+        s.handled.add(pn.name)
+        return 'unlink_failed'
     pn.departures += 1
     pn.unlinked = True
     if isdir:
@@ -1156,16 +1165,18 @@ def retire(s, change, pd, name, expect, expected, isdir=False, role=None, dir_wd
             snap = {'sha256': sha256(data), 'size': len(data), 'mode': mode}
     s.monitor.drain()
     clean, events = s.monitor.attribution(pn)
-    s.journal('outcome', n=n, op=op, index=change.index, identity=list(expect))
+    # r6 V1: the attribution result is journaled before the outcome (step 7 before 8). Recovery treats an unlink
+    # outcome without clean: true and without a matching contest as unattributed, so a crash anywhere between the
+    # unlink and a clean outcome ends sticky.
+    if not clean:
+        s.contest(change, pn, True, 'events_lost' if s.monitor.lost else 'second_arrival_or_departure', events)
+    s.journal('outcome', n=n, op=op, index=change.index, identity=list(expect), clean=clean)
     if fd is not None:
         os.close(fd)
     if rfd is not None:
         s.retired.append({'rfd': rfd, 'sha256': snap['sha256'], 'mode': snap['mode'], 'change': change, 'pd': pd,
-                          'dirkey': pn.dirkey})
-    if not clean:
-        s.contest(change, pn, True, 'events_lost' if s.monitor.lost else 'second_arrival_or_departure', events)
-        return 'contested'
-    return 'removed'
+                          'dirkey': pn.dirkey, 'ref': n})
+    return 'removed' if clean else 'contested'
 
 
 def close_quiet(*fds):
@@ -1219,12 +1230,16 @@ def final_reread(s):
     """RETIRE step 9 (amendments r3/r4): re-read every retired inode through the descriptor opened before its
     unlink, before any terminal record. Returns True when something had to be rescued."""
     found = False
+    started = time.monotonic_ns()
     for item in s.retired:
         data, mode = reread(item['rfd'])
         if sha256(data) != item['sha256'] or mode != item['mode']:
             rescue(s, item['change'], item['pd'], item['dirkey'], data, mode, 'write_after_retire')
             item['sha256'], item['mode'] = sha256(data), mode
             found = True
+    # r6 V2: record which retired file inodes this re-read covered, before any terminal record. A retired file
+    # inode no final_reread covers (a crash in between) is reported sticky as retired_unreread by recovery.
+    s.journal('final_reread', refs=[item['ref'] for item in s.retired], startedAt=started)
     return found
 
 
@@ -1478,7 +1493,15 @@ def mkdir_private(s, change, parent, name, dir_key, created):
         s.journal('outcome', n=n, op='mkdir', index=change.index, errno=exc.errno)
         raise Failure('private_name_contested', exc.errno) from exc
     barrier('renamed', 'mkdir', change.index, op='mkdir', name=pn.name)
-    dfd = os.open(pn.name, DIR_FLAGS, dir_fd=parent)
+    try:
+        dfd = os.open(pn.name, DIR_FLAGS, dir_fd=parent)
+    except OSError as exc:
+        # r6 P5: D vanished or is not a directory any more: never adopted, contested, the run fails.
+        s.monitor.drain()
+        pn.arrival = s.monitor.claim_create(pn.wd, pn.name) if s.monitor.log else None
+        s.journal('outcome', n=n, op='mkdir', index=change.index, errno=exc.errno, ok=False)
+        s.contest(change, pn, False, 'not_adopted_%s' % errno.errorcode.get(exc.errno, exc.errno))
+        raise Failure('private_name_contested', exc.errno) from exc
     s.fds.append(dfd)
     ident = identity(dfd)
     s.monitor.drain()
@@ -1542,6 +1565,14 @@ def preserve(s, change):
         except PermissionError as exc:
             s.journal('outcome', n=n, op='preserve', index=change.index, errno=exc.errno)
             raise Failure('preserve_denied', exc.errno) from exc
+        except FileNotFoundError as exc:
+            # r6 P5: the original has no name left (a robot removed B): original missing; the bytes stay
+            # recoverable from before.json. No switch of mode.
+            s.journal('outcome', n=n, op='preserve', index=change.index, errno=exc.errno)
+            raise Failure('original_missing', exc.errno) from exc
+        except OSError as exc:
+            s.journal('outcome', n=n, op='preserve', index=change.index, errno=exc.errno)
+            raise Failure('preserve_failed', exc.errno) from exc
         sync_dir(s.op)
         barrier('linked', 'preserve', change.index, op='preserve')
         if not same_identity(stat_id(s.op, name), original_id(change)):
@@ -1593,8 +1624,10 @@ def reconcile(s, change, parent, mode, sweep=False):
     original = original_id(change)
     image = before_image(change)
     store_name = b'orig-%d' % change.index
+    unstable = False
     try:
         for _attempt in range(256):
+            hidden = None
             if os.fstat(parent).st_nlink == 0:
                 return {'status': 'incomplete', 'reason': 'parent_removed', 'errno': errno.ENOENT}
             leaf = stat_id(parent, change.leaf)
@@ -1609,28 +1642,33 @@ def reconcile(s, change, parent, mode, sweep=False):
             stored = stat_id(s.op, store_name) if change.preserve == 'link' else None
             stored_original = same_identity(stored, original)
             action = None
-            # A foreign entry our own crashed seize carried to a private name goes back first (recovery).
-            pending = [item for item in live if item[0].pending_seize and item[2] in ('foreign', None)]
+            # A foreign entry at a bak/tra/ret name goes back to its user-visible source, no-replace (recovery, r6;
+            # undo only for one our own crashed seize carried there). It is never left hidden.
+            pending = [item for item in live if item[2] in ('foreign', None) and item[0].kind in (b'bak', b'tra', b'ret')
+                       and (item[0].pending_seize or mode == 'recover') and visible_src(change, item[0]) is not None]
             created_live = [item for item in live if item[2] == 'created']
             restored_live = [item for item in live if item[2] == 'restored']
             original_live = [item for item in live if item[2] == 'original']
             if pending and not sweep:
                 pn = pending[0][0]
-                give_back(s, change, parent, pn, pn.src, 'seized_foreign_after_crash')
+                give_back(s, change, parent, pn, visible_src(change, pn), 'foreign_at_private_name')
                 continue
             if created_live:
                 pn, ident, _ = created_live[0]
                 action = retire(s, change, parent, pn.name, ident, change.after, role=role_of(pn))
+                hidden = pn
             elif leaf_class == 'created' and not sweep:
                 action = retire(s, change, parent, change.leaf, leaf, change.after, role='leaf')
             elif restored_live:
                 pn, ident, _ = restored_live[0]
-                action = retire(s, change, parent, pn.name, ident, image, role='restored')
+                action = retire(s, change, parent, pn.name, ident, restored_image(change), role='restored')
+                hidden = pn
             elif leaf_class == 'restored' and original_live and not sweep:
-                action = retire(s, change, parent, change.leaf, leaf, image, role='restored')
+                action = retire(s, change, parent, change.leaf, leaf, restored_image(change), role='restored')
             elif leaf_class == 'original' and original_live:
                 pn = original_live[0][0]
                 action = retire(s, change, parent, pn.name, original, image, role='backup')
+                hidden = pn
             elif leaf_class == 'original' and stored_original:
                 store_unlink(s.op, store_name)
                 sync_dir(s.op)
@@ -1656,11 +1694,20 @@ def reconcile(s, change, parent, mode, sweep=False):
                 if result is None:
                     continue
                 return result
+            if action == 'unstable':
+                unstable = True
             if action in ('removed', 'absent', 'placed', 'blocked', 'unstable'):
                 if mode == 'recover':
                     s.monitor.check('recover')
                 continue
+            if action == 'content_changed' and mode == 'recover' and hidden is not None \
+                    and visible_src(change, hidden) is not None and stat_id(parent, hidden.name) is not None:
+                # r6: an edited entry found at a hidden name goes back to its user-visible source, no-replace.
+                give_back(s, change, parent, hidden, visible_src(change, hidden), 'content_changed')
             return {'status': 'unverified', 'reason': action}
+        if unstable and stat_id(parent, change.leaf) is not None:
+            # r6 V3: still unstable after the bound: the entry stays where it is, reported.
+            s.preserve_record(change, change.leaf, 'content_changed')
         return {'status': 'unverified', 'reason': 'reconcile_unstable'}
     except OSError as exc:
         if exc.errno == errno.ENOENT and os.fstat(parent).st_nlink == 0:
@@ -1674,6 +1721,21 @@ def reconcile(s, change, parent, mode, sweep=False):
         return {'status': 'unverified', 'reason': exc.code}
 
 
+def visible_src(change, pn):
+    """Follow a private name's journaled seize source to the user-visible name it came from (None for a temp)."""
+    seen = set()
+    current = pn
+    while current is not None and current.name not in seen:
+        seen.add(current.name)
+        src = current.src
+        if src is None:
+            return None
+        if not (src.startswith(b'.ploinky-') and src[9:12] in KINDS):
+            return src
+        current = change.names.get(src)
+    return None
+
+
 def role_of(pn):
     return {b'tmp': 'temp', b'bak': 'backup', b'tra': 'backup', b'ret': 'retired'}.get(pn.kind, 'private')
 
@@ -1684,7 +1746,7 @@ def placed(change, result):
         change.restored = True
         return 'placed'
     if result[0] == 'unstable':
-        change.restored = True
+        # r6 V3: an unstable read never counts as restored; reconcile looks again within its bound.
         return 'unstable'
     if result[0] == 'blocked':
         return 'blocked'
@@ -1706,7 +1768,7 @@ def verify_path(s, change, parent, leaf, live, mode):
     snap = None
     try:
         fd = os.open(change.leaf, O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
-        ok, rfd, snap = check_content(fd, change.observed)
+        ok, rfd, snap = check_content(fd, image_for(change, leaf))
         close_quiet(rfd)
     except OSError:
         ok = False
@@ -1716,6 +1778,10 @@ def verify_path(s, change, parent, leaf, live, mode):
         return None  # Amendments r5: look again within the reconcile bound.
     if same_identity(leaf, original_id(change)) and ok:
         return {'status': 'settled'}
+    if same_identity(leaf, original_id(change)) and not change.restored:
+        # r6 V3: the original's inode at the leaf with other bytes stays there, reported; never settled.
+        s.preserve_record(change, change.leaf, 'content_changed')
+        return {'status': 'unverified', 'reason': 'leaf_conflict'}
     if mode == 'recover':
         return {'status': 'settled'} if ok else {'status': 'unverified', 'reason': 'leaf_conflict'}
     if change.restored and (leaf is None or not same_identity(leaf, change.created_id)):
@@ -1723,12 +1789,28 @@ def verify_path(s, change, parent, leaf, live, mode):
     return {'status': 'unverified', 'reason': 'leaf_conflict'}
 
 
+def restored_image(change):
+    """The before-image as rebuilt by the helper: permission bits only (r6), never setuid/setgid/sticky."""
+    image = dict(change.observed)
+    if image.get('type') == 'file':
+        image['actualMode'] = image.get('actualMode', image.get('mode')) & 0o777
+    return image
+
+
+def image_for(change, ident):
+    """Expected content of an entry by its identity: a rebuilt copy carries the masked mode."""
+    if ident is not None and any(same_identity(ident, item) for item in change.restore_ids):
+        return restored_image(change)
+    return change.observed
+
+
 def restore_bytes(s, change, parent):
     """Explicit recovery only: rebuild the original from the protected before-image, staged in the store."""
-    staged, fd, ident = s.stage(change, 'restore', change.observed)
+    image = restored_image(change)
+    staged, fd, ident = s.stage(change, 'restore', image)
     os.close(fd)
     change.restore_ids.add(ident)
-    result = place(s, change, s.op, staged, parent, change.leaf, ident, change.observed, role='staged')
+    result = place(s, change, s.op, staged, parent, change.leaf, ident, image, role='staged')
     if result[0] == 'blocked' and lstat_at(s.op, staged) is not None:
         # The leaf was taken meanwhile: the staged copy is ours and private, so it is discarded in the store.
         store_unlink(s.op, staged)
@@ -1775,7 +1857,7 @@ def remove_created_dirs(s, dirs, mode):
 
 def run_records(s):
     return {'contested': s.contested, 'preserved': s.preserved, 'rescued': s.rescued,
-            'unattributed': s.unattributed}
+            'unattributed': s.unattributed, 'retiredUnreread': s.unread}
 
 
 def undo(session, changes, exc):
@@ -1895,7 +1977,8 @@ def load_operation(session, request):
     for change, image in zip(changes, images):
         change.observed = image
     state = {'settled': set(), 'dirs': [], 'created': {}, 'removed': set(), 'intents': {}, 'outcomes': set(),
-             'sticky': {}, 'acknowledged': set(), 'unattributedRefs': set(), 'ids': [], 'entries': entries, 'maxN': 0}
+             'sticky': {}, 'acknowledged': set(), 'unattributedRefs': set(), 'ids': [], 'entries': entries, 'maxN': 0,
+             'unreadRefs': set(), 'lossNames': set(), 'covered': set(), 'unlinkOutcomes': {}}
     by_name = {}
     for entry in entries:
         event = entry.get('event')
@@ -1904,11 +1987,17 @@ def load_operation(session, request):
                 change.preserve = mode
         if isinstance(entry.get('id'), str):
             state['ids'].append(entry['id'])
-        if event in ('name_contested', 'unattributed', 'content_rescued'):
+        if event in ('name_contested', 'unattributed', 'content_rescued', 'retired_unreread'):
             if event != 'name_contested' or entry.get('lossPossible'):
                 state['sticky'][entry['id']] = entry
             if event == 'unattributed':
                 state['unattributedRefs'].add(entry.get('ref'))
+            if event == 'retired_unreread':
+                state['unreadRefs'].add(entry.get('ref'))
+            if event == 'name_contested' and entry.get('lossPossible'):
+                state['lossNames'].add(entry.get('name'))
+        if event == 'final_reread':
+            state['covered'].update(entry.get('refs') or [])
         if isinstance(entry.get('n'), int):
             state['maxN'] = max(state['maxN'], entry['n'])
         if event == 'loss_acknowledged':
@@ -1920,6 +2009,8 @@ def load_operation(session, request):
                 failed.displaced = False
             if entry.get('op') in ('unlink', 'rmdir') and entry.get('identity'):
                 state['removed'].add(tuple(entry['identity']))
+            if entry.get('op') in ('unlink', 'rmdir') and 'errno' not in entry:
+                state['unlinkOutcomes'][entry['n']] = entry
         if event == 'removed' and entry.get('identity'):
             state['removed'].add(tuple(entry['identity']))
         index = entry.get('index')
@@ -1969,7 +2060,66 @@ def load_operation(session, request):
             pn = change.names.get(decode(entry['name']))
             if pn:
                 pn.unlink_intent = n
+    # r6 V1: an unlink that completed without a clean attribution and without a matching loss contest, and r6 V2:
+    # a retired file inode no final_reread covered. Both become sticky records in recover().
+    state['unclean'], state['unread'] = [], []
+    for n, outcome in state['unlinkOutcomes'].items():
+        intent = state['intents'].get(n) or {}
+        change = changes[intent['index']] if isinstance(intent.get('index'), int) else None
+        if change is None:
+            continue
+        pn = change.names.get(decode(intent.get('name', '')))
+        if pn is None:
+            continue
+        if outcome.get('clean') is not True and intent.get('name') not in state['lossNames'] \
+                and n not in state['unattributedRefs']:
+            state['unclean'].append((change, pn, n))
+        if outcome.get('op') == 'unlink' and n not in state['covered'] and n not in state['unreadRefs']:
+            state['unread'].append((change, pn, n))
     return changes, state
+
+
+def record_sticky_from_journal(session, state):
+    """Journal the sticky records the loaded journal implies (r6 V1, V2) before any decision is taken."""
+    for change, pn, n in state['unclean']:
+        record = {'id': session.new_id(), 'index': change.index, 'path': change.path, 'name': b64(pn.name),
+                  'op': 'unlink' if pn.role == 'entry' else 'rmdir', 'ref': n, 'reason': 'unlink_not_attributed'}
+        session.journal('unattributed', **record)
+        session.unattributed.append(record)
+        state['unattributedRefs'].add(n)
+        state['sticky'][record['id']] = dict(record, event='unattributed')
+    for change, pn, n in state['unread']:
+        record = {'id': session.new_id(), 'index': change.index, 'path': change.path, 'name': b64(pn.name), 'ref': n}
+        session.journal('retired_unreread', **record)
+        session.unread.append(record)
+        state['unreadRefs'].add(n)
+        state['sticky'][record['id']] = dict(record, event='retired_unreread')
+    state['unclean'], state['unread'] = [], []
+
+
+def classify_unattributed_all(session, root, changes, reachable=True):
+    """r6 CR1/CR3: an unlink or rmdir intent with no outcome whose name is gone, or whose directory cannot be
+    reached at all, is unattributed (sticky). Each name is checked in its own journaled directory."""
+    for change in changes:
+        for pn in change.names.values():
+            if not pn.unlink_intent or pn.unlink_intent in session.state['unattributedRefs']:
+                continue
+            present = False
+            if reachable:
+                try:
+                    fds = walk_key(session, root, pn.dirkey)
+                except (OSError, Refusal):
+                    fds = None
+                if fds is not None:
+                    session.fds.extend(fds)
+                    present = stat_id(fds[-1] if fds else root, pn.name) is not None
+            if present:
+                continue
+            record = {'id': session.new_id(), 'index': change.index, 'path': change.path, 'name': b64(pn.name),
+                      'op': 'unlink' if pn.role == 'entry' else 'rmdir', 'ref': pn.unlink_intent}
+            session.journal('unattributed', **record)
+            session.unattributed.append(record)
+            session.state['unattributedRefs'].add(pn.unlink_intent)
 
 
 def recover(request):
@@ -2014,8 +2164,10 @@ def recover(request):
             if unknown:
                 return {'exit': 4, 'code': 'acknowledge_refused', 'state': 'recovery-required', 'unknown': unknown,
                         **sticky_lists(state)}
+            record_sticky_from_journal(session, state)
             session.journal('loss_acknowledged', ids=acknowledge)
             state['acknowledged'].update(acknowledge)
+        record_sticky_from_journal(session, state)
         open_ids = unacknowledged(state)
         terminal = [entry['event'] for entry in state['entries'] if entry.get('event') in ('complete', 'refused',
                                                                                              'recovery_complete')]
@@ -2041,7 +2193,8 @@ def sticky_lists(state):
     return {'unacknowledged': unacknowledged(state),
             'contested': [r for r in records if r.get('event') == 'name_contested'],
             'unattributed': [r for r in records if r.get('event') == 'unattributed'],
-            'rescued': [r for r in records if r.get('event') == 'content_rescued']}
+            'rescued': [r for r in records if r.get('event') == 'content_rescued'],
+            'retiredUnreread': [r for r in records if r.get('event') == 'retired_unreread']}
 
 
 def recovery_result(session, outcome, results, step=None, err=None, evidence=None, residual=None):
@@ -2050,7 +2203,7 @@ def recovery_result(session, outcome, results, step=None, err=None, evidence=Non
     extra = run_records(session)
     if state is not None:
         for key, event in (('contested', 'name_contested'), ('rescued', 'content_rescued'),
-                           ('unattributed', 'unattributed')):
+                           ('unattributed', 'unattributed'), ('retiredUnreread', 'retired_unreread')):
             for record in extra[key]:
                 if record.get('lossPossible', True):
                     state['sticky'][record['id']] = dict(record, event=event)
@@ -2101,15 +2254,45 @@ def attach_names(session, change, parent, key):
             session.names[pn.name] = pn
 
 
-def classify_unattributed(session, change, parent):
-    for pn in change.names.values():
-        if pn.unlink_intent and pn.unlink_intent not in session.state['unattributedRefs'] \
-                and stat_id(parent, pn.name) is None:
-            record = {'id': session.new_id(), 'index': change.index, 'path': change.path, 'name': b64(pn.name),
-                      'op': 'unlink' if pn.role == 'entry' else 'rmdir', 'ref': pn.unlink_intent}
-            session.journal('unattributed', **record)
-            session.unattributed.append(record)
-            session.state['unattributedRefs'].add(pn.unlink_intent)
+def retire_ret_dirs(session, root, changes, state, residual_dirs):
+    """r6 CR2: a ret name holding a directory (a crashed RETIRE of a created directory). A matching empty created
+    directory is retired; any other empty directory is residual; anything else is preserved. Deepest first."""
+    problems = []
+    names = [(change, pn) for change in changes for pn in change.names.values() if pn.role == 'dir' and pn.kind == b'ret']
+    for change, pn in sorted(names, key=lambda item: -item[1].dirkey.count(b'/') - (1 if item[1].dirkey else 0)):
+        try:
+            fds = walk_key(session, root, pn.dirkey)
+        except (OSError, Refusal):
+            continue
+        session.fds.extend(fds)
+        parent = fds[-1] if fds else root
+        session.monitor.watch(parent, b64(pn.dirkey), names=True)
+        label_fd(parent, b64(pn.dirkey))
+        FD_LABELS[('key', parent)] = pn.dirkey
+        pn.wd = session.monitor.wd_of(parent)
+        info = lstat_at(parent, pn.name)
+        if info is None or pn.name in session.handled:
+            continue
+        ident = stat_id(parent, pn.name)
+        empty = False
+        if stat.S_ISDIR(info.st_mode):
+            dfd = os.open(pn.name, DIR_FLAGS, dir_fd=parent)
+            try:
+                empty = not os.listdir(dfd)
+            finally:
+                os.close(dfd)
+        ours = [item for item in state['dirs'] if same_identity(ident, item['id'])]
+        session.handled.add(pn.name)
+        if empty and ours:
+            CONTEXT.update(index=change.index)
+            outcome = retire(session, change, parent, pn.name, ours[0]['id'], None, isdir=True, role='dir')
+            if outcome not in ('removed', 'absent'):
+                problems.append({'dir': b64(pn.name), 'reason': outcome})
+        elif empty:
+            residual_dirs.append({'index': change.index, 'name': b64(pn.name), 'kind': 'emptyDir'})
+        else:
+            session.preserve_record(change, pn.name, 'foreign_at_private_name')
+    return problems
 
 
 def run_recovery(session, request, changes, pending, state):
@@ -2122,6 +2305,7 @@ def run_recovery(session, request, changes, pending, state):
             root_chain, root_labels = open_root(request, session.anchor)
         except OSError as exc:
             if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+                classify_unattributed_all(session, None, changes, reachable=False)
                 results = [{'status': 'incomplete', 'index': c.index, 'path': c.path, 'errno': exc.errno} for c in pending]
                 return recovery_result(session, 'incomplete', results, 'fresh_walk', exc.errno,
                                        residual=journaled_residual(session, state))
@@ -2129,6 +2313,8 @@ def run_recovery(session, request, changes, pending, state):
         session.fds.extend(root_chain)
         root = root_chain[-1]
         arm_recovery(session, root_chain, root_labels, changes)
+        # r6 CR1: before any path is skipped as missing or unreachable, every unfinished unlink is classified.
+        classify_unattributed_all(session, root, changes)
         for change in changes:
             stored = stat_id(session.op, b'orig-%d' % change.index)
             if stored is not None and not same_identity(stored, original_id(change)):
@@ -2159,7 +2345,6 @@ def run_recovery(session, request, changes, pending, state):
             FD_LABELS[('key', parent)] = change.dirkey
             attach_names(session, change, parent, change.dirkey)
             session.monitor.check('recover')
-            classify_unattributed(session, change, parent)
             barrier('recover', 'reconcile', change.index)
             if change.index in pending_indexes:
                 result = reconcile(session, change, parent, 'recover')
@@ -2188,7 +2373,6 @@ def run_recovery(session, request, changes, pending, state):
             FD_LABELS[('key', parent)] = parent_key
             attach_names(session, item_change, parent, parent_key)
             item.update(parent=parent, name=parts[-1])
-            classify_unattributed(session, item_change, parent)
         for change in changes:
             for pn in change.names.values():
                 if pn.role != 'dir' or pn.kind != b'dir':
@@ -2222,6 +2406,7 @@ def run_recovery(session, request, changes, pending, state):
                     residual_dirs.append({'index': change.index, 'name': b64(pn.name), 'kind': 'emptyDir'})
                 else:
                     session.preserve_record(change, pn.name, 'unknown_private_directory')
+        problems.extend(retire_ret_dirs(session, root, changes, state, residual_dirs))
         problems.extend(remove_created_dirs(session, [item for item in state['dirs'] if 'parent' in item], 'recover'))
         CONTEXT.update(index=None)
         barrier('final', 'recover', None)
@@ -2242,7 +2427,7 @@ def run_recovery(session, request, changes, pending, state):
                                residual=journaled_residual(session, state))
     residual = journaled_residual(session, state) + residual_dirs
     states = {result['status'] for result in results}
-    run_problem = session.contested or session.preserved or session.rescued or session.unattributed \
+    run_problem = session.contested or session.preserved or session.rescued or session.unattributed or session.unread \
         or (session.monitor and session.monitor.lost)
     if 'unverified' in states or problems or run_problem:
         return recovery_result(session, 'unverified', results + ([{'status': 'unverified', 'dirs': problems}]

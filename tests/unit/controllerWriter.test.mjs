@@ -447,7 +447,10 @@ test('W3: a recovery killed while staging the restored original is completed by 
     fs.rmSync(backup);
     const killed = await recoverOperation({ ...f.base, operationId, stepBarrier: killAt('restore', 'staged') });
     assert.deepEqual([killed.exit, killed.signal], [4, 'SIGKILL'], JSON.stringify(killed));
-    const recovered = await recoverOperation({ ...f.base, operationId });
+    // r6 V2: the killed recovery had retired our temp without a final re-read: reported until acknowledged.
+    const sticky = await recoverOperation({ ...f.base, operationId });
+    assert.deepEqual([sticky.exit, sticky.retiredUnreread.length], [4, 1], JSON.stringify(sticky));
+    const recovered = await recoverOperation({ ...f.base, operationId, acknowledge: sticky.unacknowledged });
     assert.deepEqual([recovered.exit, recovered.code], [0, 'recovered'], JSON.stringify(recovered));
     assert.equal(fs.readFileSync(path.join(f.checkout, 'file'), 'utf8'), 'original');
     assert.deepEqual(artifacts(f.workspace), []);
@@ -567,7 +570,8 @@ function makeRobot(ctx) {
 // (with the syscall shim used for AC-2); null means the row has no window on base.
 const FILE_ROWS = {
     1: { run: 'apply', at: { step: 'displace', phase: 'verified', op: 'seize' }, target: 'leaf',
-        cells: { RO: 'K', UC: 'K', MC: 'K', LAE: 'V', LD: 'V', EX: 'K' }, base: { step: 'displace', phase: 'verified' }, lae: 'name' },
+        // EX is not applicable: at this barrier the leaf is vacant (r6 CR4), as the note marks for row 4.
+        cells: { RO: 'K', UC: 'K', MC: 'K', LAE: 'V', LD: 'V' }, base: { step: 'displace', phase: 'verified' }, lae: 'name' },
     2: { run: 'apply', at: { step: 'displace', phase: 'renamed' }, target: 'name',
         cells: { RO: 'K', UC: 'K', MC: 'K', LA: 'K', LD: 'V', EX: 'K' }, base: null },
     3: { run: 'apply', at: { step: 'publish', phase: 'verified', op: 'place' }, target: 'name',
@@ -688,10 +692,16 @@ async function runCase(t, rowId, spec, form, expected, dirRow) {
             if (entry.dir || !STORE_ALLOWED.test(entry.name)) ctx.storeBad.push(entry);
         }
     };
+    // r6 CR4: a substitution counts only once the form returned; a form that throws is recorded and fails the case.
     const substitute = event => {
-        ctx.subs += 1;
         const target = targetPath(ctx, spec, event, form);
-        robot[form](target, dirRow && form !== 'CA', expected === 'D');
+        try {
+            robot[form](target, dirRow && form !== 'CA', expected === 'D');
+        } catch (error) {
+            ctx.formError = `${error.code ?? ''} ${error.message}`;
+            throw error;
+        }
+        ctx.subs += 1;
     };
     const bounce = () => {
         fs.renameSync(watchedDir === f.checkout ? path.join(f.checkout, 'n') : sub, path.join(f.sibling, 'away'));
@@ -761,7 +771,11 @@ async function runCase(t, rowId, spec, form, expected, dirRow) {
     }
     const unverified = judged.exit === 4 && (judged.undo === 'unverified' || judged.code === 'recovery_unverified');
     const scan = scanMarkers(f);
+    // r6 CR4: a harness or helper failure (barrierError, writer_helper_failed outside a planned kill) is never a pass.
+    const harnessFailed = Boolean(ctx.formError) || Boolean(judged.barrierError) || Boolean(applied.barrierError)
+        || judged.code === 'writer_helper_failed';
     const verdict = {
+        harness: !harnessFailed,
         A0: ctx.subs === 1,
         A1: ctx.markers.every(marker => scan.files.includes(marker.bytes)) && ctx.robotDirs.every(ino => scan.dirs.has(ino)),
         A2: unverified && loss.length > 0 && later.every(item => item.exit === 4 && loss.every(id => item.unacknowledged?.includes(id))),
@@ -770,8 +784,8 @@ async function runCase(t, rowId, spec, form, expected, dirRow) {
         A5: !contestedAny && ((judged.exit === 0 && ['applied', 'recovered'].includes(judged.code)) || (judged.exit === 4 && judged.undo === 'verified')),
         K: unverified,
     };
-    const required = { K: ['A0', 'A1', 'K', 'A3', 'A4'], D: ['A0', 'A2', 'A3', 'A4'], Dn: ['A0', 'A1', 'A2', 'A3', 'A4'],
-        V: ['A0', 'A1', 'A5', 'A3', 'A4'] }[expected];
+    const required = ['harness', ...{ K: ['A0', 'A1', 'K', 'A3', 'A4'], D: ['A0', 'A2', 'A3', 'A4'], Dn: ['A0', 'A1', 'A2', 'A3', 'A4'],
+        V: ['A0', 'A1', 'A5', 'A3', 'A4'] }[expected]];
     if (REPORT) t.diagnostic(`assertions row=${rowId} form=${form} cell=${expected} ${Object.entries(verdict).map(([key, value]) => `${key}=${value ? 'ok' : 'not ok'}`).join(' ')}`);
     const details = JSON.stringify({ verdict, applied, judged, later, storeBad: ctx.storeBad.slice(0, 3), subs: ctx.subs });
     for (const key of required) assert.ok(verdict[key], `${key} failed: ${details}`);

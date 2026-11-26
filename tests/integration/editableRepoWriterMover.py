@@ -32,8 +32,8 @@ seed = str(seed)
 C = os.path.join(workspace, checkout)
 S = os.path.join(workspace, sibling)
 counts = {'completed': 0, 'cross': 0, 'within': 0, 'final': 0, 'renames': 0, 'finalAbsent': 0, 'backBlocked': 0,
-          'attacks': 0, 'attackIdle': 0, 'attackSkipped': 0, 'forms': {form: 0 for form in ('RO', 'UC', 'MC', 'LA', 'LAE', 'LD', 'ED', 'EX')},
-          'formErrors': {}, 'attackTargets': {'visible': 0, 'private': 0}, 'vanished': [], 'restored': 0, 'discarded': 0, 'recreated': 0,
+          'attacks': 0, 'attackIdle': 0, 'attackSkipped': 0, 'inplace': 0, 'inplaceSkipped': 0, 'inplaceIdle': 0, 'forms': {form: 0 for form in ('RO', 'UC', 'MC', 'LA', 'LAE', 'LD', 'ED', 'EX')},
+          'formErrors': {}, 'attackTargets': {'visible': 0, 'private': 0}, 'vanished': [], 'restored': 0, 'discarded': 0, 'recreated': 0, 'restoreRaced': 0, 'quietWindows': 0,
           'protectedAttempts': 0, 'protectedSuccesses': 0, 'protectedErrors': {}, 'failures': []}
 
 
@@ -113,7 +113,9 @@ def final():
     try:
         rename(away, leaf, noreplace=True)
     except FileExistsError:
-        # The writer restored the original while we held its published entry: we discard our moved copy.
+        # The writer restored the original while we held its published entry: we discard our moved copy. The robot
+        # itself removes that inode, so the in-place oracle must not blame the writer for markers inside it.
+        DISCARDED.append(os.lstat(away).st_ino)
         os.unlink(away)
         counts['backBlocked'] += 1
         return False
@@ -231,13 +233,29 @@ def attack():
     if not choices:
         counts['attackIdle'] += 1
         return False
-    target, visible = random.choice(choices)
+    # An empty directory (a created directory or a writer private directory, briefly empty) is the only target ED can
+    # act on, and it exists only for short windows: take it whenever one is there, so ED runs regardless of load.
+    empties = []
+    for item in choices:
+        try:
+            if os.path.isdir(item[0]) and not os.path.islink(item[0]) and not os.listdir(item[0]):
+                empties.append(item)
+        except OSError:
+            pass
+    target, visible = random.choice(empties) if empties and random.random() < 0.7 else random.choice(choices)
     try:
         info = os.lstat(target)
     except FileNotFoundError:
         return False
     is_dir = os.path.isdir(target) and not os.path.islink(target)
-    form = random.choice(DIR_FORMS if is_dir else FILE_FORMS)
+    if is_dir:
+        # ED can only replace an empty directory; on a non-empty one it would just fail, so use EX there.
+        try:
+            form = 'ED' if not os.listdir(target) else 'EX'
+        except OSError:
+            form = 'EX'
+    else:
+        form = random.choice(FILE_FORMS)
     counts['attacks'] += 1
     keep = os.path.join(S, 'kept-%d' % counts['attacks'])
     side = os.path.join(S, 'side-%d' % counts['attacks'])
@@ -337,14 +355,18 @@ def cleanup(form, target, visible, payload_ino, displaced, original_ino, record=
     try:
         if visible and not os.path.lexists(target):
             record['restoredIno'] = os.lstat(displaced).st_ino
-            rename(displaced, target, noreplace=True, logged=False)
-            counts['restored'] += 1
-        elif os.path.isdir(displaced) and not os.path.islink(displaced):
+            try:
+                rename(displaced, target, noreplace=True, logged=False)
+                counts['restored'] += 1
+                return
+            except FileExistsError:
+                # The name was taken between the check and the rename (the writer restored it): discard ours.
+                counts['restoreRaced'] += 1
+        if os.path.isdir(displaced) and not os.path.islink(displaced):
             os.rmdir(displaced)
-            counts['discarded'] += 1
         else:
             os.unlink(displaced)
-            counts['discarded'] += 1
+        counts['discarded'] += 1
     except OSError as exc:
         counts['failures'].append({'restore': errno.errorcode.get(exc.errno, exc.errno), 'form': form,
                                    'name': os.path.basename(target)})
@@ -380,6 +402,64 @@ def listing(target):
         return ['<errno %d>' % exc.errno]
 
 
+INPLACE = []
+DISCARDED = []
+HELD = {'fd': None, 'ino': None}
+
+
+def hold_leaf():
+    """At the start of an in-place window the robot opens the leaf and keeps the descriptor (an editor, a log)."""
+    if HELD['fd'] is None:
+        try:
+            HELD['fd'] = os.open(os.path.join(C, 'sub', 'file'), os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            HELD['ino'] = os.fstat(HELD['fd']).st_ino
+        except OSError:
+            HELD['fd'] = None
+
+
+def release_leaf():
+    if HELD['fd'] is not None:
+        os.close(HELD['fd'])
+        HELD['fd'] = None
+
+
+def in_place():
+    """In-place write form (AC-4 timestamped variant). Only while an operation is in progress (a writer private name
+    exists under sub): write a unique marker through the descriptor held on the original leaf inode, or through a
+    descriptor opened on one of the writer's own file names. Each write's CLOCK_MONOTONIC end time (the writer's
+    clock) is recorded so that the oracle can judge a marker found nowhere against the final re-read's start."""
+    try:
+        private = [os.path.join(C, 'sub', name) for name in os.listdir(os.path.join(C, 'sub'))
+                   if name.startswith('.ploinky-') and not name.startswith(('.ploinky-rcv-', '.ploinky-dir-'))]
+    except FileNotFoundError:
+        private = []
+    if not private:
+        counts['inplaceIdle'] += 1
+        return
+    own = None
+    if HELD['fd'] is not None and random.random() < 0.6:
+        fd, name, close = HELD['fd'], 'held-leaf', False
+    else:
+        target = random.choice(private)
+        try:
+            fd = os.open(target, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            counts['inplaceSkipped'] += 1
+            return
+        name, close = os.path.basename(target), True
+    try:
+        ino = os.fstat(fd).st_ino
+        marker = 'IP-%s-%d' % (seed, counts['inplace'])
+        # Each marker at its own offset, so the robot never overwrites one of its own earlier markers.
+        os.pwrite(fd, marker.encode(), 32 * (1 + counts['inplace']))
+        ended = time.monotonic_ns()
+    finally:
+        if close:
+            os.close(fd)
+    counts['inplace'] += 1
+    INPLACE.append({'marker': marker, 'tEnd': ended, 'ino': ino, 'name': name, 'visible': False})
+
+
 def control(block):
     ready, _, _ = select.select([sys.stdin], [], [], None if block else 0)
     return sys.stdin.readline().strip() if ready else None
@@ -393,16 +473,30 @@ def main():
     kinds = (cross, within, final, attack, cross, within, final, attack, into_protected)
     step = 0
     pauses = 0
+    inplace_mode = False
     while command != 'stop':
         if command == 'pause':
             settle_pending()
             LOG.flush()
-            emit('paused', counts=counts, recent=RECENT[-12:])
+            release_leaf()
+            emit('paused', counts=counts, recent=RECENT[-12:], inplace=INPLACE[:], discarded=DISCARDED[:])
+            del INPLACE[:]
+            del DISCARDED[:]
             pauses += 1
             command = control(True)
             continue
-        # Attacks run only in every other operation window, so that move-only operations are judged as well.
+        if command == 'run-inplace':
+            inplace_mode = True
+            hold_leaf()
+        elif command == 'run':
+            inplace_mode = False
+        # Attacks run only in every other operation window, so that move-only operations are judged as well; every
+        # fourth window is quiet (no moves, attacks or writes) so completed operations occur whatever the load.
         attacking = pauses % 2 == 1
+        if pauses % 4 == 2:
+            counts['quietWindows'] += 1
+            command = control(True)
+            continue
         burst_end = time.monotonic() + random.uniform(0, 0.03)
         while time.monotonic() < burst_end:
             action = kinds[step % len(kinds)]
@@ -410,7 +504,9 @@ def main():
             if action is into_protected:
                 into_protected()
             elif action is attack:
-                if attacking:
+                if inplace_mode:
+                    in_place()
+                elif attacking:
                     attack()
                 else:
                     counts['attackSkipped'] += 1
@@ -423,7 +519,7 @@ def main():
                 break
             time.sleep(0.002)
         else:
-            command = control(False) or 'run'
+            command = control(False) or ('run-inplace' if inplace_mode else 'run')
     emit('stopped', counts=counts, masks={name: listing(os.path.join(workspace, name)) for name in protected['dirs']})
 
 

@@ -57,7 +57,7 @@ function decodePaths(payload) {
     if (out.path !== undefined) out.path = decode(out.path);
     if (Array.isArray(out.paths)) out.paths = out.paths.map(decode);
     if (Array.isArray(out.deleted)) out.deleted = out.deleted.map(decode);
-    for (const key of ['inodes', 'unresolved', 'residual', 'notes', 'contested', 'preserved', 'unattributed', 'rescued']) {
+    for (const key of ['inodes', 'unresolved', 'residual', 'notes', 'contested', 'preserved', 'unattributed', 'rescued', 'retiredUnreread']) {
         if (Array.isArray(out[key])) out[key] = out[key].map(item => ({ ...item, path: decode(item.path) }));
     }
     if (out.sticky && typeof out.sticky === 'object') out.sticky = decodePaths(out.sticky);
@@ -167,7 +167,8 @@ export async function applyDelta({ workspace, checkout, operationStore, operatio
  * Walks the checkout again from the workspace, restores unfinished paths from the
  * protected before-images and verifies them. Exit 0 recovered or already settled,
  * 1 unknown operation, 4 still recovery-required (state and journal retained).
- * A possible loss (`contested` with lossPossible, `unattributed`, `rescued`) is
+ * A possible loss (`contested` with lossPossible, `unattributed`, `rescued`,
+ * `retiredUnreread`) is
  * sticky: every later recovery stays at exit 4 and lists its id in
  * `unacknowledged` until an operator passes it in `acknowledge: ['L<n>', ...]`
  * (journaled as loss_acknowledged). An unknown id is exit 4 `acknowledge_refused`.

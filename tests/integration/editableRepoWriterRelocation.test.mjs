@@ -337,3 +337,102 @@ test('10,000 completed parent, final-entry and cross-checkout move iterations: e
     const summary = await relocationRun(t, { targetIterations: 10000, minOps: 1000, seed: 23 });
     t.diagnostic(`completed move iterations: ${summary.mover.completed}`);
 });
+
+// AC-4 timestamped in-place variant (amendments r6): the mover writes unique markers in place through descriptors on
+// the leaf and on the writer's own file names (CLOCK_MONOTONIC end times). After each operation every marker must
+// still exist somewhere in the workspace (an rcv rescue counts), or have landed after the start of the run's last
+// final re-read (R6, counted). Anything else is an unreported in-place loss. The fixture is repaired between
+// operations as an operator would: the leaf is rewritten to the expected bytes and rescued copies are removed.
+async function inplaceRun(t, { ops, seed }) {
+    const f = fixture(t);
+    const storage = nativeFilesystem(f.workspace);
+    const mover = startMover(t, f, seed);
+    await mover.next('ready');
+    const leaf = path.join(f.checkout, 'sub', 'file');
+    const tally = { ops: 0, applied: 0, refused: 0, exit4: 0, markers: 0, found: 0, r6: 0, unreported: [], acknowledged: 0,
+        leafRepairs: 0, privateRemoved: 0, rescuedRemoved: 0, visibleMarkers: 0, robotDiscarded: 0 };
+    let current = 'v0';
+    mover.send('run-inplace');
+    for (let op = 1; op <= ops; op++) {
+        tally.ops += 1;
+        const next = `v${op}`;
+        const operationId = crypto.randomBytes(16).toString('hex');
+        const base = { workspace: f.workspace, checkout: f.checkout, operationStore: f.operationStore, operationId };
+        if (process.env.WRITER_INPLACE_TRACE) console.error(`op ${op} apply`);
+        const result = await applyDelta({ ...base, changes: [{ path: 'sub/file', before: file(current), after: file(next) }] });
+        if (process.env.WRITER_INPLACE_TRACE) console.error(`op ${op} result ${result.exit} ${result.code}`);
+        mover.send('pause');
+        const paused = await mover.next('paused');
+        const journalPath = path.join(f.operationStore, operationId, 'journal.jsonl');
+        const events = fs.existsSync(journalPath)
+            ? fs.readFileSync(journalPath, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)) : [];
+        const starts = events.filter(event => event.event === 'final_reread').map(event => BigInt(event.startedAt));
+        const lastStart = starts.length ? starts.reduce((a, b) => (a > b ? a : b)) : null;
+        const texts = [];
+        const visit = dir => {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, entry.name);
+                if (full === path.join(f.workspace, '.ploinky')) continue;
+                if (entry.isDirectory()) visit(full);
+                else if (entry.isFile()) texts.push(fs.readFileSync(full, 'utf8'));
+            }
+        };
+        visit(f.workspace);
+        for (const marker of paused.inplace) {
+            tally.markers += 1;
+            if (marker.visible) tally.visibleMarkers += 1;
+            if (texts.some(text => text.includes(marker.marker))) tally.found += 1;
+            else if (paused.discarded.includes(marker.ino)) tally.robotDiscarded += 1;
+            else if (lastStart !== null && BigInt(marker.tEnd) > lastStart) tally.r6 += 1;
+            else tally.unreported.push({ op, marker, result: { exit: result.exit, code: result.code, undo: result.undo }, starts: starts.map(String),
+                journal: events.map(event => [event.event, event.op, event.step, event.n, String(event.t),
+                    ...['src', 'dst', 'name'].map(key => (event[key] ? Buffer.from(event[key], 'base64').toString().slice(0, 16) : '')),
+                    event.ok, event.reason, event.errno, event.clean, event.refs].filter(item => item !== undefined && item !== '')) });
+        }
+        assert.deepEqual(tally.unreported, [], 'an in-place write vanished before the final re-read without a report');
+        if (result.exit === 0) { tally.applied += 1; current = next; } else if (result.exit === 1) tally.refused += 1; else tally.exit4 += 1;
+        if (result.exit === 4) {
+            let recovered = await recoverOperation(base);
+            for (let round = 0; round < 3 && recovered.exit === 4; round++) {
+                if (recovered.unacknowledged?.length) {
+                    tally.acknowledged += recovered.unacknowledged.length;
+                    recovered = await recoverOperation({ ...base, acknowledge: recovered.unacknowledged });
+                    continue;
+                }
+                // The robot's edits are kept where the writer found them (preserved); the operator removes them.
+                for (const item of artifacts(f.checkout)) { fs.rmSync(item, { recursive: true, force: true }); tally.privateRemoved += 1; }
+                if (fs.existsSync(leaf) && fs.readFileSync(leaf, 'utf8') !== current) {
+                    fs.writeFileSync(path.join(f.sibling, 'repair'), current);
+                    fs.renameSync(path.join(f.sibling, 'repair'), leaf);
+                    tally.leafRepairs += 1;
+                }
+                recovered = await recoverOperation(base);
+            }
+            assert.deepEqual([recovered.exit, recovered.code], [0, 'recovered'], `op ${op}: ${JSON.stringify(recovered)} after ${JSON.stringify(result)}`);
+        }
+        for (const item of artifacts(f.checkout).filter(entry => path.basename(entry).startsWith('.ploinky-rcv-'))) {
+            fs.unlinkSync(item);
+            tally.rescuedRemoved += 1;
+        }
+        if (fs.readFileSync(leaf, 'utf8') !== current) {
+            fs.writeFileSync(path.join(f.sibling, 'repair'), current);
+            fs.renameSync(path.join(f.sibling, 'repair'), leaf);
+            tally.leafRepairs += 1;
+        }
+        assert.deepEqual(artifacts(f.workspace).filter(item => !item.includes(`${path.sep}${STORE}${path.sep}`)), []);
+        assert.deepEqual(fs.readdirSync(f.sibling), []);
+        // Not after the last operation: two buffered lines would hide 'stop' from the mover's select().
+        if (op < ops) mover.send('run-inplace');
+    }
+    mover.send('stop');
+    const stopped = await mover.next('stopped');
+    assert.equal(await mover.exited(), 0);
+    t.diagnostic(`inplace summary ${JSON.stringify({ storage, tally, mover: { inplace: stopped.counts.inplace, skipped: stopped.counts.inplaceSkipped, completed: stopped.counts.completed } })}`);
+    assert.deepEqual(stopped.counts.failures, []);
+    assert.ok(tally.markers > 0, 'markers were written while operations ran');
+    assert.ok(tally.exit4 > 0 && tally.applied > 0, 'both completed and undone operations were judged');
+}
+
+test('in-place writes near the final re-read are kept, rescued, or later than its start (timestamped oracle)', { timeout: Number(process.env.WRITER_INPLACE_TIMEOUT_MS || 30 * 60_000) }, async t => {
+    await inplaceRun(t, { ops: Number(process.env.WRITER_INPLACE_OPS || 400), seed: 31 });
+});
