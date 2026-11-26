@@ -39,7 +39,7 @@ test('a host marker is entered first and removed while the exact workspace lock 
         identity: { workspaceRoot: WORKSPACE, instance: 'fixture' },
         lock: { assertHeld: instance => assert.equal(instance, 'fixture') },
         queryReservation: runner.query,
-        env: { PLOINKY_HOST_MUTATION_TOKEN: 'ignored' },
+        env: { PATH: '/fixture/direct-bin', UNRELATED_SETTING: 'host-only', PLOINKY_HOST_MUTATION_TOKEN: 'ignored' },
     });
     assert.deepEqual(calls, [], 'a stopped or absent Box gets no admission exec before it runs');
     admission.enter({ name: 'podman' }, CURRENT);
@@ -58,9 +58,48 @@ test('a host marker is entered first and removed while the exact workspace lock 
     assert.ok(args.includes('PLOINKY_HOST_MUTATION_TOKEN'));
     for (const call of calls) {
         assert.equal(call.options.env.PLOINKY_HOST_MUTATION_TOKEN, token);
+        assert.equal(call.options.env.PATH, '/fixture/direct-bin');
+        assert.equal(call.options.env.UNRELATED_SETTING, undefined);
         assert.ok(!call.args.some(arg => arg.includes(token)));
     }
     assert.ok(!args.some(arg => arg.includes(token)));
+});
+
+test('a supervisor with env: {} keeps the injected engine environment for host-enter and host-exit', async t => {
+    const { createBoxSupervisor } = await import('../../ploinky-box/supervisor.mjs');
+    const { createProcessRunner } = await import('../../ploinky-box/process.mjs');
+    const { buildWorkspaceIdentity } = await import('../../ploinky-box/identity.mjs');
+    const { PERMISSIVE_HOST_STATE_GUARD } = await import('../helpers/hostStateFixture.mjs');
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ploinky-admission-path-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const identity = buildWorkspaceIdentity(root, { markerFound: false });
+    const engine = { name: 'fixture-engine' };
+    const engineEnv = { PATH: '/fixture/proxy-bin:/usr/bin', HOME: root, XDG_CONFIG_HOME: path.join(root, 'config') };
+    const runner = createProcessRunner({ env: { ...engineEnv, UNRELATED_SETTING: 'host-only' } });
+    const calls = [];
+    runner.query = (command, args, options) => {
+        const verb = option(args, 'reservation');
+        const { PLOINKY_HOST_MUTATION_TOKEN: token, ...clientEnv } = options.env;
+        assert.equal(command, engine.name);
+        assert.deepEqual(clientEnv, engineEnv);
+        assert.ok(/^[a-f0-9]{64}$/.test(token) && !args.some(arg => arg.includes(token)));
+        calls.push(verb);
+        if (verb === 'host-enter') return result({ status: 'marker', markerId: option(args, '--marker') });
+        return result({ removed: true });
+    };
+    runner.stream = async () => ({ ok: true });
+    const supervisor = createBoxSupervisor({
+        env: {}, runner, resolveIdentity: () => identity, hostStateGuard: PERMISSIVE_HOST_STATE_GUARD,
+        lockManager: { acquire: async () => ({ assertHeld() {}, release() {} }) },
+        discover: () => ({ state: 'absent', engine, handles: {} }),
+        scanGpuAgents: () => [], selectAgentLib: async () => ({ selection: {} }),
+        reconcile: async () => ({
+            ownership: { handles: { container: { id: CURRENT } } }, hostPort: 8080, mediaHostPort: 7882,
+        }),
+        stderr: { write() {} },
+    });
+    await supervisor.prepareBoxForCommand();
+    assert.deepEqual(calls, ['host-enter', 'host-exit']);
 });
 
 test('typed recovery forwards the rotated carrier to rollback stop and rebinds before admission in a replacement', async () => {
@@ -68,8 +107,12 @@ test('typed recovery forwards the rotated carrier to rollback stop and rebinds b
     const { stopPloinkyLocalByContainerId } = await import('../../ploinky-box/lifecycle/container.mjs');
     const third = 'd'.repeat(64);
     const calls = [];
+    const engineEnv = { PATH: '/fixture/recovery-bin', XDG_RUNTIME_DIR: '/fixture/runtime' };
     const runner = {
-        query(engine, args) {
+        query(engine, args, options) {
+            const { PLOINKY_HOST_MUTATION_TOKEN: token, ...clientEnv } = options.env;
+            assert.ok(/^[a-f0-9]{64}$/.test(token));
+            assert.deepEqual(clientEnv, engineEnv);
             const verb = option(args, 'reservation');
             calls.push(verb);
             if (verb === 'rebind') {
@@ -104,6 +147,7 @@ test('typed recovery forwards the rotated carrier to rollback stop and rebinds b
         initialContainerId: CURRENT,
         recovery: { kind: 'workflow', id: '9001' },
         env: { PLOINKY_WORKFLOW_ROLE: 'full-deploy' },
+        engineEnv,
     });
     admission.enter(engine, CURRENT);
     stopPloinkyLocalByContainerId(engine, CURRENT, runner, {

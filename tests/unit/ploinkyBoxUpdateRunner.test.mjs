@@ -258,7 +258,10 @@ test('the bounded restart runner marks only its own operation and returns nonzer
     try {
         const spawned = [];
         const queries = [];
+        const engineEnv = { PATH: '/fixture/engine-bin', HOME: root };
+        const admissionEnv = { PLOINKY_HOST_MUTATION_TOKEN: 'f'.repeat(64) };
         const result = await runBoundedRestartCommand({ name: 'podman' }, 'c'.repeat(64), ['restart'], 8080, 7882, {
+            getEngineEnvironment: () => engineEnv,
             query(_command, args) {
                 queries.push(args);
                 return args[1] === 'inspect' ? { ok: true, stdout: 'true' } : { ok: true, stdout: '[]' };
@@ -269,11 +272,12 @@ test('the bounded restart runner marks only its own operation and returns nonzer
             operationId: NONCE,
             stdout: sink(),
             stderr: sink(),
-            env: {},
+            admissionEnv,
             runnerOptions: {
                 timeoutMs: 20,
                 termGraceMs: 20,
-                spawnImpl(command, args) {
+                spawnImpl(command, args, options) {
+                    assert.deepEqual(options.env, { ...engineEnv, ...admissionEnv });
                     spawned.push(args);
                     const child = new EventEmitter();
                     child.pid = 4343;

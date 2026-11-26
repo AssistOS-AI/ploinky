@@ -998,6 +998,7 @@ export function createBoxSupervisor({
                 if (beforeAdmission) await beforeAdmission(identity, ownership);
                 const admission = createHostMutationAdmission({
                     identity, lock, queryReservation, env, stderr, recovery, initialContainerId: container?.id,
+                    engineEnv: runner.getEngineEnvironment?.(),
                 });
                 const interrupt = createCoreTransactionInterrupt();
                 interrupt.arm();
@@ -4956,7 +4957,7 @@ export async function runBoundedCoreCommand(
     ];
     const streamOptions = {
         timeoutMs, stdout, stderr,
-        ...(admissionEnv ? { env: mutationExecEnvironment(admissionEnv) } : {}),
+        ...(admissionEnv ? { env: mutationExecEnvironment(admissionEnv, runner.getEngineEnvironment?.()) } : {}),
     };
     if (guarded) {
         const run = await runner.runCoreExec(engine.name, args, {
@@ -5040,7 +5041,7 @@ export async function runBoundedUpdateCommand(
         skillScopeEnv = {},
         reportNonce,
         reportContext,
-        env = buildEngineProcessEnvironment(),
+        env = runner.getEngineEnvironment?.(),
         admissionEnv,
         runnerOptions = {},
     } = {},
@@ -5108,7 +5109,7 @@ export async function runBoundedRestartCommand(
         agentLib = null,
         skillScopeEnv = {},
         operationId,
-        env = buildEngineProcessEnvironment(),
+        env = runner.getEngineEnvironment?.(),
         admissionEnv,
         runnerOptions = {},
     } = {},

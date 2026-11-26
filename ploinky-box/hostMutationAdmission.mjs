@@ -39,7 +39,7 @@ export function mutationExecArgs(admissionEnv) {
     return args;
 }
 
-function runReservation(engine, id, queryReservation, workspaceRoot, argv, admissionEnv, env) {
+function runReservation(engine, id, queryReservation, workspaceRoot, argv, admissionEnv, engineEnv) {
     if (!/^[a-f0-9]{64}$/.test(id || '')) {
         throw new PloinkyBoxError(`${RESERVED}: Reservation admission requires the exact immutable Box ID`, { code: RESERVED });
     }
@@ -52,7 +52,7 @@ function runReservation(engine, id, queryReservation, workspaceRoot, argv, admis
         id, '/opt/ploinky/bin/ploinky-local', 'reservation', ...argv,
     ], {
         timeoutMs: ADMISSION_TIMEOUT_MS,
-        ...(token ? { env: mutationExecEnvironment(admissionEnv, buildEngineProcessEnvironment(env)) } : {}),
+        ...(token ? { env: mutationExecEnvironment(admissionEnv, engineEnv) } : {}),
     });
 }
 
@@ -92,10 +92,15 @@ function admissionFailure(action, refusal) {
     return Object.assign(error, refusal);
 }
 
+function fallbackEngineEnvironment(env) {
+    const configured = buildEngineProcessEnvironment(env);
+    return Object.keys(configured).length ? configured : buildEngineProcessEnvironment();
+}
+
 // This state is scoped to one held host workspace lock. Only the in-Box core
 // opens the carrier file or mutates the admission records.
 export function createHostMutationAdmission({
-    identity, lock, queryReservation, env, stderr, initialContainerId, recovery,
+    identity, lock, queryReservation, env, engineEnv = fallbackEngineEnvironment(env), stderr, initialContainerId, recovery,
 }) {
     const markerId = randomBytes(16).toString('hex');
     const token = randomBytes(32).toString('hex');
@@ -109,7 +114,7 @@ export function createHostMutationAdmission({
     let afterQuiescence = false;
     const environment = () => ({ ...carrier, ...workflowRole, [HOST_MUTATION_TOKEN_ENV]: token });
     const query = (engine, id, argv) => (
-        runReservation(engine, id, queryReservation, identity.workspaceRoot, argv, environment(), env)
+        runReservation(engine, id, queryReservation, identity.workspaceRoot, argv, environment(), engineEnv)
     );
 
     function enter(engine, id) {

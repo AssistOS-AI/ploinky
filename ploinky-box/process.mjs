@@ -170,6 +170,11 @@ export function streamProcess(command, args, {
 
 export function createProcessRunner(options = {}) {
     return {
+        // Execs that add controller authority still need this runner's engine
+        // lookup path and rootless connection settings.
+        getEngineEnvironment() {
+            return buildEngineProcessEnvironment(options.env);
+        },
         runCoreExec(command, args, coreOptions = {}) {
             return runUpdateExec({ ...options, ...coreOptions, command, args });
         },
