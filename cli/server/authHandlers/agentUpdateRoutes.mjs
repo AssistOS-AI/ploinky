@@ -17,6 +17,8 @@ import { sendJson } from './shared.js';
 export const AGENT_UPDATES_PATH = '/api/marketplace/agent-updates';
 export const AGENT_UPDATE_TOOL = 'agent-updates.update';
 const bodyLimit = 8 * 1024;
+// The user subject's ASCII alphabet leaves 251 bytes for the id after "user:".
+const userPrincipalClaim = /^user:[A-Za-z0-9._:-]{1,251}$/u;
 const spawner = createAgentUpdateSpawner({ workspaceRoot: PLOINKY_WORKSPACE_ROOT });
 const core = fileURLToPath(new URL('../../../', import.meta.url));
 
@@ -195,19 +197,14 @@ export async function handleAgentUpdateRoutes(req, res, url, {
             sendJson(res, 409, { ...agentUpdateFailure('agent_updates_disabled'), error: 'agent_updates_disabled' });
             return true;
         }
-        const takeRate = () => {
-            if (operations.takeRate(caller)) return true;
-            sendError(res, 429, 'agent_update_rate_exceeded');
-            return false;
-        };
         if (method === 'GET') {
             const operation = url.searchParams.get('operation');
             if (operation === null && !url.search) {
                 admit();
-                if (takeRate()) sendJson(res, 200, { ok: true, enabled: true, agents: list(routePlan.lease.snapshot) });
+                sendJson(res, 200, { ok: true, enabled: true, agents: list(routePlan.lease.snapshot) });
             } else if (url.searchParams.size !== 1 || !AGENT_UPDATE_ID.test(operation || '')) {
                 sendError(res, 400, 'invalid_operation');
-            } else if (takeRate()) {
+            } else {
                 // Polling a previously accepted whole restart does not acquire
                 // a reservation and works while that same operation owns one.
                 const result = operations.read(operation, caller);
@@ -221,10 +218,21 @@ export async function handleAgentUpdateRoutes(req, res, url, {
             sendError(res, 400, 'invalid_update_request');
             return true;
         }
+        const onBehalfOf = machine ? req.headers['x-ploinky-on-behalf-of'] : undefined;
+        if (onBehalfOf !== undefined && (typeof onBehalfOf !== 'string' || !userPrincipalClaim.test(onBehalfOf))) {
+            sendError(res, 400, 'invalid_on_behalf_of');
+            return true;
+        }
         admit();
-        if (!takeRate()) return true;
+        if (!operations.takeRate(caller)) {
+            sendError(res, 429, 'agent_update_rate_exceeded');
+            return true;
+        }
         const result = await operations.run({
             request: { ...request, requestSource: machine ? 'agent' : 'browser' }, caller, lease: routePlan.lease,
+            agentClaim: onBehalfOf === undefined ? undefined : {
+                callerPrincipal: req.marketplaceAgent.callerPrincipal, onBehalfOf,
+            },
             onWhole: pending => new Promise(resolve => {
                 if (res.writableEnded || res.destroyed) { resolve(); return; }
                 res.once('close', resolve);

@@ -77,7 +77,7 @@ function bearer(raw, tool = AGENT_UPDATE_TOOL) {
 
 async function dispatch({
     payload = body, method = 'POST', who = 'signedIn', proof = true, token, requestOrigin = origin,
-    pathname = AGENT_UPDATES_PATH, query = '', options = {}, plan = routePlan,
+    pathname = AGENT_UPDATES_PATH, query = '', options = {}, plan = routePlan, onBehalfOf,
 } = {}) {
     const raw = Buffer.isBuffer(payload) ? payload : Buffer.from(JSON.stringify(payload));
     const request = Readable.from(method === 'POST' ? [raw] : []);
@@ -88,6 +88,7 @@ async function dispatch({
         req: request, routePlan, authContext: { boundHostRouteKey: 'shell' }, sessionId: who,
     });
     if (token) request.headers.authorization = `Bearer ${token}`;
+    if (onBehalfOf !== undefined) request.headers['x-ploinky-on-behalf-of'] = onBehalfOf;
     const response = new Response();
     const seen = [];
     assert.equal(await handleMarketplaceRoutes(request, response, new URL(`${origin}${pathname}${query}`), {
@@ -233,19 +234,11 @@ test('long JSON-escaped paths return a truncated preview within the existing wor
     assert.deepEqual(plan.changedPaths, changedPaths.slice(0, plan.changedPaths.length));
 });
 
-test('8 KiB, request schema, caller quota and admission failures apply before worker dispatch', async () => {
+test('8 KiB, request schema and admission failures apply before worker dispatch', async () => {
     const whitespace = size => Buffer.from(JSON.stringify(body).padEnd(size, ' '));
     assert.equal((await dispatch({ payload: whitespace(8192) })).status, 200);
     assert.equal((await dispatch({ payload: whitespace(8193) })).status, 413);
     assert.equal((await dispatch({ payload: { ...body, preview: 'true' } })).status, 400);
-    const files = createAgentUpdateFiles(workspace);
-    const post = who => dispatch({ who, options: { operations: { takeRate: key => files.takeRate(key), run: () => terminal } } });
-    for (let index = 0; index < 60; index += 1) assert.equal((await post('signedIn')).status, 200);
-    assert.equal((await post('signedIn')).status, 429);
-    assert.equal((await dispatch({ method: 'GET', options: {
-        operations: { takeRate: key => files.takeRate(key) },
-    } })).status, 429);
-    assert.equal((await post('another')).status, 200);
     for (const [code, status, outcome] of [
         ['PLOINKY_WORKSPACE_MUTATION_RESERVED', 409, 'operation_reserved'],
         ['PLOINKY_ADMISSION_LOCK_TIMEOUT', 503, 'admission_unavailable'],
@@ -258,6 +251,98 @@ test('8 KiB, request schema, caller quota and admission failures apply before wo
             assert.equal(refused.body.outcome, outcome);
             assert.equal(refused.seen.length, 0);
         }
+    }
+});
+
+test('100 listings and 100 owner polls leave the hourly budget available for 60 preview and apply POSTs', async () => {
+    const files = createAgentUpdateFiles(workspace);
+    const id = 'b'.repeat(32);
+    const query = `?operation=${id}`;
+    let started = 0;
+    const options = { operations: {
+        takeRate: key => files.takeRate(key, 1_000_000),
+        run({ caller: owner, request }) {
+            if (started++ === 0) {
+                files.begin(id, owner, request, {}, {});
+                files.finish(id, terminal);
+            }
+            return terminal;
+        },
+        read: (operation, owner) => files.read(operation, owner)?.result,
+    } };
+    const get = query => dispatch({ method: 'GET', query, options, proof: false });
+    const post = (preview, who = 'signedIn') => dispatch({ payload: { ...body, preview }, who, options });
+    assert.equal((await post(false)).status, 200);
+    for (let i = 0; i < 100; i++) {
+        assert.equal((await get('')).status, 200);
+        const poll = await get(query);
+        assert.equal(poll.status, 200);
+        assert.deepEqual(poll.body, terminal);
+    }
+    for (let i = 1; i < 60; i++) assert.equal((await post(i % 2 === 1)).status, 200);
+    const limited = await post(false);
+    assert.equal(limited.status, 429);
+    assert.equal(limited.body.error, 'agent_update_rate_exceeded');
+    assert.equal(started, 60);
+    assert.equal((await get('')).status, 200);
+    assert.equal((await get(query)).status, 200);
+    assert.equal((await dispatch({ method: 'GET', who: 'another', query, options })).status, 404);
+    assert.equal((await post(true, 'another')).status, 200);
+});
+
+test('a verified bearer claim is recorded with its caller in the operation and Router audit line', async () => {
+    const { createAgentUpdateSpawner } = await import('../../cli/server/agentUpdateSpawner.mjs');
+    const files = createAgentUpdateFiles(workspace);
+    const jobs = [];
+    const operations = createAgentUpdateSpawner({
+        workspaceRoot: workspace, files, insideBox: () => true, readIdentity: () => ({}), environment: () => ({}),
+        spawnChild(_executable, argv) {
+            const id = argv.at(-1);
+            jobs.push(files.take(id, {}));
+            files.finish(id, terminal);
+            const child = new EventEmitter();
+            child.unref = () => {};
+            queueMicrotask(() => child.emit('exit', 0));
+            return child;
+        },
+    });
+    const options = { agentAllowed: principal => principal === caller, operations };
+    const send = (onBehalfOf, overrides = {}) => dispatch({
+        who: null, token: bearer(Buffer.from(JSON.stringify(body))), options, onBehalfOf, ...overrides,
+    });
+    const onBehalfOf = 'user:another';
+    assert.equal((await send(onBehalfOf)).status, 200);
+    const [job] = jobs;
+    assert.equal(job.callerPrincipal, caller);
+    assert.equal(job.onBehalfOf, onBehalfOf);
+    assert.equal(job.request.requestSource, 'agent');
+    assert.ok(!Object.hasOwn(job.request, 'onBehalfOf'));
+    assert.deepEqual(operations.read(job.operationId, JSON.stringify(['agent', caller])), terminal);
+    assert.equal((await dispatch({ method: 'GET', who: 'another', query: `?operation=${job.operationId}`, options })).status, 404);
+    assert.equal((await send(onBehalfOf, { options: { operations, agentAllowed: () => false } })).status, 403);
+    assert.equal(jobs.length, 1);
+    for (const header of [onBehalfOf, 'malformed browser header']) {
+        assert.equal((await dispatch({ who: 'another', options, onBehalfOf: header })).status, 200);
+        assert.ok(!Object.hasOwn(jobs.at(-1), 'onBehalfOf'));
+        assert.ok(!Object.hasOwn(jobs.at(-1), 'callerPrincipal'));
+    }
+    const lines = fs.readFileSync(path.join(workspace, '.ploinky/logs/router.log'), 'utf8').trim().split('\n');
+    const events = lines.map(line => JSON.parse(line)).filter(event => event.type === 'agent_update_requested');
+    assert.equal(events.length, 1);
+    assert.equal(events[0].operationId, job.operationId);
+    assert.equal(events[0].callerPrincipal, caller);
+    assert.equal(events[0].onBehalfOf, onBehalfOf);
+});
+
+test('only safe user principals up to 256 bytes can be submitted as a bearer claim', async () => {
+    const submit = onBehalfOf => dispatch({ who: null, token: bearer(Buffer.from(JSON.stringify(body))),
+        options: { agentAllowed: () => true }, onBehalfOf });
+    assert.equal((await submit('user:' + 'a'.repeat(251))).status, 200);
+    for (const invalid of ['user:' + 'a'.repeat(252), 'user:', 'agent:repo/agent', 'user:bad/id',
+        'user:name\nextra', 'user:a,b', 'user:ä', ['user:first', 'user:second']]) {
+        const response = await submit(invalid);
+        assert.equal(response.status, 400);
+        assert.equal(response.seen.length, 0);
     }
 });
 

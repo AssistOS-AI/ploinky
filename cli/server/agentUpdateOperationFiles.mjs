@@ -94,9 +94,12 @@ export function createAgentUpdateFiles(workspaceRoot) {
         fsyncDirectory(fs, directory);
     }
     return {
-        begin(operationId, caller, request, edge, owner) {
+        begin(operationId, caller, request, edge, owner, agentClaim) {
             const written = withDirectory(true, directory => {
-                write(file(directory, operationId, 'request'), { operationId, caller: callerDigest(caller), request, edge, owner }, 8192);
+                write(file(directory, operationId, 'request'), {
+                    operationId, caller: callerDigest(caller), request, edge, owner,
+                    ...(agentClaim && { callerPrincipal: agentClaim.callerPrincipal, onBehalfOf: agentClaim.onBehalfOf }),
+                }, 8192);
                 return true;
             });
             if (!written) throw new Error('Router agent updates require initialized controller state.');

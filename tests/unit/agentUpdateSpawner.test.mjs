@@ -96,6 +96,23 @@ function parentChannel() {
     });
 }
 
+test('a claimed operation reports startup failure if its Router audit line cannot be written', async t => {
+    const { root, files } = fixture(t);
+    fs.mkdirSync(path.join(root, '.ploinky/logs/router.log'), { recursive: true, mode: 0o700 });
+    let starts = 0;
+    let id;
+    const operations = createAgentUpdateSpawner({ workspaceRoot: root, files, insideBox: () => true,
+        readIdentity: () => router, environment: input => { id = input.operationId; return {}; },
+        spawnChild() { starts++; throw new Error('unexpected spawn'); },
+    });
+    const agentClaim = { callerPrincipal: 'agent:fixture/worker', onBehalfOf: 'user:test-user' };
+    const owner = JSON.stringify(['agent', agentClaim.callerPrincipal]);
+    const result = await operations.run({ request, caller: owner, lease, agentClaim });
+    assert.equal(starts, 0);
+    assert.equal(result.outcome, 'agent_update_worker_unavailable');
+    assert.deepEqual(files.read(id, owner).result, result);
+});
+
 test('the worker checks the edge before mutation and persists completion after Router disconnect', async t => {
     const { root, files } = fixture(t);
     const channel = parentChannel();

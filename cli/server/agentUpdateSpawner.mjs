@@ -10,6 +10,7 @@ import { AGENT_UPDATE_WORKER_ID_ENV, agentUpdateWorkerEnvironment } from './agen
 import { createAgentUpdateFiles } from './agentUpdateOperationFiles.mjs';
 import { projectAgentUpdatePlan, projectAgentUpdateResult } from './agentUpdateResponse.mjs';
 import { parseAgentUpdateRef } from '../commands/updateRequest.js';
+import { writeDurableLogRecord } from './utils/logger.js';
 
 const core = fileURLToPath(new URL('../index.js', import.meta.url));
 const logState = { subject: 'Router agent update log', stateError: message => new Error(message) };
@@ -32,8 +33,7 @@ export function edgeIdentity(lease) {
     return { id: lease.id, activationId: lease.activationId, effectiveRevision: lease.effective?.revision ?? null };
 }
 
-function openLog(workspaceRoot, operationId) {
-    const logs = path.join(workspaceRoot, '.ploinky', 'logs');
+function openLog(logs, operationId) {
     if (!assertPrivateDirectoryIfPresent(fs, logs, logState)) ensurePrivateDirectory(fs, logs, logState);
     return fs.openSync(path.join(logs, `agent-update-${operationId}.log`), 'wx', 0o600);
 }
@@ -57,16 +57,24 @@ export function createAgentUpdateSpawner({
             }
             return pendingAgentUpdate(operationId);
         },
-        async run({ request, caller, lease, onWhole }) {
+        async run({ request, caller, lease, onWhole, agentClaim }) {
             if (!insideBox()) throw workerError('not_in_box');
             const operationId = randomBytes(16).toString('hex');
             const env = environment({ workspaceRoot, operationId });
             const edge = edgeIdentity(lease);
-            files.begin(operationId, caller, request, edge, readIdentity());
+            files.begin(operationId, caller, request, edge, readIdentity(), agentClaim);
             let child;
             try {
-                const log = openLog(workspaceRoot, operationId);
+                const logDir = path.join(workspaceRoot, '.ploinky', 'logs');
+                const log = openLog(logDir, operationId);
                 try {
+                    if (agentClaim) {
+                        const recorded = writeDurableLogRecord('agent_update_requested', {
+                            operationId, repo: request.repo, agent: request.agent, preview: request.plan,
+                            callerPrincipal: agentClaim.callerPrincipal, onBehalfOf: agentClaim.onBehalfOf,
+                        }, { logDir, logPath: path.join(logDir, 'router.log') });
+                        if (!recorded) throw new Error('Could not record the agent update claim in the Router log.');
+                    }
                     child = spawnChild(process.execPath, [core, 'update', 'agent', '--operation', operationId], {
                         cwd: workspaceRoot, env, detached: true, stdio: ['ignore', log, log, 'ipc'],
                     });
