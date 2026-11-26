@@ -23,6 +23,11 @@ const HOST_SECRET = /^[a-f0-9]{64}$/u;
 const DRAIN_TIMEOUT_MS = 120_000;
 const DEFAULT_LEASE_PATH = path.join(RUNNING_DIR, 'workspace-start.json');
 
+function validInstanceSet(instances) {
+    return Array.isArray(instances) && instances.length <= 4096
+        && instances.every(id => typeof id === 'string' && id && id.length <= 256);
+}
+
 function reservationOwner(r) {
     return { ...r, pid: r.ownerPid, start: r.ownerStart };
 }
@@ -395,13 +400,12 @@ export function createMutationAdmission({
         }
     }
 
-    async function acquireReservation({ kind, runId, opId, instanceSet = [], inspectLease, leaseToken,
+    async function acquireReservation({ kind, runId, opId, instanceSet = [], inspectLease, leaseToken, callerClass,
         carrier = carrierFromEnvironment(),
         hostToken = process.env.PLOINKY_HOST_MUTATION_TOKEN,
     } = {}) {
         const qualifier = kind === 'workflow' ? runId : opId;
-        if (!KINDS.has(kind) || !OPERATION_ID.test(qualifier || '') || !Array.isArray(instanceSet)
-            || instanceSet.length > 4096 || instanceSet.some(id => typeof id !== 'string' || !id || id.length > 256)) {
+        if (!KINDS.has(kind) || !OPERATION_ID.test(qualifier || '') || !validInstanceSet(instanceSet)) {
             throw admissionError('PLOINKY_RESERVATION_INVALID', 'Invalid workspace mutation reservation request');
         }
         const r = state.locked(actor => {
@@ -422,14 +426,14 @@ export function createMutationAdmission({
                 id: newId(), kind, ...(kind === 'workflow' ? { runId } : { opId }),
                 ownerTokenHash: hash(token), phase: 'reserved', recoveryReason: null,
                 instanceSet: [...new Set(instanceSet)], hostTransfer: marker ? { markerId: marker.markerId } : null,
-                ...(marker ? { hostTransferMarker: marker } : {}),
+                ...(marker ? { hostTransferMarker: marker, agentUpdateHostHash: kind === 'agent-update' ? marker.hostTokenHash : undefined } : {}),
                 journal: [], createdAt: time(),
             }, actor);
             state.writeToken(next.id, token);
             state.write(reservationPath, next);
             if (marker) state.remove(hostPath);
             return next;
-        });
+        }, { failFast: callerClass === 'router-request' });
         return drain(r, { inspectLease, leaseToken });
     }
 
@@ -444,12 +448,43 @@ export function createMutationAdmission({
         });
     }
 
+    function agentUpdateHostAuthority({ opId, carrier = carrierFromEnvironment(), hostToken = process.env.PLOINKY_HOST_MUTATION_TOKEN,
+        handoff = false, finalizing = false } = {}) {
+        return ownerAction({ carrier, hostToken }, (r, actor) => {
+            if (r.kind !== 'agent-update' || r.opId !== opId || !hasCarrier(r, carrier)
+                || !r.agentUpdateHostHash || r.agentUpdateHostHash !== hostHash(hostToken)) {
+                throw admissionError(BOX_MUTATION_RESERVED, 'Agent update host transfer does not match');
+            }
+            if ((handoff || finalizing) && r.phase !== 'mutating') throw blocked(r);
+            if (finalizing && (!r.hostContinuation || r.ownerType !== 'host')) throw blocked(r);
+            if (handoff) {
+                state.write(reservationPath, withOwner({ ...r, hostContinuation: true,
+                    hostOwnerHash: r.agentUpdateHostHash }, actor, 'host'));
+            }
+            return carrier;
+        });
+    }
+
     function advanceReservation(phase, options = {}) {
         return ownerAction(options, r => {
             if (!(r.phase === 'acquired' && phase === 'mutating') && !(r.phase === 'mutating' && phase === 'settled')) {
                 throw admissionError('PLOINKY_RESERVATION_PHASE_INVALID', `Cannot move reservation from ${r.phase} to ${phase}`);
             }
             const next = { ...r, phase };
+            if (options.hostSettlementRequired) {
+                if (phase !== 'mutating' || r.kind !== 'agent-update' || !r.agentUpdateHostHash
+                    || r.agentUpdateHostHash !== hostHash(options.hostToken ?? process.env.PLOINKY_HOST_MUTATION_TOKEN)) {
+                    throw blocked(r, null, BOX_MUTATION_RESERVED);
+                }
+                next.hostSettlementRequired = true;
+            }
+            // The exact consumer set is known only after planning under the reservation.
+            if (options.instanceSet !== undefined) {
+                if (phase !== 'mutating' || r.kind !== 'agent-update' || !validInstanceSet(options.instanceSet)) {
+                    throw admissionError('PLOINKY_RESERVATION_INVALID', 'Invalid update instance set');
+                }
+                next.instanceSet = [...new Set(options.instanceSet)];
+            }
             state.write(reservationPath, next);
             return next;
         });
@@ -521,7 +556,13 @@ export function createMutationAdmission({
         }
         const requested = parseRecovery(recovery);
         return state.locked(actor => {
-            const r = observedReservation(actor, { mutate: false, afterQuiescence });
+            let r = observedReservation(actor, { mutate: false, afterQuiescence });
+            if (recovery !== undefined && r?.hostContinuation && r.ownerType === 'host' && r.phase === 'mutating'
+                && r.hostOwnerHash !== hostTokenHash) {
+                // A new host-enter holds the exclusive physical workspace lock. Its
+                // typed recovery can take over a host that died before host-exit.
+                r = recoveryState(r, 'host-finalization-interrupted');
+            }
             if (recovery !== undefined) {
                 if (!requested || !recoveryAllowed(r, actor, requested.kind, requested.id)) {
                     if (r) throw blocked(r, null, BOX_MUTATION_RESERVED);
@@ -570,6 +611,10 @@ export function createMutationAdmission({
     function exitHostMutation({ markerId, hostToken = process.env.PLOINKY_HOST_MUTATION_TOKEN } = {}) {
         return state.locked(actor => {
             const r = readReservation();
+            if (r?.hostContinuation && r.ownerType === 'host' && r.phase === 'mutating'
+                && r.hostOwnerHash === hostHash(hostToken)) {
+                state.write(reservationPath, recoveryState(r, 'host-finalization-interrupted'));
+            }
             const transferred = r?.phase === 'reserved' ? r.hostTransferMarker : null;
             if (transferred?.markerId === markerId && hasHostMarker(transferred, actor, hostToken)) {
                 const previous = readHostMarker();
@@ -613,7 +658,12 @@ export function createMutationAdmission({
     function canRecoverReservation({ kind, id, leaseToken } = {}) {
         if (!state.ready() || !parseRecovery(`${kind}:${id}`)) return false;
         const actor = state.actorFor();
-        return recoveryAllowed(observedReservation(actor), actor, kind, id, leaseToken);
+        const r = observedReservation(actor);
+        // Inspection precedes the physical host's typed transfer. Only the
+        // mutating recovery call consumes that grant and acquires ownership.
+        const inspected = r?.hostContinuation && r.ownerType === 'host' && r.phase === 'mutating'
+            ? recoveryState(r, 'host-finalization-interrupted') : r;
+        return recoveryAllowed(inspected, actor, kind, id, leaseToken);
     }
 
     async function recoverReservation({ kind, runId, opId, reservationId, inspectLease, leaseToken,
@@ -631,6 +681,9 @@ export function createMutationAdmission({
             }
             const transferred = grant && grant.kind === kind && grant.id === id && grant.hostTokenHash === hostHash(hostToken)
                 && sameGeneration(r, actor) && hasCarrier(r, carrier);
+            if (!transferred && r?.hostSettlementRequired) {
+                throw admissionError(BOX_MUTATION_RESERVED, 'This whole update requires typed recovery from its host');
+            }
             if (!transferred && (grant?.hostTokenHash || !recoveryAllowed(r, actor, kind, id, leaseToken))) {
                 if (r?.kind === 'agent-update' && kind === 'workflow') {
                     throw admissionError(BOX_MUTATION_RESERVED, `Agent update ${r.opId} requires update agent --recover ${r.opId}`);
@@ -639,7 +692,8 @@ export function createMutationAdmission({
             }
             const recovering = withOwner({
                 ...r, kind, ...(kind === 'workflow' ? { runId } : {}),
-                phase: 'reserved', recoveryGrant: { kind, id },
+                phase: 'reserved', recoveryGrant: { kind, id }, hostContinuation: false,
+                agentUpdateHostHash: transferred ? hostHash(hostToken) : undefined,
             }, actor);
             if (!transferred) return publishRecovery(r, recovering);
             state.write(reservationPath, recovering);
@@ -649,14 +703,14 @@ export function createMutationAdmission({
     }
 
     return {
-        assertMutationAdmitted, withMutationClaim, showReservation, requiresStartTargets, acquireReservation, advanceReservation,
+        assertMutationAdmitted, withMutationClaim, showReservation, requiresStartTargets, acquireReservation, agentUpdateHostAuthority, advanceReservation,
         releaseReservation, markReservationRecoveryIfForeign, recordWorkflowDeployIntent,
         enterHostMutation, exitHostMutation, rebindReservation, recoverReservation, canRecoverReservation,
     };
 }
 
 export const {
-    assertMutationAdmitted, withMutationClaim, showReservation, requiresStartTargets, acquireReservation, advanceReservation,
+    assertMutationAdmitted, withMutationClaim, showReservation, requiresStartTargets, acquireReservation, agentUpdateHostAuthority, advanceReservation,
     releaseReservation, markReservationRecoveryIfForeign, recordWorkflowDeployIntent,
     enterHostMutation, exitHostMutation, rebindReservation, recoverReservation, canRecoverReservation,
 } = createMutationAdmission();

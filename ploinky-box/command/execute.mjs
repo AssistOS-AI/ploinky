@@ -24,6 +24,7 @@ export function buildContainerExecArgs(containerId, commandArgv, {
     forwardStdin = false,
     colorOutput = false,
     admissionEnv,
+    agentUpdateHostPreview = false,
 } = {}) {
     const workdir = boxWorkspaceExecOptions(workspaceRoot);
     const args = ['container', 'exec'];
@@ -41,6 +42,7 @@ export function buildContainerExecArgs(containerId, commandArgv, {
         })}`,
         ...(logStream ? ['--env', 'PLOINKY_BOX_LOG_STREAM=1'] : []),
         ...(colorOutput === true ? ['--env', 'PLOINKY_COLOR=1'] : []),
+        ...(agentUpdateHostPreview ? ['--env', 'PLOINKY_AGENT_UPDATE_HOST_PREVIEW=1'] : []),
         ...mutationExecArgs(admissionEnv),
         ...Object.entries(skillScopeEnv).flatMap(([key, value]) => ['--env', `${key}=${value}`]),
         '--user', 'podman',

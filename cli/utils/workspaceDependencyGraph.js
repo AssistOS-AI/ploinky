@@ -14,20 +14,20 @@ import { resolveManifestStartup } from './runtime/manifestStartup.js';
 import { resolveEnabledAgentRecordFromMap } from './agentRegistryResolver.js';
 import { resolveAgentAuthPolicy } from './manifestAuth.js';
 
-function manifestForAgentRef(agentRef) {
+function manifestForAgentRef(agentRef, resolveAgent, readAgentManifest) {
     try {
-        const resolved = findAgent(agentRef);
+        const resolved = resolveAgent(agentRef);
         if (!resolved || !resolved.manifestPath) return null;
-        return JSON.parse(fs.readFileSync(resolved.manifestPath, 'utf8'));
+        return readAgentManifest(resolved.manifestPath, resolved);
     } catch (_) {
         return null;
     }
 }
 
-function shouldEnableManifestDependency(agentRef, authMode) {
+function shouldEnableManifestDependency(agentRef, authMode, resolveAgent, readAgentManifest) {
     const normalizedRef = String(agentRef || '').trim();
     if (!normalizedRef) return false;
-    const manifest = manifestForAgentRef(normalizedRef);
+    const manifest = manifestForAgentRef(normalizedRef, resolveAgent, readAgentManifest);
     if (manifest && isSsoProviderManifest(manifest)) {
         return authMode === 'sso';
     }
@@ -143,6 +143,9 @@ function resolveWorkspaceDependencyGraph({
     rootProfile = '',
     rootAlias = '',
     onCycle = null,
+    resolveAgent = findAgent,
+    readAgentManifest = readManifest,
+    hasSameRepoAgent,
     // Opt-in: called for a no-wait dependency that cannot be resolved. The
     // dependency and everything only it reached leave the graph and the
     // parent still resolves. Without a handler every unresolvable dependency
@@ -172,7 +175,7 @@ function resolveWorkspaceDependencyGraph({
         stack = [],
         selectionPath = [],
     } = {}) {
-        const resolved = findAgent(agentRef);
+        const resolved = resolveAgent(agentRef);
         const nodeId = createGraphNodeId(resolved.repo, resolved.shortAgentName, alias);
         const instanceKey = effectiveInstanceKey(resolved.repo, resolved.shortAgentName, alias);
         const requestedProfile = normalizeProfileOverride(profile);
@@ -186,7 +189,7 @@ function resolveWorkspaceDependencyGraph({
 
         let node = nodes.get(nodeId);
         if (!node) {
-            const manifest = readManifest(resolved.manifestPath);
+            const manifest = readAgentManifest(resolved.manifestPath, resolved);
             validateManifestNetworks(manifest, { path: `manifest(${resolved.repo}/${resolved.shortAgentName})` });
             resolveManifestStartup(manifest);
             const registryRecord = findRegistryRecord(registry, {
@@ -285,10 +288,10 @@ function resolveWorkspaceDependencyGraph({
 
                 const qualifiedDependency = {
                     ...parsedDependency,
-                    spec: qualifyEnableSpecForRepo(parsedDependency.spec, node.repoName),
+                    spec: qualifyEnableSpecForRepo(parsedDependency.spec, node.repoName, { hasSameRepoAgent }),
                 };
                 const dependencyRef = parseManifestDependencyRef(qualifiedDependency.spec);
-                if (!shouldEnableManifestDependency(dependencyRef, node.authMode)) {
+                if (!shouldEnableManifestDependency(dependencyRef, node.authMode, resolveAgent, readAgentManifest)) {
                     continue;
                 }
 
@@ -453,10 +456,10 @@ function topologicallyGroupDependencyGraph(graph) {
 
 // The agent reference of a dependency directive, without its no-wait and alias
 // tokens, so an object directive is reported by its agent rather than as text.
-function unavailableDependencyRef(rawDependency, parentRef) {
+function unavailableDependencyRef(rawDependency, parentRef, hasSameRepoAgent) {
     try {
         const parsed = parseEnableDirective(rawDependency);
-        const qualified = qualifyEnableSpecForRepo(parsed?.spec, String(parentRef || '').split('/')[0]);
+        const qualified = qualifyEnableSpecForRepo(parsed?.spec, String(parentRef || '').split('/')[0], { hasSameRepoAgent });
         return (parseManifestDependencyRef(qualified) || 'unknown').slice(0, 256);
     } catch (_) {
         return 'unknown';
@@ -475,10 +478,13 @@ function planManifestDependencyEnables(agentRef, {
     alias = '',
     profile = '',
     onCycle = () => {},
+    resolveAgent = findAgent,
+    readAgentManifest = readManifest,
+    hasSameRepoAgent,
 } = {}) {
     const plan = { before: [], after: [], unavailable: [] };
     try {
-        findAgent(agentRef);
+        resolveAgent(agentRef);
     } catch (_) {
         // The root itself is unknown; its own enable reports that.
         return plan;
@@ -491,8 +497,11 @@ function planManifestDependencyEnables(agentRef, {
             rootAlias: alias,
             rootProfile: profile,
             onCycle,
+            resolveAgent,
+            readAgentManifest,
+            hasSameRepoAgent,
             onUnresolvedNoWait: ({ rawDependency, parentRef, message }) => {
-                plan.unavailable.push({ ref: unavailableDependencyRef(rawDependency, parentRef), error: message.slice(0, 512) });
+                plan.unavailable.push({ ref: unavailableDependencyRef(rawDependency, parentRef, hasSameRepoAgent), error: message.slice(0, 512) });
             },
         });
     } catch (error) {

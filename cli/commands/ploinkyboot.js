@@ -5,6 +5,7 @@ import { PLOINKY_DIR } from '../utils/config.js';
 import * as repos from '../utils/repos.js';
 import { findAgent } from '../utils/utils.js';
 import { withMutationClaim } from '../utils/runtime/mutationAdmission.mjs';
+import { verifyRepositoryPresent } from '../utils/runtime/preserveSources.js';
 
 function repoNameFromAgentRef(agentRef) {
     const ref = String(agentRef || '').trim();
@@ -30,6 +31,7 @@ function isStrictBranchPolicy(branchPolicy) {
 }
 
 export function prepareDefaultBootRepositories(options, { instances } = {}) {
+    if (options?.preserveSources) return prepareBootRepositories(options);
     return withMutationClaim({ operation: 'workspace-start', instances, requireQuiescenceOnOwnerDeath: true },
         () => prepareBootRepositories(options));
 }
@@ -37,11 +39,19 @@ export function prepareDefaultBootRepositories(options, { instances } = {}) {
 function prepareBootRepositories({
     branchPolicy,
     staticAgent,
+    preserveSources = false,
+    verifyRepository = verifyRepositoryPresent,
     bootRepos = repos.getDefaultBootRepos(),
     log = console.log,
     error = console.error,
     stdio = 'inherit',
 } = {}) {
+    if (preserveSources) {
+        return bootRepos.map(({ name, url }) => verifyRepository(name, {
+            origin: url,
+            branch: repos.resolveBranchForRepo(name, repos.getRepoSources()[name], branchPolicy),
+        }));
+    }
     const prepared = [];
     for (const { name, url } of bootRepos) {
         const repoPath = resolveAgentRepositoryPath(name);

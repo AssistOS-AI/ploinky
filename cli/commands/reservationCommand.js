@@ -17,6 +17,7 @@ const commands = {
     'host-exit': { marker: string },
     rebind: { generation: string, 'after-quiescence': { type: 'boolean' } },
     'mark-recovery': { reason: string },
+    'finish-agent-update': { 'op-id': string, graph: string, json: { type: 'boolean' } },
 };
 
 function required(values, name) {
@@ -26,6 +27,15 @@ function required(values, name) {
 
 async function dispatch(command, values, positionals) {
     switch (command) {
+        case 'finish-agent-update': {
+            const { finishHostAgentUpdate } = await import('./agentUpdate/runner.mjs');
+            const opId = required(values, 'op-id');
+            const result = await finishHostAgentUpdate(opId, required(values, 'graph'));
+            const { writeCoreResult } = await import('./coreResult.js');
+            writeCoreResult('agent-update', { exitCode: result.exit, operationId: opId,
+                restartScope: result.restartScope, codeActivated: result.codeActivated });
+            return result;
+        }
         case 'acquire':
             return acquireReservation({
                 kind: required(values, 'kind'), runId: values['run-id'], opId: values['op-id'],
@@ -72,6 +82,11 @@ export async function runReservationCommand([command, ...args], { write = text =
     });
     try {
         const result = await dispatch(command, values, positionals);
+        if (command === 'finish-agent-update') {
+            const { printAgentUpdateResult } = await import('./agentUpdate/command.mjs');
+            printAgentUpdateResult(result, { json: values.json, write });
+            return result.exit;
+        }
         write(`${JSON.stringify(result ?? null)}\n`);
         return command === 'release' && result?.released === false ? 1 : 0;
     } catch (error) {

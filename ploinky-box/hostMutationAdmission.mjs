@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 
 import { boxWorkspaceExecOptions } from './contract/workspace-root.mjs';
 import { PloinkyBoxError } from './errors.mjs';
@@ -105,6 +105,7 @@ export function createHostMutationAdmission({
     let admittedId = null;
     let cleanup = null;
     let admittedAsOwner = false;
+    let agentUpdateOwned = false;
     let afterQuiescence = false;
     const environment = () => ({ ...carrier, ...workflowRole, [HOST_MUTATION_TOKEN_ENV]: token });
     const query = (engine, id, argv) => (
@@ -121,7 +122,7 @@ export function createHostMutationAdmission({
             if (bound && bound[RESERVATION_ID_ENV] === carrier[RESERVATION_ID_ENV]) {
                 previousId = id;
                 admittedId = id;
-                cleanup = null;
+                cleanup = agentUpdateOwned ? { engine, id } : null;
                 afterQuiescence = false;
                 return;
             }
@@ -158,6 +159,24 @@ export function createHostMutationAdmission({
         afterQuiescence = true;
     }
 
+    function adoptAgentUpdate(engine, id, continuation) {
+        lock.assertHeld(identity.instance);
+        const transferred = carrierFromReply(continuation);
+        if (id !== admittedId || !transferred[RESERVATION_ID_ENV]) throw admissionFailure('agent update continuation');
+        const result = query(engine, id, ['show', '--json']);
+        const observed = result?.ok ? parseRecord(result.stdout) : null;
+        const hostOwnerHash = createHash('sha256').update(token).digest('hex');
+        if (observed?.id !== transferred[RESERVATION_ID_ENV] || observed.opId !== continuation.opId
+            || observed.boxGeneration !== id || observed.kind !== 'agent-update' || observed.phase !== 'mutating'
+            || observed.ownerType !== 'host' || observed.hostContinuation !== true || observed.hostOwnerHash !== hostOwnerHash) {
+            throw admissionFailure('agent update continuation');
+        }
+        carrier = transferred;
+        admittedAsOwner = true;
+        agentUpdateOwned = true;
+        cleanup = { engine, id };
+    }
+
     function exit() {
         if (!cleanup) return;
         lock.assertHeld(identity.instance);
@@ -168,7 +187,7 @@ export function createHostMutationAdmission({
         if (!removed) stderr?.write?.('[ploinky] Warning: the Box could not clear the host mutation marker.\n');
     }
 
-    return { enter, exit, environment, attestQuiescence };
+    return { enter, exit, environment, attestQuiescence, adoptAgentUpdate, admittedContainerId: () => admittedId };
 }
 
 export async function waitForHostReservation(attempt, { env, now, waitDelay }) {

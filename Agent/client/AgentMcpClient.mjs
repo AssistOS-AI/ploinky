@@ -53,6 +53,7 @@ const MARKETPLACE_PATH = '/api/marketplace';
 const MARKETPLACE_TARGET = 'ploinky-router';
 const MARKETPLACE_READ_TOOL = 'marketplace.read';
 const MARKETPLACE_ENABLE_TOOL = 'marketplace.enable_agent';
+const AGENT_UPDATE_TOOL = 'agent-updates.update';
 const DEFAULT_AGENT_START_TIMEOUT_MS = 180000;
 const AGENT_START_POLL_INTERVAL_MS = 250;
 const TASK_POLL_INTERVAL_MS = (() => {
@@ -151,22 +152,30 @@ function sleep(ms) {
 function marketplaceToolForRequest(method, body) {
     if (method === 'POST' && ['install', 'remove'].includes(body?.action)) return `repositories.${body.action}`;
     if (method === 'POST' && body?.action === 'install_repo') return 'repositories.prepare';
+    if (method === 'POST' && body?.action === 'update_agent') return AGENT_UPDATE_TOOL;
     return method === 'POST' && body?.action === 'enable_agent'
         ? MARKETPLACE_ENABLE_TOOL
         : MARKETPLACE_READ_TOOL;
 }
 
-export function requestMarketplace(method = 'GET', body = null, descriptor, resource = '', { raw = false } = {}) {
+export function requestMarketplace(method = 'GET', body = null, descriptor, resource = '', {
+    raw = false, operationId = null,
+} = {}) {
     const verified = trustedDescriptor(descriptor);
     const requestPath = MARKETPLACE_PATH + (resource ? `/${resource}` : '');
     const url = resolveGeneratedRouterOperation(verified, requestPath);
+    const updateRoute = resource === 'agent-updates';
+    if (operationId !== null && (!updateRoute || method !== 'GET' || !/^[a-f0-9]{32}$/u.test(operationId))) {
+        throw new Error('AgentMcpClient: invalid agent update operation ID.');
+    }
+    const query = operationId === null ? '' : `operation=${operationId}`;
     const httpModule = url.protocol === 'https:' ? https : http;
     const payload = body ? Buffer.from(JSON.stringify(body), 'utf8') : Buffer.alloc(0);
     const tool = marketplaceToolForRequest(method, body);
     const assertion = signAgentHttpAssertion({
         method,
         path: requestPath,
-        query: '',
+        query,
         body: payload,
         targetAgent: MARKETPLACE_TARGET,
         tool,
@@ -176,7 +185,7 @@ export function requestMarketplace(method = 'GET', body = null, descriptor, reso
         const req = httpModule.request({
             hostname: url.hostname,
             port: url.port || (url.protocol === 'https:' ? 443 : 80),
-            path: requestPath,
+            path: query ? `${requestPath}?${query}` : requestPath,
             method,
             headers: {
                 host: getRouterAuthority(verified),
@@ -194,11 +203,13 @@ export function requestMarketplace(method = 'GET', body = null, descriptor, reso
                 const text = Buffer.concat(chunks).toString('utf8');
                 let json = null;
                 try { json = text ? JSON.parse(text) : null; } catch { json = null; }
-                if ((res.statusCode || 0) >= 400 || !json || json.ok === false) {
+                const updateResult = updateRoute && Number.isInteger(json?.exit);
+                if ((res.statusCode || 0) >= 400 || !json || json.ok === false && !updateResult) {
                     const detail = json?.message || json?.error || text || `HTTP ${res.statusCode}`;
                     const error = new Error(`Marketplace request failed: ${String(detail).slice(0, 300)}`);
                     error.code = typeof json?.error === 'string' ? json.error : 'MARKETPLACE_REQUEST_FAILED';
                     error.status = Number(res.statusCode || 0);
+                    if (updateResult) error.result = json;
                     if (typeof json?.cause?.code === 'string') {
                         const cause = new Error(json.cause.code);
                         cause.code = json.cause.code;
@@ -210,7 +221,7 @@ export function requestMarketplace(method = 'GET', body = null, descriptor, reso
                 resolve(raw ? json : (json.marketplace || json));
             });
         });
-        req.setTimeout(30000, () => req.destroy(new Error('Repository request timed out')));
+        req.setTimeout(updateRoute ? 1_800_000 : 30_000, () => req.destroy(new Error('Marketplace request timed out')));
         req.on('error', reject);
         if (payload.length) req.write(payload);
         req.end();

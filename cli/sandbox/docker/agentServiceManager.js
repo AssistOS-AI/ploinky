@@ -95,6 +95,7 @@ import {
 import {
     inspectContainerImageId as inspectRuntimeContainerImageId,
     inspectLocalImageId,
+    normalizeImageId,
     runtimeImageReuseProblem,
 } from './runtimeImageIdentity.js';
 import { DEFAULT_AGENT_ENTRY, launchAgentSidecar, readManifestAgentCommand, readManifestStartCommand, splitCommandArgs } from './agentCommands.js';
@@ -1541,8 +1542,17 @@ const SERVICE_NETWORK_LIFECYCLE = Symbol('serviceNetworkLifecycle');
  * launch creates from the prepared image's immutable ID (the hardware launch capability); the installer identity is the
  * resolved reference either way.
  */
-export function selectLaunchImages({ resolvedImage, launch = null } = {}) {
-    return Object.freeze({ image: launch ? launch.imageId : resolvedImage, installerImage: resolvedImage });
+export function selectLaunchImages({ resolvedImage, launch = null, expectedImageId, inspectImage } = {}) {
+    if (!expectedImageId) return Object.freeze({ image: launch ? launch.imageId : resolvedImage, installerImage: resolvedImage });
+    const expected = normalizeImageId(expectedImageId);
+    const pinned = `sha256:${expected}`;
+    if (!expected || inspectImage(pinned) !== expected || (launch && normalizeImageId(launch.imageId) !== expected)) {
+        throw new Error('The selected immutable agent image is unavailable for launch');
+    }
+    // Rollback can select a still-local predecessor after a tag moves. Its
+    // dependency installer must use that predecessor too.
+    const installerImage = inspectImage(resolvedImage) === expected ? resolvedImage : pinned;
+    return Object.freeze({ image: pinned, installerImage });
 }
 
 function startAgentContainer(agentName, manifest, agentPath, options = {}) {
@@ -1766,7 +1776,10 @@ function startAgentContainer(agentName, manifest, agentPath, options = {}) {
     const { image: launchImage, installerImage } = selectLaunchImages({
         resolvedImage: image,
         launch: runtimeAdmission.descriptor.hardwareGpu ? readMpsLaunch(options.mpsLaunch, hardwareInstanceKey, runtimeAdmission.descriptor.hardwareGpu) : null,
+        expectedImageId: options.expectedImageId,
+        inspectImage: ref => inspectLocalImageId(ref, runtime),
     });
+    const expectedImageId = normalizeImageId(options.expectedImageId);
     image = launchImage;
 
     // Get profile mount modes (profile overrides default if provided)
@@ -1882,7 +1895,7 @@ function startAgentContainer(agentName, manifest, agentPath, options = {}) {
 
     const linkedRepositories = prepareLinkedRepositories(manifest, {
         workspaceRoot: PLOINKY_WORKSPACE_ROOT,
-        create: !adoptManagedRuntimeOnly,
+        create: !adoptManagedRuntimeOnly && !options.preserveSources,
         writable: !isolatedHome,
     });
     // /code is always a direct bind of the agent source, with dependencies and
@@ -2829,6 +2842,9 @@ function startAgentContainer(agentName, manifest, agentPath, options = {}) {
             }
             if (!launchedContainerId) {
                 throw new Error(`startAgentContainer(${agentName}) did not capture an immutable container ID`);
+            }
+            if (expectedImageId && inspectRuntimeContainerImageId(launchedContainerId, runtime) !== expectedImageId) {
+                throw new Error(`[image] ${agentName}: the successor does not use the selected image`);
             }
             return { containerId: launchedContainerId, adopted: adoptedExistingRuntime };
         },
@@ -4685,6 +4701,8 @@ function ensureAgentService(agentName, manifest, agentPath, options = {}) {
             preservePreparedRegistryRecord,
             preparationLease: options.preparationLease,
             adoptManagedRuntimeOnly,
+            preserveSources: options.preserveSources,
+            expectedImageId: options.expectedImageId,
             ...(existingRuntimeAtEntry && recreateReason && !targetedRestart && !preservePreparedRegistryRecord
                 ? { predecessorRegistryRecord: structuredClone(existingRecord) }
                 : {}),

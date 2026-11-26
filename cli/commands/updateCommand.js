@@ -130,6 +130,10 @@ async function runUpdate(normalizedOptions, {
     let releaseFailed = false;
     try {
         const request = parseUpdateRequest(args);
+        if (request.kind === 'agent') {
+            const { runAgentUpdateCommand } = await import('./agentUpdate/command.mjs');
+            return runAgentUpdateCommand(request, { env });
+        }
         let lease = null;
         let ownsLease = false;
         if (workspaceMutationLease) {

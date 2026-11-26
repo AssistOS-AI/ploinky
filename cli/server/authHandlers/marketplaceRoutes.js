@@ -51,6 +51,7 @@ import { localSessionAllowedForRoutePlan } from './authContext.js';
 import { findHardwareOutcome, formatHardwareOutcome } from '../../sandbox/hardwareLimits/errors.mjs';
 import { handleHardwareLimitsRoutes } from './hardwareLimitsRoutes.mjs';
 import { handleCacheRoutes } from './cacheRoutes.mjs';
+import { AGENT_UPDATES_PATH, handleAgentUpdateRoutes } from './agentUpdateRoutes.mjs';
 import { readEdgeRoutingSelection } from '../../sandbox/edgeGeneration.js';
 import { planManifestDependencyEnables } from '../../utils/workspaceDependencyGraph.js';
 import {
@@ -277,14 +278,20 @@ function readAuthorizationBearer(req) {
     return value.slice(7).trim();
 }
 
-function readMarketplaceBody(req, { maxBytes = 1024 * 1024 } = {}) {
+function readMarketplaceBody(req, { maxBytes = 1024 * 1024, rejectOversize = false } = {}) {
     return new Promise((resolve, reject) => {
         const chunks = [];
         let bytes = 0;
         let tooLarge = false;
+        if (rejectOversize && Number(req.headers?.['content-length']) > maxBytes) {
+            req.resume();
+            reject(new Error('request_body_too_large'));
+            return;
+        }
         req.on('data', (chunk) => {
             bytes += chunk.length;
             if (bytes > maxBytes) {
+                if (rejectOversize && !tooLarge) reject(new Error('request_body_too_large'));
                 tooLarge = true;
                 return;
             }
@@ -915,6 +922,7 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
     uninstallRepositoryAction = (body) => uninstallMarketplaceRepository(body),
     repositoryWorker = runMarketplaceRepositoryWorker,
     repositoryWorkerEligibility = repositoryWorkerEligible,
+    agentUpdateOptions = {},
 } = {}) {
     const route = parseMarketplacePath(parsedUrl.pathname || '/');
     if (!route) return false;
@@ -927,6 +935,21 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
     }
 
     const method = (req.method || 'GET').toUpperCase();
+
+    if (parsedUrl.pathname === AGENT_UPDATES_PATH) {
+        return handleAgentUpdateRoutes(req, res, parsedUrl, {
+            ...agentUpdateOptions,
+            routePlan,
+            isAgentRequest: request => Boolean(readAuthorizationBearer(request)),
+            authorizeUser: async () => (await ensureMarketplaceUser(req, res, { routePlan })).ok,
+            authorizeAgent: ensureMarketplaceAgentRequest,
+            verifyBrowserMutation: () => verifyBrowserMutationRequest(req, {
+                routePlan, authContext: publicMarketplaceAuthContext(routePlan) || {},
+            }),
+            readBody: readMarketplaceBody,
+            sendError: sendMarketplaceError,
+        });
+    }
 
     if (route.resource === 'hardware-limits' || route.resource === 'cache') {
         const guards = {

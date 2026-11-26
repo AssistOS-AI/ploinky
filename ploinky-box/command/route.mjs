@@ -174,19 +174,30 @@ function branchPolicyArgs(args) {
  * workspace identity; only syntax is decided here.
  */
 function routeUpdate(parsed, { cwd = process.cwd() } = {}) {
-    if (parsed.dryRun) {
-        return Object.freeze({ kind: 'dry-run' });
-    }
     const agentArgs = parsed.commandArgs.filter(arg => !DEBUG_TOKENS.has(arg));
-    if (agentArgs[0] === 'agent' && agentArgs.some(arg => /^--recover(?:=|$)/.test(arg))) {
-        if (agentArgs.length !== 3 || agentArgs[1] !== '--recover' || !RECOVERY_ID.test(agentArgs[2])) {
-            throw recoveryArgsError('Usage: ploinky update agent --recover OPERATION');
+    if (agentArgs[0]?.toLowerCase() === 'agent') {
+        const recovery = agentArgs.some(arg => /^--recover(?:=|$)/.test(arg));
+        let request;
+        try { request = parseUpdateRequest(agentArgs, { cwd }); }
+        catch (error) {
+            if (recovery) throw recoveryArgsError('Usage: ploinky update agent --recover OPERATION');
+            if (error instanceof UpdateRequestError) {
+                throw new PloinkyBoxError(error.message, { code: error.code, cause: error });
+            }
+            throw error;
+        }
+        if (request.action === 'operation' || parsed.dryRun) {
+            throw routeError('Usage: ploinky update agent REPO/AGENT [--plan [--no-write]] [--fetch] [--json]');
         }
         return Object.freeze({
-            kind: 'agent-update-recovery',
+            kind: request.action === 'plan' ? (request.noWrite ? 'read-only' : 'prepare') : 'agent-update',
             coreArgv: parsed.forwardingArgv,
-            recovery: Object.freeze({ kind: 'agent-update', id: agentArgs[2] }),
+            ...(request.action === 'plan' ? { agentUpdateHostPreview: true } : {}),
+            ...(recovery ? { recovery: Object.freeze({ kind: 'agent-update', id: request.recoveryId }) } : {}),
         });
+    }
+    if (parsed.dryRun) {
+        return Object.freeze({ kind: 'dry-run' });
     }
     const commandArgs = stripBranchPolicyArgs(parsed.commandArgs);
     const extraDebug = commandArgs.some(argument => DEBUG_TOKENS.has(argument));
@@ -289,6 +300,17 @@ export function routeOuterCommand(parsed, options = {}) {
     }
     if (parsed.command === 'reservation') {
         return routeReservation(parsed);
+    }
+    if (parsed.command === 'sources') {
+        if (parsed.dryRun || parsed.commandArgs[0] !== 'digest') {
+            throw routeError('Usage: ploinky sources digest --json');
+        }
+        return Object.freeze({ kind: 'read-only', coreArgv: parsed.forwardingArgv });
+    }
+    if (parsed.command === 'editable-repo'
+        && ['status', 'list', 'digest', 'verify-protected'].includes(parsed.commandArgs[0])) {
+        if (parsed.dryRun) throw routeError('Repository inspections do not use --dry-run');
+        return Object.freeze({ kind: 'read-only', coreArgv: parsed.forwardingArgv });
     }
     if (parsed.command === 'start') {
         return Object.freeze({

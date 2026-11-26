@@ -271,6 +271,7 @@ function executePrepared(prepared, coreArgv, {
     launchCwd,
     stdinValue,
     admissionEnv,
+    agentUpdateHostPreview = false,
 }) {
     const env = mutationExecEnvironment(admissionEnv, engineEnv);
     return execute(prepared.engine.name, buildContainerExecArgs(
@@ -282,6 +283,7 @@ function executePrepared(prepared, coreArgv, {
             skillScopeEnv: prepared.identity && launchCwd ? buildHostSkillScope(prepared.identity.workspaceRoot, launchCwd) : {},
             mediaHostPort: prepared.mediaHostPort,
             admissionEnv,
+            agentUpdateHostPreview,
             shell,
             interactive,
             logStream,
@@ -601,7 +603,7 @@ async function runRoutedOuterCli(argv, parsed, route, launchDirectory, dispatch,
     // and forwards only into an already owned, running, initialized Box; it
     // never prepares, reconciles, installs dependencies, or takes a mutation
     // lock, so asking for logs can never create or repair a Box.
-    if (route.kind === 'logs' || route.kind === 'reservation-show') {
+    if (['logs', 'reservation-show', 'read-only', 'prepare'].includes(route.kind)) {
         const status = selectedSupervisor.inspectBoxStatus();
         const container = status.ownership?.handles?.container;
         const engine = status.ownership?.engine;
@@ -612,7 +614,7 @@ async function runRoutedOuterCli(argv, parsed, route, launchDirectory, dispatch,
                     + 'Logs never create or repair a Box; start the workspace first with `ploinky start AGENT`.\n',
                 );
             } else {
-                errorOutput.write(`ploinky reservation show: the outer Box is not running (state: ${status.state}).\n`);
+                errorOutput.write(`ploinky ${parsed.command}: the outer Box is not running (state: ${status.state}).\n`);
             }
             return 1;
         }
@@ -629,15 +631,11 @@ async function runRoutedOuterCli(argv, parsed, route, launchDirectory, dispatch,
             logStream: route.kind === 'logs',
             engineEnv,
             admissionEnv: route.workflowInspection ? workflowReservationRole(env) : undefined,
+            agentUpdateHostPreview: route.agentUpdateHostPreview,
         });
     }
 
-    if (route.kind === 'agent-update-recovery') {
-        if (typeof selectedSupervisor.runAgentUpdateTransaction !== 'function') {
-            throw new PloinkyBoxError('Agent update recovery requires the recovery implementation', {
-                code: 'PLOINKY_RECOVERY_UNAVAILABLE',
-            });
-        }
+    if (route.kind === 'agent-update') {
         return selectedSupervisor.runAgentUpdateTransaction(route.coreArgv, { recovery: route.recovery });
     }
 

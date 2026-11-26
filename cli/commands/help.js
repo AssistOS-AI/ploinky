@@ -43,6 +43,7 @@ function mainHelpText(surface) {
   uninstall <name|url>           Uninstall repository and its enabled agents
   remove <name|url>              Alias for uninstall
   update [folderPath]            Verified fast-forward update of Ploinky, AgentLib, repos and projects
+  update agent <repo>/<agent>    Plan and activate editable agent source changes
   start <agent> [port] [--profile <name>]
                                  Start agents from .ploinky/agents.json and launch Router
   shell <agentName>              Open interactive shell in container (attached TTY)
@@ -55,6 +56,7 @@ function mainHelpText(surface) {
   cache purge-config|clear|hold|release  Configure host purges or operate the running Router cache
   editable-repo register|unregister|list|clone|store-import|verify-protected
                                  Manage editable repositories and check protected sources
+  sources digest --json          Inspect the current workspace source digest
   vars                           List all variable names (no values)
   var <VAR> <value>              Set a variable value
   echo <VAR|$VAR>                Print the resolved value of a variable
@@ -178,7 +180,21 @@ function showDetailedHelp(topic, subtopic, subsubtopic, { surface = 'core' } = {
         
         'update': {
             description: 'Update Ploinky itself, its Achilles runtime checkout, workspace repositories, Achilles dependencies, and project repositories',
-            syntax: 'update [folderPath] | update all [folderPath] | update repos | update repo <name>',
+            syntax: 'update [folderPath] | update all [folderPath] | update repos | update repo <name>\n'
+                + 'update agent <repo>/<agent> [--fetch] [--json]\n'
+                + 'update agent <repo>/<agent> --plan [--fetch | --no-write] [--json]\n'
+                + 'update agent --recover <operation-id> [--json]',
+            subcommands: {
+                agent: {
+                    description: 'Plan and apply an update to agents using a registered editable repository.',
+                    syntax: 'update agent <repo>/<agent> [--plan [--no-write]] [--fetch] [--json]\n'
+                        + 'update agent --recover <operation-id> [--json]',
+                    notes: 'Use --plan to preview and --plan --no-write for a read-only inspection. '
+                        + 'Privilege and unreviewed-source details are informational. Exit statuses are '
+                        + '0 for success or no changes, 1 for refusal or pre-activation failure, 3 for rollback, '
+                        + '4 for recovery required, and 5 when the successor is serving with its launch proof unverified.',
+                },
+            },
             examples: [ 'update', 'update /work/projects', 'update all /work/projects', 'update repos', 'update repo basic' ],
             notes: '`update` is the same full workflow as `update all`. The current directory is the selected update folder unless folderPath is supplied; folderPath must be inside the workspace. A Ploinky checkout is updated only when it is inside that folder or the command is launched from inside the checkout; an out-of-scope Ploinky checkout is skipped. Checkouts are fast-forwarded only when they are clean, on their configured branch and upstream, and not diverged. Local changes are preserved; update never stashes, rebases or resets them. The workflow refreshes the selected achillesAgentLib source, registered repositories and valid Git checkouts discovered recursively in the selected folder. Update does not install, export, prune or validate skills, read skills manifests, or modify their Git exclusions. Use the explicit skills commands for those operations. A full update from the host restarts an already running workspace when its required dependencies have been verified. Required repositories with local changes are listed and the restart is skipped. Targeted forms (`update repos` and `update repo <name>`) do not restart the whole workspace. Dependency caches are not prepared by update. For self-update and automatic workspace restart, leave the interactive Ploinky console and run ploinky update in the host terminal.'
         },

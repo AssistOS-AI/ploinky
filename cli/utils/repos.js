@@ -311,7 +311,7 @@ function findManifestRepoSource(repoName) {
     return null;
 }
 
-export function resolveRepoSource(name, url = null, branch = null) {
+export function resolveRepoSource(name, url = null, branch = null, { record = true } = {}) {
     const repoName = String(name || '').trim();
     const directUrl = resolveRepoUrl(name, url);
     const stored = readStoredRepoSource(repoName);
@@ -324,7 +324,7 @@ export function resolveRepoSource(name, url = null, branch = null) {
         || (manifest?.url === sourceUrl ? manifest.branch : null)
         || null;
 
-    if (manifest?.url === sourceUrl || stored?.url === sourceUrl) {
+    if (record && (manifest?.url === sourceUrl || stored?.url === sourceUrl)) {
         recordRepoSource(repoName, sourceUrl, sourceBranch);
     }
     return { url: sourceUrl, branch: sourceBranch };

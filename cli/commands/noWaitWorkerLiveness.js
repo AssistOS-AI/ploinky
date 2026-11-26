@@ -68,13 +68,13 @@ function runScopedDeadlinePassed(observation, marker, timeouts, nowMs) {
 // Without `validateTerminalOutcome`, a terminal `failed` status that carries a
 // hardware outcome cannot be validated and reads as unverifiable.
 export function observeMarkedWorker(containerName, {
-    runningDir,
-    fsApi,
-    nowMs,
-    timeouts,
-    proveWorkerProcess,
+    runningDir = RUNNING_DIR,
+    fsApi = fsDefault,
+    nowMs = Date.now(),
+    timeouts = resolveNoWaitBarrierTimeouts(),
+    proveWorkerProcess = proveWorkerProcessIdentity,
     validateTerminalOutcome,
-}) {
+} = {}) {
     let marker;
     let status;
     try {

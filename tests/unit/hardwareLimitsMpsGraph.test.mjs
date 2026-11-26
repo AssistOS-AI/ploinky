@@ -111,10 +111,19 @@ test('MG.real graph batch rotates drained cohort once and retains authoritative 
     const routing = { routes: Object.fromEntries(Object.keys(f.registry).map((key) => [key, { container: key, repo: 'demo', agent: key, hostPort: 8000 }])) };
     const preparation = await f.run();
     const events = [];
+    const preparedReceipts = new Map();
     const dependencies = {
         observeClients: () => [],
         inactivateGeneration: () => events.push('inactive'), loadRouting: () => routing,
-        saveRouting: () => events.push('targetless'), saveAgents: () => events.push('save'), retireNoWaitMarkers: () => {},
+        saveRouting: () => events.push('targetless'), retireNoWaitMarkers: () => {},
+        saveAgents: registry => {
+            assert.deepEqual([...preparedReceipts], Object.entries(registry));
+            events.push('save');
+        },
+        onPreparedIdentity({ key, record }) {
+            assert.notEqual(record.instanceId, f.registry[key].instanceId);
+            preparedReceipts.set(key, record);
+        },
         prepareAgentEnableBatch: () => ({ plans: [], preparedGeneration: { selector: { state: 'inactive' }, preparationLease: { transactionId: 'graph-lease' } } }),
         runtimeReplacementReason: (plan) => preparation.replacedKeys.has(plan.existing.key) ? 'mpsCohortTransition' : '',
         executionRecordOptions: { workspaceRoot: root },
@@ -125,6 +134,7 @@ test('MG.real graph batch rotates drained cohort once and retains authoritative 
     };
     const prepared = ensureGraphNodesEnabled({ nodes }, f.registry, dependencies);
     assert.deepEqual(prepared.changedContainers, ['a', 'b']);
+    assert.deepEqual([...preparedReceipts.keys()], ['a', 'b']);
     const freshRecords = structuredClone(f.registry);
     f.deps.readApplied = () => null;
     await f.run();

@@ -176,6 +176,7 @@ import {
     removeUpdateReport,
 } from '../cli/commands/updateOutcome.js';
 import { commandErrorRecord } from '../cli/commands/updateRecords.js';
+import { readCoreResult, removeCoreResult } from '../cli/commands/coreResult.js';
 import { UpdateCancelledError, createUpdateCancellation } from '../cli/commands/updateCancellation.js';
 import {
     ROUTER_BIND_WILDCARD,
@@ -381,6 +382,9 @@ export function createBoxSupervisor({
     runCoreCommand = runBoundedCoreCommand,
     runUpdateCore = runBoundedUpdateCommand,
     runRestartCore = runBoundedRestartCommand,
+    readCoreOperationResult = readCoreResult,
+    removeCoreOperationResult = removeCoreResult,
+    querySources = (...args) => runner.query(...args),
     createCancellation = () => createUpdateCancellation(),
     readReport = readUpdateReport,
     removeReport = removeUpdateReport,
@@ -724,7 +728,7 @@ export function createBoxSupervisor({
 
     // Real engine effects for the durable downgrade (plan §6.3). Every action
     // names an exact immutable container ID.
-    function downgradeEffects(identity, lock, engine) {
+    function downgradeEffects(identity, lock, engine, { preserveSources = false } = {}) {
         const handleOf = (id) => {
             const observed = inspect(identity);
             const container = observed?.state === 'owned' ? observed.handles?.container : null;
@@ -765,11 +769,15 @@ export function createBoxSupervisor({
                 if (!Array.isArray(graph.coreArgv) || !graph.coreArgv.length) {
                     throw supervisorError('The prior graph start configuration was not captured, so it cannot be restored');
                 }
-                await ensureBoxDependencies(engine, id, runner, { workspaceRoot: identity.workspaceRoot, stdout, stderr });
+                const coreArgv = sourcePreservingArgv(graph.coreArgv, preserveSources);
+                await ensureBoxDependencies(engine, id, runner, {
+                    workspaceRoot: identity.workspaceRoot, stdout, stderr,
+                    readOnly: coreArgv.includes('--preserve-sources'),
+                });
                 await restorePriorGraph({
                     identity, engine, containerId: id, hostPort: configuration.hostPort, mediaHostPort: configuration.mediaHostPort,
                     agentLib: configuration.agentLib, routerBinding: configuration.routerBinding,
-                    coreArgv: graph.coreArgv, skillScopeEnv: graph.skillScopeEnv || null,
+                    coreArgv, skillScopeEnv: graph.skillScopeEnv || null,
                 });
                 // Ready only when observed: the in-Box status must show the graph.
                 const running = observeGraphRunning(identity, engine, id);
@@ -816,11 +824,13 @@ export function createBoxSupervisor({
 
     // Recover any pending downgrade first, then journal an actual gate-on to
     // gate-off downgrade. First enable and on-to-on use no barrier.
-    async function settleHardwareTransitions(identity, lock, ownership, gate, operation) {
+    async function settleHardwareTransitions(identity, lock, ownership, gate, operation, { preserveSources = false } = {}) {
         const store = createTransitionStore({ identity });
         if (store.listPending().length) {
             const engine = ownership.engine;
-            const results = await recoverHardwareDowngrades({ identity, transitionStore: store, effects: downgradeEffects(identity, lock, engine) });
+            const results = await recoverHardwareDowngrades({
+                identity, transitionStore: store, effects: downgradeEffects(identity, lock, engine, { preserveSources }),
+            });
             const blocked = results.find((result) => result.phase === 'recovery-blocked');
             if (blocked) {
                 throw supervisorError(`A gate-on to gate-off transition needs manual recovery (${blocked.operationId}): ${blocked.error || 'recovery-blocked'}. `
@@ -836,7 +846,7 @@ export function createBoxSupervisor({
         // strictly, so a legacy `N:7882` Box is recreated as `N:N`. The
         // retained original is observed at verification time instead.
         const { running: _running, mediaContainerPort: _observedMediaTarget, ...oldConfiguration } = observed;
-        const coreArgv = captureCoreStartArgv(identity);
+        const coreArgv = sourcePreservingArgv(captureCoreStartArgv(identity), preserveSources);
         // Restore the graph afterwards only if it is observed running now.
         const oldWasRunning = container.runtime?.running === true;
         let oldGraphRunning = false;
@@ -862,7 +872,7 @@ export function createBoxSupervisor({
             oldWasRunning,
             oldGraphRunning,
             hostRecords: [{ name: 'gate', old: true, next: false }],
-            effects: downgradeEffects(identity, lock, engine),
+            effects: downgradeEffects(identity, lock, engine, { preserveSources }),
         });
         return inspect(identity);
     }
@@ -946,7 +956,7 @@ export function createBoxSupervisor({
         }
         const {
             authorize = assertMutableOwnership, policy = HOST_STATE_POLICY.configure, recovery = null, requireRunning = false,
-            expectedIdentity = null,
+            expectedIdentity = null, beforeAdmission,
         } = options;
         return withWorkspaceMutationLock({
             resolveIdentity() {
@@ -985,6 +995,7 @@ export function createBoxSupervisor({
                 if (requireRunning && !container?.runtime?.running) {
                     throw supervisorError('The owned Box is not running', 'PLOINKY_BOX_NOT_RUNNING');
                 }
+                if (beforeAdmission) await beforeAdmission(identity, ownership);
                 const admission = createHostMutationAdmission({
                     identity, lock, queryReservation, env, stderr, recovery, initialContainerId: container?.id,
                 });
@@ -1692,29 +1703,56 @@ export function createBoxSupervisor({
         }, { authorize });
     }
 
-    async function runRestartTransaction(coreArgs = ['restart'], options = {}) {
-        if (options.preserveSources) {
-            const recovery = options.recoverReservation
-                ? { kind: 'recovery', id: options.recoverReservation }
-                : null;
-            return lockedMutation(async () => {
-                throw supervisorError('Source-preserving restart requires the recovery implementation', 'PLOINKY_RECOVERY_UNAVAILABLE');
-            }, { recovery, requireRunning: true });
+    function sourcePreservingArgv(argv, preserveSources) {
+        return preserveSources && Array.isArray(argv) && !argv.includes('--preserve-sources')
+            ? [...argv, '--preserve-sources'] : argv;
+    }
+
+    function verifyBoxSourcesPresent(identity, ownership, recoverReservation = null) {
+        const status = inspectBoxStatus();
+        const container = status.ownership?.handles?.container;
+        const engine = status.ownership?.engine;
+        if (status.identity?.instance !== identity.instance || status.state !== 'running-initialized'
+            || !container?.id || !engine?.name || ownership.handles?.container?.id !== container.id
+            || ownership.engine?.identity !== engine.identity) {
+            throw supervisorError('The owned Box is not running and initialized', 'PLOINKY_BOX_NOT_RUNNING');
         }
+        const result = querySources(engine.name, [
+            'container', 'exec', '--user', 'podman', ...boxWorkspaceExecOptions(identity.workspaceRoot),
+            container.id, '/opt/ploinky/bin/ploinky-local', 'sources', 'digest', '--json', '--verify-present',
+            ...(recoverReservation ? ['--recover-reservation', recoverReservation] : []),
+        ], { timeoutMs: 120_000 });
+        let body;
+        try { body = JSON.parse(String(result?.stdout || '').trim()); } catch {}
+        if (result?.ok && body?.present === true) return;
+        const code = body?.error === 'reservation_not_recoverable' && recoverReservation
+            ? 'reservation_not_recoverable' : 'PLOINKY_SOURCE_MOVEMENT_REFUSED';
+        const source = /^[A-Za-z0-9][A-Za-z0-9_./-]{0,255}$/u.test(body?.source || '') ? ` ${body.source}` : '';
+        const error = supervisorError(`${code}${source}: source verification in the running Box failed`, code);
+        error.activation = Object.freeze({ outcome: 'preserved', graphMutated: false, boxRollback: null });
+        throw error;
+    }
+
+    async function runRestartTransaction(coreArgs = ['restart'], options = {}) {
+        const preserveSources = options.preserveSources === true;
+        const recovery = options.recoverReservation ? { kind: 'recovery', id: options.recoverReservation } : null;
         return lockedMutation(async (identity, lock, ownership) => {
             await assertNoUpdateRecoveryBarrier(identity, ownership);
-            const reposSource = requestedReposSource();
+            const reposSource = preserveSources
+                ? observeContainerReposSource(ownership.handles.container)
+                : requestedReposSource();
             const hardwareGate = selectHardwareGateForOperation(identity, 'restart', lock);
-            ownership = await settleHardwareTransitions(identity, lock, ownership, hardwareGate, 'restart');
+            ownership = await settleHardwareTransitions(identity, lock, ownership, hardwareGate, 'restart', { preserveSources });
             const hardware = hardwareWiringFor(identity, hardwareGate.enabled, ownership);
             const skillScopeEnv = buildHostSkillScope(identity.workspaceRoot, launchCwd);
-            const priorCoreStartArgv = captureCoreStartArgv(identity);
+            const priorCoreStartArgv = sourcePreservingArgv(captureCoreStartArgv(identity), preserveSources);
             const priorSkillScopeEnv = readGraphSkillScope(identity);
             const { desired: routerBinding } = selectSavedRouterBinding(identity);
             const { saved: savedGpuGrant, desired: gpu } = selectSavedGpuWiring(identity, hardwareGate.enabled, { reposSource, ownership });
             const { selection } = await selectAgentLib({
                 workspaceRoot: identity.workspaceRoot,
                 branchPolicy: options.branchPolicy || null,
+                ...(preserveSources ? { readOnly: true } : {}),
                 loadImageBundle: imageBundleLoader(ownership, options.imageRef || resolveBoxImageReference(env)),
             });
             const prepared = await reconcileConfiguredGraph({
@@ -1743,10 +1781,12 @@ export function createBoxSupervisor({
             let admission = null;
             try {
                 await prepareGateOnGeneration(identity, ownership.engine, containerId, prepared.hardware);
-                await ensureBoxDependencies(ownership.engine, containerId, runner, { workspaceRoot: identity.workspaceRoot, stdout, stderr });
-                const effectiveArgs = prepared.action === 'replaced' && coreArgs.length > 1
+                await ensureBoxDependencies(ownership.engine, containerId, runner, {
+                    workspaceRoot: identity.workspaceRoot, stdout, stderr, readOnly: preserveSources,
+                });
+                const effectiveArgs = !preserveSources && prepared.action === 'replaced' && coreArgs.length > 1
                     ? ['restart']
-                    : coreArgs;
+                    : sourcePreservingArgv(coreArgs, preserveSources);
                 const hostReachableIpv4 = await resolveHostReachableIpv4({ platform });
                 graphMutated = true;
                 // The exec client ending never ends the in-Box restart, so it
@@ -1761,6 +1801,10 @@ export function createBoxSupervisor({
                     hardwareGate,
                 });
             } catch (error) {
+                if (preserveSources && error?.sourcePreflightRefused) {
+                    error.activation = Object.freeze({ outcome: 'preserved', graphMutated: false, boxRollback: null });
+                    throw error;
+                }
                 // A Box whose restart writer may still run is never rolled back.
                 if (error?.skipRollback) throw error;
                 await rollbackPreparedGraph({
@@ -1780,12 +1824,26 @@ export function createBoxSupervisor({
             reportSettled(prepared.routerBinding, admission?.warnings);
             // A GPU reapplication may have replaced the Box: the result names
             // the generation that exists.
-            const reapplied = await reapplyDeclaredGpu(identity, lock, prepared);
+            const reapplied = await reapplyDeclaredGpu(identity, lock, prepared, { preserveSources });
             return Object.freeze({
                 identity, ...prepared, containerId, agentLib: selection,
                 ...reapplied.generation,
                 ...(reapplied.gpuReapplied ? { gpuReapplied: reapplied.gpuReapplied } : {}),
             });
+        }, {
+            recovery, requireRunning: preserveSources,
+            ...(preserveSources ? {
+                beforeAdmission(identity, ownership) {
+                    const requested = requestedReposSource();
+                    if (requested && requested !== observeContainerReposSource(ownership.handles.container)) {
+                        const code = 'PLOINKY_SOURCE_MOVEMENT_REFUSED';
+                        const error = supervisorError(`${code}: preserve-sources keeps the running Box's repository selection`, code);
+                        error.activation = Object.freeze({ outcome: 'preserved', graphMutated: false, boxRollback: null });
+                        throw error;
+                    }
+                    verifyBoxSourcesPresent(identity, ownership, options.recoverReservation);
+                },
+            } : {}),
         });
     }
 
@@ -1897,12 +1955,116 @@ export function createBoxSupervisor({
         });
     }
 
-    async function runAgentUpdateTransaction(_coreArgs, { recovery } = {}) {
-        if (recovery?.kind !== 'agent-update') {
+    function requireAgentUpdateGeneration(identity, containerId, engineId) {
+        const status = inspectBoxStatus();
+        const container = status.ownership?.handles?.container;
+        const engine = status.ownership?.engine;
+        if (status.identity?.instance !== identity.instance || status.state !== 'running-initialized'
+            || !containerId || !engineId || !engine?.name || container?.id !== containerId || engine.identity !== engineId) {
+            throw supervisorError('The exact owned Box is not running and initialized', 'PLOINKY_BOX_NOT_RUNNING');
+        }
+        return {
+            identity, containerId, engine, ownership: status.ownership,
+            agentLib: agentLibContractFromContainer(container),
+            hostPort: Number(container.labels?.[BOX_LABELS.routerHostPort]),
+            mediaHostPort: Number(container.labels?.[BOX_LABELS.mediaHostPort]),
+            routerBinding: status.routerBinding,
+            gpu: observeContainerGpuWiring(container, { identity }),
+            imageId: container.runtime?.imageId,
+            validate() {
+                const current = inspect(identity);
+                if (current.state !== 'owned' || current.engine?.identity !== engine.identity
+                    || current.handles?.container?.id !== containerId || !current.handles.container.runtime?.running) {
+                    throw supervisorError('The owned Box changed during agent update', 'PLOINKY_BOX_UPDATE_SCOPE_CHANGED');
+                }
+            },
+        };
+    }
+
+    async function finishAgentUpdateHost(identity, lock, generation, run, initial, coreArgs, recovery, skillScopeEnv) {
+        const continuation = initial.hostContinuation;
+        if (recovery && recovery.id !== continuation.opId) {
+            throw supervisorError('Agent update continuation did not match the recovery operation', 'PLOINKY_BOX_UPDATE_REPORT_INVALID');
+        }
+        const authority = mutationAdmission.getStore();
+        generation.validate();
+        authority.adoptAgentUpdate(generation.engine, generation.containerId, continuation);
+        let graph = 'failed';
+        try {
+            const reapplied = await reapplyDeclaredGpu(identity, lock, generation, { preserveSources: true, requireWiring: true });
+            const finalId = reapplied.generation?.containerId || generation.containerId;
+            const finalGeneration = requireAgentUpdateGeneration(identity, finalId, generation.engine.identity);
+            if (finalGeneration.hostPort !== generation.hostPort || finalGeneration.mediaHostPort !== generation.mediaHostPort
+                || finalGeneration.imageId !== generation.imageId
+                || !sameRouterBinding(finalGeneration.routerBinding, generation.routerBinding)
+                || agentLibIdentityToken(finalGeneration.agentLib) !== agentLibIdentityToken(generation.agentLib)
+                || authority.admittedContainerId() !== finalId) {
+                throw supervisorError('Agent update did not preserve the original Box publication or AgentLib');
+            }
+            if (finalId !== generation.containerId) {
+                const launches = await waitForNoWaitLaunches(identity);
+                if (!launches.settled) throw supervisorError(launches.reason);
+            }
+            const admission = await completeGraphAdmission({
+                identity, lock, prepared: finalGeneration, selection: finalGeneration.agentLib, skillScopeEnv,
+                operation: 'agent-update', source: { operationId: continuation.opId }, activated: initial.codeActivated,
+            });
+            reportSettled(null, admission.warnings);
+            graph = finalId === generation.containerId ? 'ready' : 'unproven';
+        } catch (error) {
+            stderr?.write?.(`[ploinky] Agent update host admission failed: ${error.message}\n`);
+        }
+        const admittedId = authority.admittedContainerId();
+        const finalGeneration = requireAgentUpdateGeneration(identity, admittedId, generation.engine.identity);
+        finalGeneration.validate();
+        const finalized = await run(finalGeneration, [
+            'reservation', 'finish-agent-update', '--op-id', continuation.opId, '--graph', graph,
+            ...(coreArgs.includes('--json') ? ['--json'] : []),
+        ]);
+        const expectedExit = graph === 'ready' ? initial.exitCode : (graph === 'unproven' && initial.exitCode !== 3 ? 5 : 4);
+        const allowedExits = [expectedExit, 4];
+        if (graph === 'ready' && initial.exitCode === 0) allowedExits.push(5);
+        if (finalized.hostContinuation || finalized.operationId !== continuation.opId
+            || finalized.restartScope !== 'whole' || !allowedExits.includes(finalized.exitCode)) {
+            throw supervisorError('Agent update finalization did not match the staged operation', 'PLOINKY_BOX_UPDATE_REPORT_INVALID');
+        }
+        return finalized.exitCode;
+    }
+
+    async function runAgentUpdateTransaction(coreArgs, { recovery = null } = {}) {
+        if (recovery && recovery.kind !== 'agent-update') {
             throw supervisorError('Agent update recovery requires a typed operation', 'PLOINKY_RECOVERY_ARGS_INVALID');
         }
-        return lockedMutation(async () => {
-            throw supervisorError('Agent update recovery requires the recovery implementation', 'PLOINKY_RECOVERY_UNAVAILABLE');
+        return lockedMutation(async (identity, lock, ownership) => {
+            await assertNoUpdateRecoveryBarrier(identity, ownership);
+            const containerId = ownership.handles?.container?.id;
+            const generation = requireAgentUpdateGeneration(identity, containerId, ownership.engine?.identity);
+            revalidateMountedAgentLibSource(generation.agentLib, { engine: generation.engine, containerId, runner });
+            const skillScopeEnv = readGraphSkillScope(identity) || buildHostSkillScope(identity.workspaceRoot, launchCwd);
+            await checkpointHostInterrupt();
+            lock.assertHeld(identity.instance);
+            generation.validate();
+            const hostReachableIpv4 = await resolveHostReachableIpv4({ platform });
+            const run = (target, argv) => {
+                target.validate();
+                return executeBoundedRestart({
+                    identity, engine: target.engine, containerId: target.containerId, selection: target.agentLib,
+                    coreArgv: argv, operationKind: 'agent-update', prepared: target, skillScopeEnv, hostReachableIpv4,
+                });
+            };
+            try {
+                const initial = await run(generation, coreArgs);
+                if (!initial.hostContinuation) {
+                    if (initial.restartScope === 'whole' && [0, 3, 5].includes(initial.exitCode)) {
+                        throw supervisorError('Whole agent update did not provide a continuation', 'PLOINKY_BOX_UPDATE_REPORT_INVALID');
+                    }
+                    return initial.exitCode;
+                }
+                return await finishAgentUpdateHost(identity, lock, generation, run, initial, coreArgs, recovery, skillScopeEnv);
+            } catch (error) {
+                stderr?.write?.(`${error.message}\n`);
+                return 4;
+            }
         }, { recovery, requireRunning: true });
     }
 
@@ -2075,12 +2237,14 @@ export function createBoxSupervisor({
      * default action.
      */
     async function executeBoundedRestart({ identity, engine, containerId, prepared, selection, skillScopeEnv,
-        hostReachableIpv4, coreArgv = ['restart'] }) {
+        hostReachableIpv4, coreArgv = ['restart'], operationKind = 'restart' }) {
         await checkpointHostInterrupt();
         const operationId = createReportNonce();
         const marker = `${UPDATE_OPERATION_ENV}=${operationId}`;
         const signals = createCancellation();
         let reported = true;
+        const agentUpdate = operationKind === 'agent-update';
+        const operationLabel = agentUpdate ? 'agent update' : 'graph restart';
         signals.arm();
         try {
             const run = await runRestartCore(
@@ -2105,10 +2269,10 @@ export function createBoxSupervisor({
             if (run?.quiescence?.state !== 'confirmed') {
                 const detail = String(run?.quiescence?.detail || 'in-Box quiescence was not confirmed');
                 const barrierProblem = recordRecoveryBarrier(identity, {
-                    operation: 'restart', containerId, nonce: operationId, marker, cause, detail,
+                    operation: operationKind, containerId, nonce: operationId, marker, cause, detail,
                 });
                 const error = new PloinkyBoxError(
-                    `The in-Box graph restart ended abnormally (${cause}) and the engine could not confirm that it `
+                    `The in-Box ${operationLabel} ended abnormally (${cause}) and the engine could not confirm that it `
                     + `stopped (${detail}). `
                     + (barrierProblem
                         ? `No durable recovery record could be written (${barrierProblem}); run \`ploinky stop\` `
@@ -2121,7 +2285,21 @@ export function createBoxSupervisor({
                 error.skipRollback = true;
                 throw error;
             }
+            const result = readCoreOperationResult(identity.workspaceRoot, operationId, operationKind);
+            if (agentUpdate) {
+                if (cause === 'exited' && !run.signal && result?.exitCode === run.status) {
+                    reported = false;
+                    return result;
+                }
+                stderr?.write?.('[ploinky] The agent update did not publish a matching completion result. Inspect its operation before retrying.\n');
+                return { exitCode: cause === 'spawn-error' && run.pid === null ? 1 : 4 };
+            }
             if (cause !== 'exited' || run.signal || run.status !== 0) {
+                if (cause === 'exited' && !run.signal && run.status === 1 && result?.code) {
+                    const error = supervisorError(result.code, result.code);
+                    error.sourcePreflightRefused = true;
+                    throw error;
+                }
                 const tail = String(run?.tails?.stderr || run?.tails?.stdout || '').trim().split('\n').slice(-3).join(' | ');
                 throw supervisorError(
                     `In-box restart failed (${cause}${run?.signal ? `, ${run.signal}` : ''}`
@@ -2132,6 +2310,7 @@ export function createBoxSupervisor({
             reported = false;
             return run;
         } finally {
+            removeCoreOperationResult(identity.workspaceRoot, operationId);
             await signals.dispose({ reported });
         }
     }
@@ -3316,12 +3495,14 @@ export function createBoxSupervisor({
      * re-observed here (the replacement, or the previous Box that its rollback
      * created again under a new ID).
      */
-    async function reapplyDeclaredGpu(identity, lock, prepared) {
+    async function reapplyDeclaredGpu(identity, lock, prepared, { preserveSources = false, requireWiring = false } = {}) {
         const untouched = Object.freeze({ gpuReapplied: null, generation: null });
         let selected;
         try {
-            selected = selectSavedGpuWiring(identity, undefined, { ownership: prepared?.ownership });
+            const gate = requireWiring ? Boolean(observedHardwareWiring(identity, prepared?.ownership)) : undefined;
+            selected = selectSavedGpuWiring(identity, gate, { ownership: prepared?.ownership });
         } catch (error) {
+            if (requireWiring) throw error;
             stderr?.write?.(`[ploinky] Could not re-check the GPU agents: ${error.message}\n`);
             return untouched;
         }
@@ -3332,6 +3513,7 @@ export function createBoxSupervisor({
             : '[ploinky] GPU access configuration changed. An automatic workspace runtime restart is needed to apply it.\n');
         const launches = await waitForNoWaitLaunches(identity);
         if (!launches.settled) {
+            if (requireWiring) throw supervisorError(launches.reason, 'PLOINKY_BOX_GPU_REAPPLY_PENDING');
             stderr?.write?.(
                 `[ploinky] Automatic restart for GPU access postponed: ${launches.reason}; the workspace keeps `
                 + 'running without that GPU wiring; run `ploinky start` again once they finish.\n',
@@ -3341,20 +3523,24 @@ export function createBoxSupervisor({
         stderr?.write?.('[ploinky] Restarting the workspace runtime to apply GPU access. Restart logs follow...\n');
         let gpuReapplied;
         try {
+            const ownership = inspect(identity);
+            if (preserveSources) verifyBoxSourcesPresent(identity, ownership);
             gpuReapplied = await applyGpuGrantChange({
                 identity,
                 lock,
-                ownership: inspect(identity),
+                ownership,
                 saved: selected.saved,
                 next: selected.saved,
                 gpu: selected.desired,
                 verb: 'start',
                 declared: selected.declared,
+                preserveSources,
+                requireReady: requireWiring,
             });
         } catch (error) {
             // Without the previous Box and graph back, the workspace is not
             // running as before, so the command must not report success.
-            if (error?.code === 'PLOINKY_BOX_TRANSACTION_ROLLBACK_FAILED'
+            if (requireWiring || error?.code === 'PLOINKY_BOX_TRANSACTION_ROLLBACK_FAILED'
                 || error?.activation?.outcome === 'recovery-required') {
                 throw error;
             }
@@ -3419,7 +3605,10 @@ export function createBoxSupervisor({
      * written. Any failure restores the previous Box, graph, running state and
      * record. Without a Box, the record alone is saved for the next creation.
      */
-    async function applyGpuGrantChange({ identity, lock, ownership, saved, next, gpu, verb, declared = [] }) {
+    async function applyGpuGrantChange({
+        identity, lock, ownership, saved, next, gpu, verb, declared = [], preserveSources = false,
+        requireReady = false,
+    }) {
         const container = ownership.handles?.container || null;
         const previousBoxGpu = saved ? null : observedBoxGpu(container, identity);
         const saveDecision = (admitted) => {
@@ -3435,7 +3624,8 @@ export function createBoxSupervisor({
                 access: effectiveGpuAccess(next, declared),
             });
         }
-        const priorCoreStartArgv = captureCoreStartArgv(identity);
+        const capturedStart = sourcePreservingArgv(captureCoreStartArgv(identity), preserveSources);
+        const priorCoreStartArgv = requireReady && capturedStart ? [...capturedStart, '--require-ready'] : capturedStart;
         if (!priorCoreStartArgv) {
             // With no graph to restart, a decision that leaves the Box's wiring
             // exactly as it is (content addressed) only updates the record.
@@ -3530,7 +3720,9 @@ export function createBoxSupervisor({
         try {
             if (!graphAlreadyRunning) {
                 await prepareGateOnGeneration(identity, engine, containerId, prepared.hardware);
-                await ensureBoxDependencies(engine, containerId, runner, { workspaceRoot: identity.workspaceRoot, stdout, stderr });
+                await ensureBoxDependencies(engine, containerId, runner, {
+                    workspaceRoot: identity.workspaceRoot, stdout, stderr, readOnly: preserveSources,
+                });
                 const hostReachableIpv4 = await resolveHostReachableIpv4({ platform });
                 await checkpointHostInterrupt();
                 graphMutated = true;

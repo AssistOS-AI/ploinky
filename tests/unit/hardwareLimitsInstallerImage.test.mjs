@@ -7,6 +7,29 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
 import { selectLaunchImages } from '../../cli/sandbox/docker/agentServiceManager.js';
+
+test('live update pins the launch image and rollback can use a still-local predecessor', () => {
+    const predecessor = 'c'.repeat(64);
+    const selected = 'd'.repeat(64);
+    const configuredImage = 'example/fixture:current';
+    const inspectImage = image => ({
+        [configuredImage]: selected,
+        [`sha256:${selected}`]: selected,
+        [`sha256:${predecessor}`]: predecessor,
+    })[image];
+    assert.deepEqual(selectLaunchImages({ resolvedImage: configuredImage, expectedImageId: selected, inspectImage }), {
+        image: `sha256:${selected}`, installerImage: configuredImage,
+    });
+    assert.deepEqual(selectLaunchImages({ resolvedImage: configuredImage, expectedImageId: predecessor, inspectImage }), {
+        image: `sha256:${predecessor}`, installerImage: `sha256:${predecessor}`,
+    });
+    assert.throws(() => selectLaunchImages({
+        resolvedImage: configuredImage, expectedImageId: predecessor, inspectImage, launch: { imageId: selected },
+    }), /immutable agent image is unavailable/u);
+    assert.throws(() => selectLaunchImages({
+        resolvedImage: configuredImage, expectedImageId: 'e'.repeat(64), inspectImage,
+    }), /immutable agent image is unavailable/u);
+});
 import { noCacheDependencyRecord, runtimeDependencyReuseProblem } from '../../cli/utils/dependencies/store/runtimeDependencies.mjs';
 
 const REFERENCE = `docker.io/assistos/ploinky-node@sha256:${'a'.repeat(64)}`;

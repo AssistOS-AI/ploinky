@@ -1134,6 +1134,7 @@ export async function enableAgent(agentName, mode, repoNameParam, aliasParam, au
     try {
         return await withNetworkLifecycleLock(async (networkLifecycleCapability) => {
             console.log(`Starting agent '${shortAgentName}' from repo '${repoName}'...`);
+            await authOptions.beforeStart?.({ key: containerName, record, manifest, agentPath, instanceId, enableGeneration });
             started = await ensureAgentService(shortAgentName, manifest, agentPath, {
                 containerName,
                 alias: alias || undefined,
@@ -1145,6 +1146,8 @@ export async function enableAgent(agentName, mode, repoNameParam, aliasParam, au
                 enableGeneration,
                 forceRecreate: true,
                 forceRecreateReason: 'agent enable',
+                preserveSources: authOptions.preserveSources === true,
+                expectedImageId: authOptions.expectedImageId,
                 // The record this enable replaces, captured before the batch
                 // rotated the registry, is the only runtime it may stop.
                 expectedPredecessor: registeredRuntimeTuple(prepared.previousAgents?.[containerName]),

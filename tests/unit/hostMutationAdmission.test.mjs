@@ -273,7 +273,7 @@ test('the host parses typed recovery before targeted restart dispatch', async ()
     await assert.rejects(runOuterCli([...args, 'unrelated/agent'], options), { code: 'PLOINKY_RECOVERY_ARGS_INVALID' });
 });
 
-test('typed restart and agent recovery enter host admission before failing without graph changes', async t => {
+test('typed agent recovery denied by admission leaves the graph untouched', async t => {
     const { runOuterCli } = await import('../../ploinky-box/bin/ploinky-box.mjs');
     const { createBoxSupervisor } = await import('../../ploinky-box/supervisor.mjs');
     const { buildWorkspaceIdentity } = await import('../../ploinky-box/identity.mjs');
@@ -301,9 +301,15 @@ test('typed restart and agent recovery enter host admission before failing witho
         }),
         runner: {
             query(engine, args) {
+                if (args.includes('host-exit')) {
+                    calls.push('host-exit');
+                    return result({ removed: false });
+                }
                 assert.equal(option(args, 'reservation'), 'host-enter');
                 calls.push(option(args, '--recover'));
-                return result({ status: 'recovery', reservationId: RESERVATION, tokenFile: TOKEN_FILE });
+                return { ok: false, stdout: JSON.stringify({
+                    error: 'PLOINKY_BOX_MUTATION_RESERVED', reason: 'recovery-required', reservationId: RESERVATION,
+                }) };
             },
             run() { assert.fail('typed admission must not mutate the graph'); },
         },
@@ -316,13 +322,13 @@ test('typed restart and agent recovery enter host admission before failing witho
         supervisor,
         errorOutput: { write() {} },
     };
-    const restart = ['restart', '--preserve-sources', '--recover-reservation', RESERVATION];
-    const update = ['update', 'agent', '--recover', 'op-1'];
-    for (const argv of [restart, restart, update, update]) {
-        await assert.rejects(runOuterCli(argv, options), { code: 'PLOINKY_RECOVERY_UNAVAILABLE' });
+    const operationId = 'e'.repeat(32);
+    const update = ['update', 'agent', '--recover', operationId];
+    for (const argv of [update, update]) {
+        await assert.rejects(runOuterCli(argv, options), { code: 'PLOINKY_BOX_MUTATION_RESERVED' });
     }
-    assert.deepEqual(calls, [`recovery:${RESERVATION}`, `recovery:${RESERVATION}`, 'agent-update:op-1', 'agent-update:op-1']
-        .flatMap(recovery => ['lock', recovery, 'release']));
+    assert.deepEqual(calls, [`agent-update:${operationId}`, `agent-update:${operationId}`]
+        .flatMap(recovery => ['lock', recovery, 'host-exit', 'release']));
 });
 
 for (const [name, excludedIds] of [

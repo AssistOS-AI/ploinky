@@ -10,6 +10,9 @@ import { bindSsoProvider } from '../security/sso.js';
 import { PLOINKY_DIR } from '../config.js';
 import { getActiveProfile } from './profileService.js';
 import { resolveManifestAuthMode } from '../manifestAuth.js';
+import { sourceMovementRefused, verifyRepositoryPresent } from './preserveSources.js';
+import { prepareLinkedRepositories } from '../linkInstall.mjs';
+import { PLOINKY_WORKSPACE_ROOT } from '../config.js';
 
 export function parseEnableDirective(entry) {
     if (entry === null || entry === undefined) return null;
@@ -80,7 +83,7 @@ function hasSameRepoBareAgent(repoName, agentName) {
     return fs.existsSync(path.join(resolveAgentRepositoryPath(repo), agent, 'manifest.json'));
 }
 
-export function qualifyEnableSpecForRepo(spec, repoName) {
+export function qualifyEnableSpecForRepo(spec, repoName, { hasSameRepoAgent } = {}) {
     const raw = String(spec || '').trim();
     const repo = String(repoName || '').trim();
     if (!raw || !repo) return raw;
@@ -89,7 +92,7 @@ export function qualifyEnableSpecForRepo(spec, repoName) {
     if (!tokens.length || isPrefixedAgentToken(tokens[0])) {
         return raw;
     }
-    if (!hasSameRepoBareAgent(repo, tokens[0])) {
+    if (!(hasSameRepoAgent?.(repo, tokens[0]) ?? hasSameRepoBareAgent(repo, tokens[0]))) {
         return raw;
     }
     return [`${repo}/${tokens[0]}`, ...tokens.slice(1)].join(' ');
@@ -210,6 +213,7 @@ function ensurePrefixedRepoInstalled(spec, branchPolicy, {
     stdio = 'inherit',
     logError = console.error,
     activate = true,
+    verifyRepository = null,
 } = {}) {
     if (!spec || typeof spec !== 'string') return;
     const slashIdx = spec.indexOf('/');
@@ -218,8 +222,14 @@ function ensurePrefixedRepoInstalled(spec, branchPolicy, {
     if (sepIdx < 1) return;
 
     const repoName = spec.slice(0, sepIdx);
+    const source = repos.resolveRepoSource(repoName, null, null, { record: !verifyRepository });
+    if (verifyRepository) {
+        return verifyRepository(repoName, {
+            origin: source?.url,
+            branch: repos.resolveBranchForRepo(repoName, source, branchPolicy),
+        });
+    }
     const repoPath = resolveAgentRepositoryPath(repoName);
-    const source = repos.resolveRepoSource(repoName);
     if (fs.existsSync(repoPath)) {
         if (activate) {
             repos.enableRepo(repoName, {
@@ -343,17 +353,48 @@ async function applyManifestDirectivesInternal(agentNameOrPath, {
     enableAgentImpl = enableAgent,
     stdio = 'inherit',
     logError = console.error,
+    verifyRepository = null,
 } = {}) {
-    const { manifest, manifestPath, repoName } = readManifestTarget(agentNameOrPath);
+    let target;
+    try { target = readManifestTarget(agentNameOrPath); }
+    catch (error) {
+        if (verifyRepository) throw sourceMovementRefused(agentNameOrPath, 'required manifest could not be read');
+        throw error;
+    }
+    const { manifest, manifestPath, repoName } = target;
     const visitKey = `${path.resolve(manifestPath)}::${profile || ''}`;
     if (visited.has(visitKey)) {
         return;
     }
     visited.add(visitKey);
+    if (verifyRepository) {
+        const source = repos.resolveRepoSource(repoName, null, null, { record: false });
+        verifyRepository(repoName, {
+            directory: path.dirname(path.dirname(manifestPath)),
+            origin: source?.url,
+            branch: repos.resolveBranchForRepo(repoName, source, branchPolicy),
+        });
+        try {
+            for (const linked of prepareLinkedRepositories(manifest, {
+                workspaceRoot: PLOINKY_WORKSPACE_ROOT, create: false,
+            })) verifyRepository(linked.name, { directory: linked.source });
+        } catch (error) {
+            if (error.code === 'PLOINKY_SOURCE_MOVEMENT_REFUSED') throw error;
+            throw sourceMovementRefused(repoName, error.message);
+        }
+    }
 
     const r = manifest.repos;
     if (r && typeof r === 'object') {
         for (const [name, value] of Object.entries(r)) {
+            if (verifyRepository) {
+                const source = typeof value === 'object' && value !== null ? value : { url: value };
+                verifyRepository(name, {
+                    origin: source.url,
+                    branch: repos.resolveBranchForRepo(name, source, branchPolicy),
+                });
+                continue;
+            }
             try {
                 if (value && typeof value === 'object' && !Array.isArray(value)) {
                     const manifestBranch = value.branch || null;
@@ -409,6 +450,7 @@ async function applyManifestDirectivesInternal(agentNameOrPath, {
                     stdio,
                     logError,
                     activate: enableAgents,
+                    verifyRepository,
                 });
                 if (!shouldEnableDirectiveForManifest(qualified, manifest)) {
                     continue;
@@ -426,9 +468,11 @@ async function applyManifestDirectivesInternal(agentNameOrPath, {
                         enableAgentImpl,
                         stdio,
                         logError,
+                        verifyRepository,
                     });
                 }
             } catch (err) {
+                if (verifyRepository) throw err;
                 const message = errorMessage(err);
                 if (isStrictBranchPolicy(branchPolicy)) {
                     throw new Error(`[manifest enable] Failed to enable agent '${rawEntry}': ${message}`);
@@ -478,14 +522,22 @@ export async function prepareManifestRepositories(agentNameOrPath, {
     profile = '',
     stdio = 'ignore',
     logError = () => {},
+    preserveSources = false,
+    verifyRepository = verifyRepositoryPresent,
+    visited = new Set(),
 } = {}) {
-    prepareExplicitRepositoryBranches(branchPolicy, { stdio });
+    if (preserveSources) {
+        for (const [name, branch] of Object.entries(branchPolicy?.repoBranches || {})) {
+            verifyRepository(name, { branch });
+        }
+    } else prepareExplicitRepositoryBranches(branchPolicy, { stdio });
     return applyManifestDirectivesInternal(agentNameOrPath, {
         branchPolicy,
         profile,
-        visited: new Set(),
+        visited,
         enableAgents: false,
         stdio,
         logError,
+        verifyRepository: preserveSources ? verifyRepository : null,
     });
 }

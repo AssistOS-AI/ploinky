@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -2636,6 +2637,7 @@ function reapplySupervisor(t, {
 } = {}) {
     const box = graphBox(t);
     const events = [];
+    const startArgv = [];
     const output = [];
     const store = memoryGpuStore(events);
     let current = box.ownership;
@@ -2667,7 +2669,7 @@ function reapplySupervisor(t, {
                 },
             };
         },
-        async startCore() { install('start-core'); },
+        async startCore(_engine, _id, argv) { startArgv.push(argv); install('start-core'); },
         async healthCheck() {
             events.push('health');
             if (failReplacementHealth && current.handles?.container?.id === REPLACEMENT_ID) {
@@ -2690,8 +2692,107 @@ function reapplySupervisor(t, {
         stderr: { write(text) { output.push(String(text)); } },
         ...overrides,
     });
-    return { box, events, output, store, supervisor, current: () => current };
+    return { box, events, output, store, supervisor, startArgv, current: () => current };
 }
+
+test('source-preserving restart carries the flag into an automatic GPU replacement', async t => {
+    const probe = boxFixture(t);
+    useTempHome(t, probe.root);
+    useFakeHostFiles(t, fakeHost());
+    const preflights = [];
+    const scenario = reapplySupervisor(t, {
+        overrides: {
+            querySources(_engine, args) {
+                preflights.push(args);
+                return { ok: true, stdout: '{"present":true}' };
+            },
+        },
+    });
+    const result = await scenario.supervisor.runRestartTransaction(['restart', '--preserve-sources'], { preserveSources: true });
+    assert.equal(result.gpuReapplied?.action, 'replaced', scenario.output.join(''));
+    assert.deepEqual(scenario.startArgv, [['start', 'explorer', '8080', '--preserve-sources']]);
+    assert.equal(preflights.length, 2);
+    assert.ok(preflights.every(args => args.slice(-4).join(' ') === 'sources digest --json --verify-present'));
+});
+
+test('whole agent update rebinds its reservation to a GPU successor before unproven finalization', async t => {
+    const probe = boxFixture(t);
+    useTempHome(t, probe.root);
+    useFakeHostFiles(t, fakeHost());
+    const box = graphBox(t);
+    const events = [];
+    const opId = 'd'.repeat(32);
+    const reservationId = 'c'.repeat(32);
+    const tokenFile = `.ploinky/data/reservations/${reservationId}/token`;
+    fs.mkdirSync(path.join(box.identity.workspaceRoot, '.ploinky', 'running'), { recursive: true });
+    let current = box.ownership;
+    const supervisor = gpuSupervisor(box, events, {
+        discover: () => current,
+        scanGpuAgents: () => [AGENT],
+        validateExistingImage: () => ({ immutableId: `sha256:${'b'.repeat(64)}` }),
+        validateContainer: () => {},
+        countNoWaitWorkers: () => 0,
+        commitAgentLibSelection() { events.push('admit'); },
+        revalidateAgentLibSource() {},
+        readAgentLibActive: () => null,
+        captureCoreStartArgv: () => ['start', 'explorer', '8080'],
+        querySources(_engine, argv) {
+            events.push('preflight');
+            assert.ok(argv.includes(box.container.id));
+            return { ok: true, stdout: '{"present":true}' };
+        },
+        queryReservation(_engine, argv, { env }) {
+            const action = argv[argv.indexOf('reservation') + 1];
+            events.push(action);
+            const reply = result => ({ ok: true, stdout: JSON.stringify(result) });
+            if (action === 'host-enter') return reply({ status: 'marker', markerId: argv[argv.indexOf('--marker') + 1] });
+            if (action === 'host-exit') return reply({ removed: false });
+            if (action === 'show') return reply({
+                id: reservationId, opId, phase: 'mutating', kind: 'agent-update', boxGeneration: box.container.id,
+                ownerType: 'host', hostContinuation: true,
+                hostOwnerHash: createHash('sha256').update(env.PLOINKY_HOST_MUTATION_TOKEN).digest('hex'),
+            });
+            assert.equal(action, 'rebind');
+            assert.ok(argv.includes(REPLACEMENT_ID));
+            assert.ok(argv.includes(`PLOINKY_RESERVATION_ID=${reservationId}`));
+            return reply({ reservationId, tokenFile });
+        },
+        async reconcile(options) {
+            events.push('reconcile');
+            assert.equal(options.gpu.state, 'active');
+            assert.ok(options.admissionEnv.PLOINKY_RESERVATION_ID === reservationId);
+            current = boxGeneration(box, REPLACEMENT_ID, options.gpu);
+            return { ...prepared(box, 'replaced', options.gpu, events), ownership: current };
+        },
+        async startCore(_engine, id, argv, _port, _media, _runner, options) {
+            events.push('start-core');
+            assert.equal(id, REPLACEMENT_ID);
+            assert.deepEqual(argv, ['start', 'explorer', '8080', '--preserve-sources', '--require-ready']);
+            assert.equal(options.admissionEnv.PLOINKY_RESERVATION_ID, reservationId);
+        },
+        async healthCheck() { events.push('health'); },
+        async runRestartCore(_engine, id, argv, _port, _media, _runner, options) {
+            const { writeCoreResult } = await import('../../cli/commands/coreResult.js');
+            const initial = argv[0] === 'update';
+            events.push(initial ? 'update-core' : 'finish-core');
+            assert.equal(id, initial ? box.container.id : REPLACEMENT_ID);
+            if (!initial) {
+                assert.deepEqual(argv, ['reservation', 'finish-agent-update', '--op-id', opId, '--graph', 'unproven']);
+                assert.equal(options.admissionEnv.PLOINKY_RESERVATION_ID, reservationId);
+            }
+            const exitCode = initial ? 0 : 5;
+            writeCoreResult('agent-update', {
+                exitCode, operationId: opId, restartScope: 'whole', codeActivated: true,
+                ...(initial ? { hostContinuation: { reservationId, tokenFile, opId } } : {}),
+            }, { workspaceRoot: box.identity.workspaceRoot, nonce: options.operationId });
+            return { cause: 'exited', status: exitCode, quiescence: { state: 'confirmed' } };
+        },
+    });
+    const exit = await supervisor.runAgentUpdateTransaction(['update', 'agent', 'sample/alpha']);
+    assert.equal(exit, 5);
+    inOrder(events, ['host-enter', 'update-core', 'show', 'preflight', 'reconcile', 'rebind', 'start-core',
+        'health', 'admit', 'finish-core', 'host-exit']);
+});
 
 // The previous Box comes back as a new container: replacement rollback
 // recreates it (restoreOldContainer → createAndStart).

@@ -45,6 +45,9 @@ const OPTIONAL_FLAGS = Object.freeze([
     'profile',
     'router-port',
     'force-recreate',
+    'preserve-sources',
+    'launch-proof',
+    'expected-image-id',
 ]);
 const KNOWN_FLAGS = new Set([...REQUIRED_FLAGS, ...OPTIONAL_FLAGS]);
 const SAFE_CONTAINER = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -362,6 +365,15 @@ export function parseNoWaitWorkerArgs(argv, {
     }
     if (raw.forceRecreate !== undefined && raw.forceRecreate !== '1') {
         throw new Error('no-wait worker force-recreate value must be 1');
+    }
+    if (raw.preserveSources !== undefined && raw.preserveSources !== '1') {
+        throw new Error('no-wait worker preserve-sources value must be 1');
+    }
+    if (raw.launchProof !== undefined && raw.launchProof !== '1') {
+        throw new Error('no-wait worker launch-proof value must be 1');
+    }
+    if (raw.expectedImageId !== undefined && !/^(?:sha256:)?[a-f0-9]{64}$/u.test(raw.expectedImageId)) {
+        throw new Error('no-wait worker expected image must be an immutable image ID');
     }
     const runScoped = resolveNoWaitRunScopedArguments(raw, {
         containerName: container,

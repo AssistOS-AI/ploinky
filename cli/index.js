@@ -162,6 +162,10 @@ export async function launchCli(args = process.argv.slice(2), {
     }
     const { commandArgs, debug } = extractGlobalDebugFlag(args);
     if (commandArgs[0] === 'reservation') {
+        if (commandArgs[1] === 'show') {
+            const { requireInitializedWorkspace } = await import('./commands/bootstrapPolicy.mjs');
+            requireInitializedWorkspace(workspaceRoot);
+        }
         // Host-enter must precede any bootstrap capable of preparing sources.
         const { runReservationCommand } = await import('./commands/reservationCommand.js');
         return runReservationCommand(commandArgs.slice(1));
@@ -214,6 +218,19 @@ export async function launchCli(args = process.argv.slice(2), {
             input.removeListener?.('end', onEof);
             input.removeListener?.('close', onEof);
         }
+    }
+    const { commandIsReadOnlyInspection, commandPreservesSources, requireInitializedWorkspace } =
+        await import('./commands/bootstrapPolicy.mjs');
+    let agentUpdate = null;
+    if (commandArgs[0]?.toLowerCase() === 'update') {
+        const { isAgentUpdateCommand, parseUpdateRequest } = await import('./commands/updateRequest.js');
+        if (isAgentUpdateCommand(commandArgs)) agentUpdate = parseUpdateRequest(commandArgs.slice(1));
+    }
+    if (agentUpdate || commandIsReadOnlyInspection(commandArgs) || commandPreservesSources(commandArgs)) {
+        requireInitializedWorkspace(workspaceRoot);
+        await bootstrapAgentLibImpl({ env, readOnly: true });
+        const { runCoreCli } = await importCoreImpl();
+        return runCoreCli(args, { agentUpdate });
     }
     // Establish the achillesAgentLib runtime contract before importing any core
     // module. Outside the Box this selects the one local workspace source;

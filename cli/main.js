@@ -21,6 +21,8 @@ import { withMutationClaim } from './utils/runtime/mutationAdmission.mjs';
 import { bootstrap } from './commands/ploinkyboot.js';
 import { enableMultilineNavigation } from './commands/multilineNavigation.js';
 import { getPredefinedRepos, parseStartArgs } from './utils/repos.js';
+import { isAgentUpdateCommand, parseUpdateRequest } from './commands/updateRequest.js';
+import { commandIsReadOnlyInspection, commandPreservesSources, requireInitializedWorkspace } from './commands/bootstrapPolicy.mjs';
 
 const COMMANDS = getCommandRegistry();
 const PLOINKY_ROOT = process.env.PLOINKY_ROOT || path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -207,7 +209,7 @@ export function completer(line) {
             } else if (command === 'update') {
                 const repos = getRepoNames();
                 if (words.length <= 2) {
-                    completions = ['all', 'repos', 'repo', ...repos];
+                    completions = [...COMMANDS.update, ...repos];
                 } else if (subcommand === 'repo' || subcommand === 'repository') {
                     completions = repos;
                 } else {
@@ -456,20 +458,32 @@ function startInteractiveMode() {
     }
 }
 
-export async function runCoreCli(args = [], { agentLibBranchPolicy = null } = {}) {
-    assertRuntimeDependencies();
-    logPloinkyDirectory();
+export async function runCoreCli(args = [], { agentLibBranchPolicy = null, agentUpdate = null } = {}) {
     args = [...args];
 
     const debugIndex = args.findIndex(arg => arg === '--debug' || arg === '-d');
     if (debugIndex > -1) {
         setDebugMode(true);
         args.splice(debugIndex, 1);
-        console.log('[INFO] Debug mode enabled.');
     }
 
+    if (isAgentUpdateCommand(args)) {
+        const request = agentUpdate || parseUpdateRequest(args.slice(1));
+        const { runAgentUpdateCommand } = await import('./commands/agentUpdate/command.mjs');
+        return runAgentUpdateCommand(request);
+    }
+    const readOnlyInspection = commandIsReadOnlyInspection(args);
+    if (readOnlyInspection) {
+        const { PLOINKY_WORKSPACE_ROOT } = await import('./utils/config.js');
+        requireInitializedWorkspace(PLOINKY_WORKSPACE_ROOT);
+    }
+    assertRuntimeDependencies();
+    if (!readOnlyInspection) {
+        logPloinkyDirectory();
+        if (debugIndex > -1) console.log('[INFO] Debug mode enabled.');
+    }
     debugLog('Raw arguments:', args);
-    const runtimeAdmissionOwned = commandOwnsRuntimeAdmission(args);
+    const runtimeAdmissionOwned = readOnlyInspection || commandPreservesSources(args) || commandOwnsRuntimeAdmission(args);
     let startParsed;
     let branchPolicy;
     if (args.length && args[0] === 'start') {

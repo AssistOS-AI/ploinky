@@ -98,6 +98,7 @@ import {
     parseNoWaitWorkerArgs,
     resolveNoWaitRunScopedArguments,
 } from './noWaitWorkerArgs.js';
+import { verifyNoWaitLaunchWithParent } from './noWaitLaunchProof.js';
 import {
     boundedNoWaitTimeoutInput,
     noWaitQueuedStatusDeadline,
@@ -1989,6 +1990,7 @@ async function main() {
                     dependencyProblem = `dependency generation check failed: ${error?.message || error}`;
                 }
                 const adopted = lifecycle.targetState === 'ready'
+                    && !args.launchProof && !args.expectedImageId
                     && !dependencyProblem
                     && !manifest['link-install']?.length
                     && !['default', 'bridge'].includes(profileResolution.network.mode);
@@ -2009,6 +2011,7 @@ async function main() {
                 };
             },
             async ensure(lifecycle, context, networkLifecycleCapability) {
+                if (args.launchProof === '1') await verifyNoWaitLaunchWithParent(immutableIdentity);
                 const ensureOptions = {
                     containerName,
                     alias: alias || undefined,
@@ -2016,6 +2019,8 @@ async function main() {
                     profileResolution: context.profileResolution,
                     routerEndpoint: context.routerEndpoint,
                     forceRecreate: args.forceRecreate === '1',
+                    preserveSources: args.preserveSources === '1',
+                    expectedImageId: args.expectedImageId,
                     forceRecreateReason: 'runtime identity rotated earlier in this start',
                     preservePreparedRegistryRecord: true,
                     instanceId: lifecycle.record.instanceId,

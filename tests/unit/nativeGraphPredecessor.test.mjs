@@ -659,17 +659,19 @@ for (const runtime of RUNTIMES) {
 test('every replacing caller names its expected predecessor from its own source', () => {
     const read = (file) => fs.readFileSync(path.resolve(HERE, '../..', file), 'utf8');
     const cli = read('cli/commands/cli.js');
+    const restart = read('cli/commands/agentRestart.js');
     const workspace = read('cli/commands/workspaceUtil.js');
     const agents = read('cli/utils/agents.js');
     const monitor = read('cli/server/containerMonitor.js');
 
     // Graph launches: the predecessor was already removed by the graph step.
     assert.match(workspace, /forceRecreate: newlyPreparedContainers\.has\(name\),\s*\/\/[^\n]*\n\s*\/\/[^\n]*\n\s*expectedPredecessor: null,/);
-    // CLI start and shell, and `cli.js` start/restart: the registry tuple read before the call.
+    // CLI start and shell, and the extracted restart handler: the pre-launch registry tuple.
     assert.equal((workspace.match(/expectedPredecessor: registeredRuntimeTuple\(registryRecord\?\.record\)/g) || []).length, 2);
     // Reinstall evaluates its own source standalone, so it names the tuple inline.
     assert.match(workspace, /expectedPredecessor: registryRecord\?\.record\?\.instanceId && registryRecord\?\.record\?\.enableGeneration\s*\?\s*\{\s*instanceId: registryRecord\.record\.instanceId,\s*enableGeneration: registryRecord\.record\.enableGeneration,\s*\}\s*:\s*null,/);
-    assert.equal((cli.match(/expectedPredecessor: registeredRuntimeTuple\(registryRecord\?\.record\)/g) || []).length, 2);
+    assert.match(cli, /await restartAgent\(target, \{ acceptedFailedDrain \}\)/);
+    assert.equal((restart.match(/expectedPredecessor: registeredRuntimeTuple\(registryRecord\?\.record\)/g) || []).length, 2);
     // enableAgent: the record captured before the batch rotated the registry.
     assert.match(agents, /expectedPredecessor: registeredRuntimeTuple\(prepared\.previousAgents\?\.\[containerName\]\)/);
     // Watchdog restart: the record captured with the restart attempt.

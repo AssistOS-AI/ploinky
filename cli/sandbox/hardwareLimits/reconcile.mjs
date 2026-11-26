@@ -223,6 +223,7 @@ export async function reconcileExactHardwareInstance(captured, {
     deadline = Date.now() + 15 * 60 * 1000,
     authorize = () => true, isCancelled = () => false, mpsLaunch = null, onMpsPlan = () => {}, onMpsResult = () => {},
     acceptedFailedDrain: acceptedFailedDrainInput = null,
+    beforeDowntime, beforeStart, expectedImageId, preserveSources = false,
 } = {}, {
     loadRegistry = readAgentRegistrySnapshot, loadPlan = readPlan, readPolicy = defaultPolicy,
     policyCheck = assertHardwareApplyInputs, maintenance = withMaintenanceLock, network = withNetworkLifecycleLock,
@@ -264,12 +265,19 @@ export async function reconcileExactHardwareInstance(captured, {
             phase = 'apply';
             const gpuClient = Boolean(plan.runtimeAdmission?.descriptor?.hardwareGpu);
             if (plan.hardwareOutcome) throw new HardwareLimitsError(plan.hardwareOutcome);
+            const launchInput = { key: captured.key, record: captured.record, manifest: plan.manifest, agentPath: plan.agentPath };
+            if (beforeDowntime) {
+                await beforeDowntime(launchInput);
+                check();
+            }
             const priorMps = readAppliedObservation(captured.key, captured.record.containerId);
             if (!hasMpsLaunch(mpsLaunch) && (plan.runtimeAdmission?.descriptor?.hardwareGpu || priorMps?.mpsGeneration)) {
                 if (acceptedFailedDrain) throw acceptanceRefused(`A refused targeted drain of GPU/MPS client ${captured.key} cannot be accepted by restart.`);
                 phase = 'mps-coordination';
                 return await coordinateMpsLifecycle({ target: captured, options: { origin, expectedToken: capturedToken, deadline, authorize, isCancelled, onMpsPlan, onMpsResult, networkLifecycleCapability: capability },
-                    launchTarget: (next) => reconcileExactHardwareInstance(captured, next) });
+                    launchTarget: (next) => reconcileExactHardwareInstance(captured, {
+                        ...next, beforeStart, expectedImageId, preserveSources,
+                    }) });
             }
             const routeKey = captured.record.alias || captured.record.agentName;
             const route = loadRouting().routes?.[routeKey];
@@ -289,6 +297,7 @@ export async function reconcileExactHardwareInstance(captured, {
             // successor before create, while token/barrier checks stay fresh.
             checkPolicy();
             phase = gpuClient ? 'client-launch' : 'runtime-launch';
+            if (beforeStart) await beforeStart(launchInput);
             result = await ensure(captured.record.agentName, plan.manifest, plan.agentPath, {
                 containerName: captured.key, alias: captured.record.alias, forceRecreate: true, forceRecreateReason: 'hardware limits reconciliation',
                 // The exact registered runtime this reconcile replaces (the only occupant a native sandbox slot may be stopped for).
@@ -300,6 +309,8 @@ export async function reconcileExactHardwareInstance(captured, {
                 ...(transition ? { instanceId: transition.identity.instanceId, enableGeneration: transition.identity.enableGeneration, targetedRestart: transition.targetedRestart } : {}),
                 beforeHardwareMutation: checkPolicy,
                 mpsLaunch,
+                expectedImageId,
+                preserveSources,
             });
             if (mpsLaunch && gpuClient) trackMpsRuntimePending(result, { mpsLaunch, key: captured.key });
             phase = 'readiness';

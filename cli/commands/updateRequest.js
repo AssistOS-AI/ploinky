@@ -9,6 +9,7 @@ import path from 'node:path';
 //   update all <folder> | <folder> -> { kind: 'all', folder }
 //   update repos | repositories    -> { kind: 'repos' }
 //   update repo|repository <name>  -> { kind: 'repo', repoName }
+//   update agent <repo>/<agent>     -> { kind: 'agent', agentRef, action, ... }
 //   update <name>                  -> { kind: 'repo', repoName } when <name> is not a directory
 
 export class UpdateRequestError extends Error {
@@ -32,10 +33,61 @@ function rejectTrailing(args, index) {
     }
 }
 
+export const AGENT_UPDATE_ID = /^[a-f0-9]{32}$/u;
+export const AGENT_UPDATE_HOST_PREVIEW_ENV = 'PLOINKY_AGENT_UPDATE_HOST_PREVIEW';
+
+export function parseAgentUpdateRef(value) {
+    const parts = typeof value === 'string' ? value.split('/') : [];
+    if (parts.length !== 2
+        || !parts.every(part => /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/u.test(part) && !part.includes('..'))) {
+        throw new UpdateRequestError('update agent requires a repository and agent as <repo>/<agent>.');
+    }
+    return { repo: parts[0], agent: parts[1] };
+}
+
+export function isAgentUpdateCommand(args = []) {
+    return String(args[0] ?? '').toLowerCase() === 'update' && String(args[1] ?? '').toLowerCase() === 'agent';
+}
+
+function parseAgentUpdateRequest(args) {
+    const agentRef = args[0] && !args[0].startsWith('--') ? args.shift() : null;
+    if (agentRef) parseAgentUpdateRef(agentRef);
+    const flags = new Map();
+    while (args.length) {
+        const flag = args.shift();
+        if (flags.has(flag)) throw new UpdateRequestError(`update agent: duplicate option '${flag}'.`);
+        if (['--plan', '--fetch', '--json', '--no-write'].includes(flag)) {
+            flags.set(flag, true);
+        } else if (flag === '--recover' || flag === '--operation') {
+            const id = args.shift();
+            if (!AGENT_UPDATE_ID.test(id || '')) throw new UpdateRequestError(`update agent: invalid ${flag} id.`);
+            flags.set(flag, id);
+        } else throw new UpdateRequestError(`update agent: unexpected argument '${flag}'.`);
+    }
+    const plan = flags.has('--plan');
+    const fetch = flags.has('--fetch');
+    const noWrite = flags.has('--no-write');
+    const json = flags.has('--json');
+    const recoveryId = flags.get('--recover') || null;
+    const operationId = flags.get('--operation') || null;
+    if (noWrite && fetch) {
+        throw new UpdateRequestError('fetch_requires_write: --fetch is incompatible with --no-write.', 'PLOINKY_UPDATE_FETCH_REQUIRES_WRITE');
+    }
+    if (operationId && (agentRef || flags.size !== 1)
+        || recoveryId && (plan || fetch || noWrite || operationId)
+        || noWrite && !plan) {
+        throw new UpdateRequestError('update agent: incompatible options.');
+    }
+    if (!recoveryId && !operationId && !agentRef) parseAgentUpdateRef(agentRef);
+    const action = operationId ? 'operation' : recoveryId ? 'recover' : plan ? 'plan' : 'apply';
+    return Object.freeze({ kind: 'agent', action, agentRef, plan, fetch, json, noWrite, recoveryId, operationId });
+}
+
 export function parseUpdateRequest(args = [], { cwd = process.cwd(), isDirectory = defaultIsDirectory } = {}) {
     const values = args.map(value => String(value ?? '').trim());
     const first = values[0] || '';
     const lower = first.toLowerCase();
+    if (lower === 'agent') return parseAgentUpdateRequest(values.slice(1));
     if (!first || lower === 'all') {
         const folder = first ? values[1] || '' : '';
         rejectTrailing(values, folder ? 2 : 1);
@@ -114,6 +166,17 @@ export function mapUpdateScope(relative, mountRoot) {
 
 // Canonical core argv for a validated request; folders are absolute.
 export function formatUpdateRequestArgs(request, { folderPath = request.folderPath } = {}) {
+    if (request.kind === 'agent') {
+        return ['update', 'agent',
+            ...(request.agentRef ? [request.agentRef] : []),
+            ...(request.plan ? ['--plan'] : []),
+            ...(request.fetch ? ['--fetch'] : []),
+            ...(request.noWrite ? ['--no-write'] : []),
+            ...(request.json ? ['--json'] : []),
+            ...(request.recoveryId ? ['--recover', request.recoveryId] : []),
+            ...(request.operationId ? ['--operation', request.operationId] : []),
+        ];
+    }
     if (request.kind === 'repos') return ['update', 'repos'];
     if (request.kind === 'repo') return ['update', 'repo', request.repoName];
     return folderPath ? ['update', 'all', folderPath] : ['update'];

@@ -44,8 +44,12 @@ import {
 } from './noWaitWorkerArgs.js';
 import { retireNoWaitRunMarkers } from './noWaitMarkerLifecycle.js';
 import { acquireSettledWorkspaceMutationLease, inspectLiveNoWaitWorkers } from './noWaitRunSettlement.js';
+import { observeNoWaitLaunchProof } from './noWaitLaunchProof.js';
 import { prepareDefaultBootRepositories } from './ploinkyboot.js';
+import { verifyWorkspaceSourcesPresent } from './sourcesDigestCommand.js';
+import { sourceMovementRefused } from '../utils/runtime/preserveSources.js';
 import { MUTATION_AUTHORITY_ENV_NAMES } from '../utils/runtime/admission/environment.mjs';
+import { AGENT_UPDATE_LAUNCH_ENV, serializeAgentUpdateLaunchEnvironment } from '../server/agentUpdateWorkerEnvironment.mjs';
 import { assertMutationAdmitted, requiresStartTargets, withMutationClaim } from '../utils/runtime/mutationAdmission.mjs';
 import { prepareManifestRepositories, resolveWorkspaceGraphSsoConfig } from '../utils/runtime/bootstrapManifest.js';
 import { assertHostHooksAllowed, buildLifecycleHookEnv, executeHostHook, markPreinstallRunInProcess, resetPreinstallRunInProcess, isInlineCommand } from '../utils/runtime/lifecycleHooks.js';
@@ -304,10 +308,10 @@ export function buildRouterEnv({ managedBox } = {}) {
     delete fileEnvironment[key];
     delete secretEnvironment[key];
   }
-  return sanitizeRouterEnvironment(
-    { ...fileEnvironment, ...secretEnvironment, ...process.env },
-    { managedBox },
-  );
+  const routerEnv = { ...fileEnvironment, ...secretEnvironment, ...process.env };
+  delete routerEnv[AGENT_UPDATE_LAUNCH_ENV];
+  if (managedBox) routerEnv[AGENT_UPDATE_LAUNCH_ENV] = serializeAgentUpdateLaunchEnvironment(process.env);
+  return sanitizeRouterEnvironment(routerEnv, { managedBox });
 }
 
 async function spawnNoWaitWorker({
@@ -315,6 +319,10 @@ async function spawnNoWaitWorker({
   identity,
   routerPort,
   forceRecreate = false,
+  preserveSources = false,
+  beforeStart,
+  expectedImageId,
+  observeExit = false,
   statusFile,
   waitForStatuses = [],
 }) {
@@ -385,6 +393,9 @@ async function spawnNoWaitWorker({
   if (forceRecreate) {
     args.push('--force-recreate', '1');
   }
+  if (preserveSources) args.push('--preserve-sources', '1');
+  if (beforeStart) args.push('--launch-proof', '1');
+  if (expectedImageId) args.push('--expected-image-id', expectedImageId);
   // An open or spawn failure must surface as a spawn failure so the caller
   // publishes the bounded, redacted terminal status. Silently downgrading to
   // ignored stdio would leave a valid-looking worker with no diagnostics.
@@ -401,15 +412,22 @@ async function spawnNoWaitWorker({
     throw error;
   }
   let child;
+  let proof;
+  let exited;
   try {
     child = spawn(process.execPath, args, {
       detached: true,
-      stdio: logStdio.stdio,
+      stdio: beforeStart ? [...logStdio.stdio, 'ipc'] : logStdio.stdio,
       env: { ...process.env }
     });
+    if (observeExit) exited = new Promise(resolve => child.once('exit', resolve));
+    if (beforeStart) proof = observeNoWaitLaunchProof(child, immutableIdentity, beforeStart);
     await waitForChildSpawn(child, {
       label: `no-wait worker '${containerName}'`,
     });
+  } catch (error) {
+    proof?.close();
+    throw error;
   } finally {
     logStdio.closeParentFds();
   }
@@ -419,6 +437,8 @@ async function spawnNoWaitWorker({
     logFile,
     statusFile: resolvedStatusFile,
     canonicalStatusFile,
+    proof,
+    exited,
   };
 }
 
@@ -445,6 +465,7 @@ export function buildNoWaitLaunchSchedule(deferredNoWaitWaves, {
   runId,
   runStartedAtMs,
   runningDir = RUNNING_DIR,
+  preserveSources = false,
 } = {}) {
   const exactRunStartedAtMs = exactNoWaitRunStartedAtMs(runStartedAtMs);
   const waves = (Array.isArray(deferredNoWaitWaves) ? deferredNoWaitWaves : [])
@@ -540,6 +561,7 @@ export function buildNoWaitLaunchSchedule(deferredNoWaitWaves, {
       }
       return Object.freeze({
         ...entry,
+        ...(preserveSources ? { preserveSources } : {}),
         waveIndex,
         runId,
         runStartedAtMs: exactRunStartedAtMs,
@@ -2035,6 +2057,7 @@ function ensureGraphNodesEnabled(graph, reg, {
   writeRuntimePredecessorImpl = writeRuntimePredecessor,
   retireRuntimePredecessorImpl = retireRuntimePredecessor,
   observeSandboxRuntimeImpl = observeSandboxRuntime,
+  onPreparedIdentity,
 } = {}) {
   const nodes = [
     ...Array.from(graph?.nodes?.values?.() || []),
@@ -2247,7 +2270,13 @@ function ensureGraphNodesEnabled(graph, reg, {
     if (plan.profileChanged) {
       nextRecord.profile = plan.node.profile;
     }
-    if (identityChanged) reg[plan.existing.key] = nextRecord;
+    if (identityChanged) {
+      const receipt = onPreparedIdentity?.({ key: plan.existing.key, record: structuredClone(nextRecord) });
+      if (receipt && typeof receipt.then === 'function') {
+        throw new Error('Prepared runtime identity must be recorded before publishing the registry');
+      }
+      reg[plan.existing.key] = nextRecord;
+    }
     const routeKey = nextRecord.alias || plan.node.alias || plan.node.shortAgentName;
     routing.routes[routeKey] = mergeRuntimeRoute(routing.routes[routeKey], {
       container: plan.existing.key,
@@ -2989,11 +3018,22 @@ function sourcePreparationTargets(staticAgent) {
   return requiresStartTargets() ? workspaceStartTargets(preflightWorkspaceStartRuntimeCapabilities(staticAgent)) : undefined;
 }
 
+function restartImageFor(images, key) {
+  if (images instanceof Map) return images.get(key);
+  return images && Object.hasOwn(images, key) ? images[key] : undefined;
+}
+
 async function startWorkspace(staticAgentArg, portArg, {
   killRouterIfRunning,
   branchPolicy,
   restarting = false,
   announce = true,
+  preserveSources = false,
+  beforeStart,
+  expectedImages,
+  expectedConsumerKeys,
+  noWaitLaunches,
+  onPreparedIdentity,
 } = {}) {
   // Acquire every declared dependency source before resolving the complete
   // graph. A fresh workspace cannot admit repositories that do not exist yet.
@@ -3004,11 +3044,15 @@ async function startWorkspace(staticAgentArg, portArg, {
   const requestedStaticAgent = String(
     staticAgentArg || workspaceSvc.getConfig()?.static?.agent || '',
   ).trim();
+  const consumerKeys = expectedConsumerKeys === undefined ? null : new Set(expectedConsumerKeys);
+  const observesLaunch = key => beforeStart && (!consumerKeys || consumerKeys.has(key));
   if (!requestedStaticAgent) {
     throw new Error('start: missing static agent or port. Usage: start <staticAgent> <port> (first time).');
   }
   if (announce) console.log(`${restarting ? 'Restarting' : 'Starting'} workspace with static agent ${requestedStaticAgent}...`);
-  try {
+  if (preserveSources) {
+    await verifyWorkspaceSourcesPresent({ staticAgent: requestedStaticAgent, branchPolicy });
+  } else try {
     const instances = sourcePreparationTargets(staticAgentArg);
     await withMutationClaim({ operation: 'workspace-start', instances, requireQuiescenceOnOwnerDeath: true }, async () => {
       prepareDefaultBootRepositories({
@@ -3056,6 +3100,10 @@ async function startWorkspace(staticAgentArg, portArg, {
       .map(({ containerName, pid }) => `${containerName} (${pid ? `pid ${pid}` : 'pid not yet published'})`).join(', ')}`);
   }
   const lockedStart = preflightWorkspaceStartRuntimeCapabilities(staticAgentArg);
+  if (preserveSources) {
+    const missing = lockedStart.skippedEnabledAgents[0] || lockedStart.unresolvedDependencies[0];
+    if (missing) throw sourceMovementRefused(missing.ref || missing.parentRef, 'required agent source could not be resolved');
+  }
   if (instances) assertMutationAdmitted({ operation: 'workspace-start', instances: workspaceStartTargets(lockedStart) });
   // A missing source is reported once and skipped; it never stops the restart.
   // The registry record of a skipped enabled agent is kept, so installing its
@@ -3068,7 +3116,7 @@ async function startWorkspace(staticAgentArg, portArg, {
   }
   // `--branch` reaches link-install repositories here, for the whole admitted
   // graph including no-wait agents, before any mutation, wave or worker.
-  preflightStartLinkedRepositories(lockedStart, { workspaceRoot: PLOINKY_WORKSPACE_ROOT, branchPolicy });
+  if (!preserveSources) preflightStartLinkedRepositories(lockedStart, { workspaceRoot: PLOINKY_WORKSPACE_ROOT, branchPolicy });
   // Hardware refusals are recorded per exact instance; blocking and explicit
   // waiting consumers become blocked, unrelated agents start (plan §9.1).
   // A refusal raised later at launch is recorded in the same tracker.
@@ -3251,6 +3299,7 @@ async function startWorkspace(staticAgentArg, portArg, {
       unavailableNodeIds,
       supersededNoWaitRuns,
       runtimeReplacementReason: mpsReplacementReason,
+      onPreparedIdentity,
     });
     workspacePreparationLease = preparedGraph?.preparedGeneration?.preparationLease || null;
     if (preparedGraph?.preparedGeneration?.selector?.state !== 'inactive') {
@@ -3300,7 +3349,7 @@ async function startWorkspace(staticAgentArg, portArg, {
       {
         deferredNodeIds: waitClassification.noWait,
         additionalNodes: extraRuntimeNodes,
-        graphEnableOptions: { unavailableNodeIds, supersededNoWaitRuns },
+        graphEnableOptions: { unavailableNodeIds, supersededNoWaitRuns, onPreparedIdentity },
         runtimeReplacementReason: mpsReplacementReason,
       },
     );
@@ -3406,6 +3455,7 @@ async function startWorkspace(staticAgentArg, portArg, {
                 containerName: name,
               })
             : undefined;
+          if (observesLaunch(name)) await beforeStart({ key: name, record: rec, manifest, agentPath });
           const runtimeResult = await ensureAgentService(shortAgentName, manifest, agentPath, {
             containerName: name,
             hardwareInstanceKey: name,
@@ -3423,6 +3473,8 @@ async function startWorkspace(staticAgentArg, portArg, {
             preparationLease: workspacePreparationLease,
             preparedHostModeCapability,
             networkLifecycleCapability,
+            preserveSources,
+            expectedImageId: expectedImages ? restartImageFor(expectedImages, name) : undefined,
           });
           workspaceMpsRuntimes.push(runtimeResult);
           if (runtimeResult?.requiresEdgeActivation === true
@@ -3611,6 +3663,7 @@ async function startWorkspace(staticAgentArg, portArg, {
     const noWaitRunStartedAtMs = Date.now();
     const noWaitSchedule = bindNoWaitLaunchScheduleIdentity(
       buildNoWaitLaunchSchedule(deferredNoWaitWaves, {
+        preserveSources,
         runId: noWaitRunId,
         runStartedAtMs: noWaitRunStartedAtMs,
       }),
@@ -3666,16 +3719,25 @@ async function startWorkspace(staticAgentArg, portArg, {
           reportHardwareOutcome(knownOutcome);
           continue;
         }
+        const launchProof = observesLaunch(registryName) ? () => beforeStart({
+          key: registryName, record: reg[registryName], manifest: node.manifest, agentPath: node.agentPath,
+        }) : undefined;
+        const expectedImageId = expectedImages ? restartImageFor(expectedImages, registryName) : undefined;
         try {
-          const { pid, logFile, statusFile } = await spawnNoWaitWorker({
+          const { proof, exited } = await spawnNoWaitWorker({
             node,
             identity: entry.identity,
             routerPort: staticPort,
             forceRecreate: newlyPreparedContainers.has(registryName),
+            preserveSources: entry.preserveSources,
+            beforeStart: launchProof,
+            expectedImageId,
+            observeExit: Boolean(noWaitLaunches),
             statusFile: entry.statusFile,
             waitForStatuses: entry.waitForStatuses,
           });
           console.log(`[start] ${formatGraphNodeLabel(node, staticAgent)}: starting in background.`);
+          noWaitLaunches?.push({ key: registryName, identity: entry.identity, proof, expectedImageId, exited });
           asynchronousAgentKeys.push(registryName);
         } catch (spawnErr) {
           // Publishing the terminal status is best-effort here. Letting it
@@ -3693,6 +3755,7 @@ async function startWorkspace(staticAgentArg, portArg, {
             `[start] no-wait launch for '${formatGraphNodeLabel(node, staticAgent)}' failed to spawn: ${sanitizeDiagnosticText(spawnErr)}`,
             { singleLine: true },
           ));
+          if (noWaitLaunches) throw spawnErr;
         }
       }
     }
@@ -3735,7 +3798,7 @@ async function startWorkspace(staticAgentArg, portArg, {
     if (message.startsWith('start:') || message.startsWith('start (workspace) failed:')) {
       throw e;
     }
-    throw new Error(`start (workspace) failed: ${message}`);
+    throw new Error(`start (workspace) failed: ${message}`, { cause: e });
   }
   }));
   } finally {
