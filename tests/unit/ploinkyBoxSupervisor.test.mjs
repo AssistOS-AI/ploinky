@@ -537,6 +537,43 @@ test('prepare locks and reconciles without prerequisite probes, then validates d
     ]);
 });
 
+test('guarded prepare pins the existing Box, image and workspace under the lock', async (t) => {
+    const state = fixture(t);
+    fs.mkdirSync(path.join(state.workspace, '.ploinky'));
+    const identity = buildWorkspaceIdentity(state.workspace, { markerFound: true });
+    const ownership = owned(identity, { running: false });
+    const events = [];
+    const supervisor = createBoxSupervisor({
+        hostStateGuard: PERMISSIVE_HOST_STATE_GUARD,
+        ...state.stores, resolveIdentity: () => identity, launchCwd: identity.workspaceRoot,
+        lockManager: fakeLockManager(state.root, events), discover: () => ownership,
+        runner: { run(_command, args) { events.push(args.join(' ')); } },
+        reconcile: async (options) => {
+            options.lock.assertHeld(identity.instance);
+            assert.equal(options.requireExistingContainerId, ownership.handles.container.id);
+            assert.equal(options.allowReplacement, false);
+            events.push('reconcile');
+            return { action: 'reused', ownership, hostPort: 8080, mediaHostPort: 7882 };
+        },
+    });
+    const options = { requireExistingContainerId: 'a'.repeat(64),
+        requireExistingImageId: `sha256:${'b'.repeat(64)}`, requireWorkspaceRoot: identity.workspaceRoot };
+    const prepared = await supervisor.prepareBoxForCommand(options);
+    assert.equal(prepared.containerId, options.requireExistingContainerId);
+    assert.ok(events.includes('reconcile'));
+    assert.ok(events.some(event => event.includes('Guarded resume refuses dependency changes')));
+    assert.equal(events.some(event => event.includes('/opt/ploinky/bin/ploinky-install-deps')), false);
+    for (const changed of [
+        { requireExistingContainerId: 'c'.repeat(64) },
+        { requireExistingImageId: `sha256:${'c'.repeat(64)}` },
+        { requireWorkspaceRoot: '/other' },
+    ]) {
+        events.length = 0;
+        await assert.rejects(supervisor.prepareBoxForCommand({ ...options, ...changed }), { code: 'PLOINKY_BOX_EXISTING_REQUIRED' });
+        assert.equal(events.includes('reconcile'), false);
+    }
+});
+
 test('targeted restart preserves the exact running Box and mounted AgentLib generation', async (t) => {
     const state = fixture(t);
     fs.mkdirSync(path.join(state.workspace, '.ploinky'));
