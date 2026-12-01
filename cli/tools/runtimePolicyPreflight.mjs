@@ -42,9 +42,17 @@ export async function inspectProductionInventory(workspace) {
         const bytes = fs.readFileSync(file);
         const issues = checkManifestText(bytes.toString('utf8'), required);
         if (issues.length) throw new Error(`${routeKey}: ${issues.join(', ')}`);
-        const head = execFileSync('git', ['--no-replace-objects', '-C', dir, '-c', 'core.fsmonitor=false',
-            'rev-parse', '--verify', 'HEAD^{commit}'], { encoding: 'utf8', env: gitEnv, stdio: ['ignore', 'pipe', 'ignore'], timeout: 30000 }).trim();
+        const git = args => execFileSync('git', ['--no-replace-objects', '-C', dir, '-c', 'core.fsmonitor=false', ...args],
+            { env: gitEnv, stdio: ['ignore', 'pipe', 'ignore'], timeout: 30000 });
+        const head = git(['rev-parse', '--verify', 'HEAD^{commit}']).toString('utf8').trim();
         if (!/^[a-f0-9]{40}$/.test(head)) throw new Error(`${routeKey}: could not establish the source revision`);
+        const tree = /^(100644|100755) blob ([a-f0-9]{40})\tmanifest\.json\0$/.exec(
+            git(['ls-tree', '-z', head, '--', 'manifest.json']).toString('utf8'));
+        const index = git(['ls-files', '--stage', '-z', '--', 'manifest.json']).toString('utf8');
+        if (!tree || index !== `${tree[1]} ${tree[2]} 0\tmanifest.json\0`
+            || !bytes.equals(git(['cat-file', 'blob', tree[2]]))) {
+            throw new Error(`${routeKey}: manifest.json must match the committed source and index`);
+        }
         inventory.push([routeKey, dir, head, sha(bytes), capture.routes[routeKey].sha256]);
     }
     // Container/enable IDs legitimately change on restart. The digest identifies

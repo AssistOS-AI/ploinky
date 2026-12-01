@@ -71,3 +71,11 @@ test('an uncommitted MCP tool policy cannot authorize a runtime advance', t => {
     assert.notEqual(res.status, 0);
     assert.match(res.stderr, /policy capture refused/);
 });
+
+test('a complete but locally edited profile manifest is not evidence for the source revision', t => {
+    const { manifest, run } = fixture(t);
+    manifest('manual', { agent: 'node manual.js', profiles: names, description: 'local edit' });
+    const res = run();
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /manifest.json must match the committed source and index/);
+});
