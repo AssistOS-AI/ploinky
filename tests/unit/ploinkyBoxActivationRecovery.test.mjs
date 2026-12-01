@@ -260,6 +260,7 @@ function world(t, {
     preparedId = BOX,
     restoredId = BOX,
     store: injectedStore = null,
+    maintenanceMode = false,
 } = {}) {
     const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'ploinky-q30-host-')));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -290,7 +291,7 @@ function world(t, {
     const ownership = (running, id = state.ownedId) => ({
         state: 'owned',
         engine: { name: 'podman', identity: 'engine' },
-        handles: { container: { id, runtime: { running, status: running ? 'running' : 'exited' } } },
+        handles: { container: { id, runtime: { running, status: running ? 'running' : 'exited', imageId: 'b'.repeat(64) } } },
     });
     const prepared = {
         action: preparedAction,
@@ -367,6 +368,7 @@ function world(t, {
         updateHostState: store,
         runner,
         captureCoreStartArgv: () => ['start', 'agent', '8080'],
+        ...(maintenanceMode ? { observeConfiguration: () => ({ hardware: {}, routerBinding: null, gpu: null, imageRef: 'fixture' }), profilePreflight: async () => {} } : {}),
         updateWorkspacePloinky: async () => null,
         updateAgentLib: async () => ({ selection, changed: false, previous: selection }),
         selectAgentLib: async () => ({ selection }),
@@ -1212,4 +1214,34 @@ test('R2: the unreadable-record refusal says to stop first and to remove the mar
         assert.ok(error.message.indexOf('ploinky stop') < error.message.indexOf('update-recovery'), 'stop comes before the removal');
         return true;
     });
+});
+
+
+test('guarded maintenance start binds workspace, image, captured argv and selector under the lock', async t => {
+    const f = world(t, { discoveredRunning: true, maintenanceMode: true });
+    const prior = writeLive(f.workspace, inactive({ generation: undefined, previousGeneration: GEN_OLD, reason: 'cli-workspace-stop' }));
+    const binding = { workspaceRoot: f.workspace, containerId: BOX, imageId: `sha256:${'b'.repeat(64)}`,
+        predecessorSelector: selectorIdentity(prior), coreArgv: ['start', 'agent', '8080'] };
+    for (const change of [{ workspaceRoot: '/foreign' }, { containerId: 'f'.repeat(64) },
+        { imageId: `sha256:${'f'.repeat(64)}` }, { coreArgv: ['start', 'other', '8080'] },
+        { predecessorSelector: selectorIdentity(active(GEN_OLD)) }]) {
+        const before = f.events.length;
+        await assert.rejects(f.supervisor.runStartTransaction(null, { maintenance: { ...binding, ...change } }));
+        assert.equal(f.events.slice(before).includes('reconcile'), false);
+    }
+    const result = await f.supervisor.runStartTransaction(null, { maintenance: binding });
+    assert.deepEqual(result.admittedSelector, selectorIdentity(readLive(f.workspace)));
+    assert.equal(result.admittedSelector.state, 'active');
+    assert.deepEqual(coreCalls(f.events).at(-1)[1], binding.coreArgv);
+});
+
+test('guarded maintenance never rolls back a published graph with missing admission evidence', async t => {
+    const f = world(t, { discoveredRunning: true, maintenanceMode: true });
+    const prior = writeLive(f.workspace, inactive({ generation: undefined, previousGeneration: GEN_OLD, reason: 'cli-workspace-stop' }));
+    f.state.inBox = inBoxPublishes({ receipt: null });
+    const binding = { workspaceRoot: f.workspace, containerId: BOX, imageId: `sha256:${'b'.repeat(64)}`,
+        predecessorSelector: selectorIdentity(prior), coreArgv: ['start', 'agent', '8080'] };
+    await assert.rejects(f.supervisor.runStartTransaction(null, { maintenance: binding }), { code: CODE });
+    assert.equal(stops(f.events), 0);
+    assert.equal(readLive(f.workspace).state, 'active');
 });

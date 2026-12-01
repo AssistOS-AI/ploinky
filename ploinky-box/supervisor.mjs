@@ -203,6 +203,8 @@ import {
     removeWorkspaceDataPaths,
 } from './workspace-data.mjs';
 
+export const GUARDED_MAINTENANCE_START_VERSION = 1;
+
 function supervisorError(message, code = 'PLOINKY_BOX_SUPERVISOR_FAILED') {
     return new PloinkyBoxError(message, { code });
 }
@@ -452,6 +454,8 @@ export function createBoxSupervisor({
     readMountTable,
     inspectBoxData = inspectWorkspaceDataPaths,
     captureCoreStartArgv = captureConfiguredCoreStartArgv,
+    profilePreflight = null,
+    observeConfiguration = observeBoxConfiguration,
     routerBindingStore = createRouterBindingStore(),
     // Fixtures inject a process-local store; otherwise each call builds the
     // durable store of that call's identity (`<workspace>/.ploinky-box`).
@@ -1590,24 +1594,46 @@ export function createBoxSupervisor({
     }
 
     async function runStartTransaction(coreArgs = [], options = {}) {
-        const requiredId = options.requireExistingContainerId ?? null;
+        const maintenance = options.maintenance ?? null;
+        if (maintenance && !/^[a-f0-9]{64}$/.test(String(maintenance.containerId || ''))) {
+            throw supervisorError('Invalid maintenance Box identity', 'PLOINKY_BOX_EXISTING_REQUIRED');
+        }
+        const requiredId = maintenance?.containerId ?? options.requireExistingContainerId ?? null;
         const authorize = (ownership) => {
             assertMutableOwnership(ownership);
             if (requiredId !== null && (!/^[a-f0-9]{64}$/.test(requiredId)
                 || ownership.state !== 'owned' || ownership.handles?.container?.id !== requiredId)) {
                 throw supervisorError('Required existing Box identity is absent or changed', 'PLOINKY_BOX_EXISTING_REQUIRED');
             }
+            if (maintenance && (!/^sha256:[a-f0-9]{64}$/.test(String(maintenance.imageId || ''))
+                || normalizeImageId(ownership.handles?.container?.runtime?.imageId) !== maintenance.imageId
+                || ownership.handles?.container?.runtime?.running !== true)) {
+                throw supervisorError('Required maintenance Box image or running state changed', 'PLOINKY_BOX_EXISTING_REQUIRED');
+            }
             return ownership;
         };
         return lockedMutation(async (identity, lock, ownership) => {
             if (requiredId !== null) ownership = authorize(inspect(identity));
+            if (maintenance) {
+                if (identity.workspaceRoot !== maintenance.workspaceRoot || !path.isAbsolute(maintenance.workspaceRoot || '')
+                    || !Array.isArray(maintenance.coreArgv) || !maintenance.coreArgv.length
+                    || maintenance.predecessorSelector?.state !== 'inactive'
+                    || coreArgs !== null) throw supervisorError('Invalid maintenance graph binding');
+                const prior = captureCoreStartArgv(identity);
+                const live = readEvidence(identity, null, null).live;
+                if (!prior || JSON.stringify(prior) !== JSON.stringify(maintenance.coreArgv)
+                    || live.state !== 'valid' || !sameSelectorIdentity(live.value, maintenance.predecessorSelector)) {
+                    throw supervisorError('Maintenance graph intent or selector changed');
+                }
+                coreArgs = prior;
+            }
             const existing = requiredId === null ? null
-                : observeBoxConfiguration(identity, ownership, repositoryRoot, ownership.engine);
+                : observeConfiguration(identity, ownership, repositoryRoot, ownership.engine);
             await assertNoUpdateRecoveryBarrier(identity, ownership, { lock });
             // A start that must reuse an exact existing Box keeps its source.
             const reposSource = existing ? undefined : requestedReposSource();
             const hardwareGate = existing ? null : selectHardwareGateForOperation(identity, 'start', lock);
-            await assertInBoxProdProfile(identity, ownership, coreArgs);
+            await (profilePreflight || assertInBoxProdProfile)(identity, ownership, coreArgs);
             if (!existing) ownership = await settleHardwareTransitions(identity, lock, ownership, hardwareGate, 'start');
             const hardware = existing ? existing.hardware : hardwareWiringFor(identity, hardwareGate.enabled, ownership);
             const skillScopeEnv = buildHostSkillScope(identity.workspaceRoot, launchCwd);
@@ -1671,6 +1697,9 @@ export function createBoxSupervisor({
                 }
                 const hostReachableIpv4 = await resolveHostReachableIpv4({ platform });
                 attempt = beginActivation(identity, { operation: 'start', containerId });
+                if (maintenance && !sameSelectorIdentity(attempt.baseline, maintenance.predecessorSelector)) {
+                    throw supervisorError('Maintenance predecessor selector changed before activation');
+                }
                 graphMutated = true;
                 await executeBoundedActivation({
                     identity, engine: ownership.engine, containerId, prepared, selection, skillScopeEnv, hostReachableIpv4,
@@ -1683,6 +1712,20 @@ export function createBoxSupervisor({
                     operation: 'start',
                     hardwareGate,
                 });
+                if (maintenance) {
+                    const evidence = readEvidence(identity, attempt.operationId, attempt.context);
+                    if (evidence.directories?.state !== 'valid' || evidence.live?.state !== 'valid'
+                        || evidence.intent?.state !== 'valid' || evidence.receipt?.state !== 'valid'
+                        || evidence.receipt.value.outcome !== 'committed'
+                        || evidence.live.value.state !== 'active'
+                        || !sameSelectorIdentity(evidence.live.value, evidence.intent.value.intended)
+                        || evidence.intent.value.predecessor?.state !== 'inactive') {
+                        throw keepFailedActivation(identity, ownership, attempt, { verdict: 'kept-indeterminate',
+                            reason: 'maintenance admission evidence is not attributable', evidence,
+                            error: new Error('maintenance selector admission is unknown') });
+                    }
+                    admission = { ...admission, admittedSelector: selectorIdentityOf(evidence.live.value) };
+                }
             } catch (error) {
                 // A Box whose start writer may still run, or a kept
                 // activation, is never rolled back.
@@ -1707,6 +1750,7 @@ export function createBoxSupervisor({
                 : await reapplyDeclaredGpu(identity, lock, prepared);
             return Object.freeze({
                 identity, ...prepared, containerId, agentLib: selection,
+                ...(maintenance ? { admittedSelector: admission.admittedSelector } : {}),
                 ...reapplied.generation,
                 ...(reapplied.gpuReapplied ? { gpuReapplied: reapplied.gpuReapplied } : {}),
             });
