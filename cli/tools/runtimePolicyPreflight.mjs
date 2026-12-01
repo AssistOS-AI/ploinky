@@ -1,0 +1,72 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+
+export async function inspectProductionInventory(workspace) {
+    if (!path.isAbsolute(workspace) || fs.realpathSync(workspace) !== workspace
+        || process.env.PLOINKY_WORKSPACE_ROOT !== workspace || process.cwd() !== workspace) {
+        throw new Error('Expected the exact workspace as the working directory and PLOINKY_WORKSPACE_ROOT.');
+    }
+    const { readAgentRegistrySnapshot } = await import('../utils/agentRegistrySnapshot.js');
+    const { collectProdGateRoutes } = await import('../utils/runtime/prodGateInventory.mjs');
+    const { checkManifestText, parseRequiredProfiles } = await import('../utils/runtime/profileRules.mjs');
+    const { dryCaptureProdGates } = await import('../utils/runtime/mcpProdGates.mjs');
+    const { isCanaryRecord } = await import('../sandbox/canaryRecord.mjs');
+    const registry = readAgentRegistrySnapshot({ workspaceRoot: workspace });
+    if (!registry._config?.static?.agent || Object.values(registry).some(isCanaryRecord)) {
+        throw new Error('The deployment needs an identified static graph with no canary in progress.');
+    }
+    const routes = collectProdGateRoutes({ registry, workspaceProfile: 'prod', prod: true, strict: true });
+    const byKey = new Map();
+    for (const { routeKey, agentDir } of routes) {
+        const dir = fs.realpathSync(agentDir);
+        if (!routeKey || (byKey.has(routeKey) && byKey.get(routeKey) !== dir)) {
+            throw new Error('An enabled route has an ambiguous source.');
+        }
+        byKey.set(routeKey, dir);
+    }
+    if (!byKey.size) throw new Error('The production graph is empty.');
+    const capture = dryCaptureProdGates({ prod: true, workspaceProfile: 'prod', routes });
+    const inventory = [];
+    // Git location overrides must not substitute a different source tree.
+    const gitEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')));
+    const required = parseRequiredProfiles();
+    for (const routeKey of [...byKey.keys()].sort()) {
+        const dir = byKey.get(routeKey);
+        const file = path.join(dir, 'manifest.json');
+        if (!fs.lstatSync(file).isFile()) throw new Error(`${routeKey}: expected a regular manifest`);
+        const bytes = fs.readFileSync(file);
+        const issues = checkManifestText(bytes.toString('utf8'), required);
+        if (issues.length) throw new Error(`${routeKey}: ${issues.join(', ')}`);
+        const head = execFileSync('git', ['--no-replace-objects', '-C', dir, '-c', 'core.fsmonitor=false',
+            'rev-parse', '--verify', 'HEAD^{commit}'], { encoding: 'utf8', env: gitEnv, stdio: ['ignore', 'pipe', 'ignore'], timeout: 30000 }).trim();
+        if (!/^[a-f0-9]{40}$/.test(head)) throw new Error(`${routeKey}: could not establish the source revision`);
+        inventory.push([routeKey, dir, head, sha(bytes), capture.routes[routeKey].sha256]);
+    }
+    const enabled = Object.entries(registry).filter(([, row]) => row?.type === 'agent')
+        .map(([key, row]) => [key, row.repoName, row.agentName, row.alias, row.profile, row.enableGeneration])
+        .sort((left, right) => left[0].localeCompare(right[0], 'en'));
+    return { schema: 1, profile: 'prod', count: byKey.size,
+        inventoryDigest: 'sha256:' + sha(JSON.stringify([registry._config.static.agent, enabled, inventory])) };
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+    try {
+        const [option, workspace, profile, value, format, ...rest] = process.argv.slice(2);
+        if (option !== '--workspace' || profile !== '--profile' || value !== 'prod' || format !== '--json' || rest.length) {
+            throw new Error('Usage: runtimePolicyPreflight.mjs --workspace <absolute path> --profile prod --json');
+        }
+        if (process.env.PLOINKY_WORKSPACE_ROOT && process.env.PLOINKY_WORKSPACE_ROOT !== workspace) {
+            throw new Error('Workspace environment does not match the requested deployment.');
+        }
+        process.env.PLOINKY_WORKSPACE_ROOT = workspace;
+        console.log(JSON.stringify(await inspectProductionInventory(workspace)));
+    } catch (error) {
+        process.stderr.write(`Production inventory refused: ${String(error.message).slice(0, 1000)}\n`);
+        process.exitCode = 1;
+    }
+}

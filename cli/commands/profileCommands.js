@@ -102,7 +102,7 @@ function collectCheckScope() {
     };
     const registry = loadAgents() || {};
     for (const [key, record] of Object.entries(registry)) {
-        if (key === '_config' || !record || record.type !== 'agent') continue;
+        if (key === '_config' || !record || record.type !== 'agent' || isCanaryRecord(record)) continue;
         const ref = record.repoName ? `${record.repoName}/${record.agentName}` : String(record.agentName || key);
         try {
             add(ref, findAgent(ref).manifestPath);

@@ -1,3 +1,4 @@
+import { collectProdGateRoutes } from '../utils/runtime/prodGateInventory.mjs';
 import { getCliCmd } from '../utils/manifestCli.mjs';
 import { isCanaryRecord } from '../sandbox/canaryRecord.mjs';
 import { resolveAgentRepositoryName, resolveAgentRepositoryPath } from '../utils/agentRepositorySource.mjs';
@@ -1571,53 +1572,7 @@ function resolveExtraEnabledRuntimeNodes(graph, reg, getAgentContainerName = doc
 // resolved best-effort when it is not given: on a fresh workspace nothing is
 // installed yet, and startWorkspace extends the capture once the repositories
 // are prepared and the graph exists.
-export function collectProdGateRoutes({
-  registry = readAgentRegistrySnapshot(),
-  graph = null,
-  additionalNodes = [],
-  staticAgentArg,
-  workspaceProfile = getActiveProfile(),
-  prod = false,
-} = {}) {
-  const routes = [];
-  for (const [key, record] of Object.entries(registry || {})) {
-    if (key === '_config' || record?.type !== 'agent') continue;
-    const ref = record.repoName ? `${record.repoName}/${record.agentName}` : String(record.agentName || '');
-    try {
-      const { manifestPath } = utils.findAgent(ref);
-      if (prod) {
-        const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-        followWorkspaceProfile(manifest, record.profile, workspaceProfile, { prod, agentRef: ref });
-      }
-      routes.push({ routeKey: String(record.alias || record.agentName || ''), agentDir: path.dirname(manifestPath) });
-    } catch (error) {
-      if (prod) throw error;
-    }
-  }
-  let resolvedGraph = graph;
-  if (!resolvedGraph) {
-    const retained = registry?._config?.static?.agent;
-    const staticAgent = String(staticAgentArg || retained || '').trim();
-    if (staticAgent) {
-      try {
-        resolvedGraph = resolveWorkspaceDependencyGraph({
-          staticAgentRef: staticAgent, registry, workspaceProfile, prod, deferMissingDeclaredRepos: true,
-          onUnresolvedDependency: () => {},
-        });
-      } catch (error) {
-        // A fresh start prepares its repositories after this inspection. Only
-        // missing sources can be deferred; the admitted graph is checked again.
-        const missing = error.code === 'PLOINKY_AGENT_SOURCE_MISSING';
-        if (prod && (retained || !missing)) throw error;
-      }
-    }
-  }
-  const nodes = [...(resolvedGraph?.nodes?.values?.() || []), ...additionalNodes];
-  for (const node of nodes) {
-    if (node?.agentPath) routes.push({ routeKey: String(node.alias || node.shortAgentName || ''), agentDir: node.agentPath });
-  }
-  return routes;
-}
+export { collectProdGateRoutes };
 
 // The PROD value a start acts on: the capture a start or whole restart carries,
 // otherwise (`restart router`) the value already captured. Only an explicit true
