@@ -574,6 +574,33 @@ test('guarded prepare pins the existing Box, image and workspace under the lock'
     }
 });
 
+test('guarded prepare rejects an absent or substituted Box before reconciliation', async (t) => {
+    for (const scenario of ['absent', 'substituted']) {
+        const state = fixture(t);
+        fs.mkdirSync(path.join(state.workspace, '.ploinky'));
+        const identity = buildWorkspaceIdentity(state.workspace, { markerFound: true });
+        const original = owned(identity, { running: false });
+        const replacement = owned(identity, { running: false, id: 'c'.repeat(64) });
+        const absent = { state: 'absent', engine: original.engine, handles: {} };
+        let discoveries = 0;
+        let reconciled = false;
+        const supervisor = createBoxSupervisor({
+            hostStateGuard: PERMISSIVE_HOST_STATE_GUARD,
+            ...state.stores, resolveIdentity: () => identity, launchCwd: identity.workspaceRoot,
+            lockManager: fakeLockManager(state.root, []),
+            discover: () => {
+                discoveries += 1;
+                return scenario === 'absent' ? absent : discoveries >= 3 ? replacement : original;
+            },
+            reconcile: async () => { reconciled = true; throw new Error('unexpected reconciliation'); },
+        });
+        await assert.rejects(supervisor.prepareBoxForCommand({ requireExistingContainerId: 'a'.repeat(64),
+            requireExistingImageId: `sha256:${'b'.repeat(64)}`, requireWorkspaceRoot: identity.workspaceRoot }),
+        { code: 'PLOINKY_BOX_EXISTING_REQUIRED' });
+        assert.equal(reconciled, false, scenario);
+    }
+});
+
 test('targeted restart preserves the exact running Box and mounted AgentLib generation', async (t) => {
     const state = fixture(t);
     fs.mkdirSync(path.join(state.workspace, '.ploinky'));
