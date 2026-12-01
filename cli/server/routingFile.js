@@ -129,8 +129,6 @@ async function mergeRoutingConfig(mutator, {
     captureExpectedGeneration,
     networkLifecycleCapability,
     activationOperationId,
-    preserveActivationLineage,
-    additiveLineage,
     beforeSelectorCommit,
     afterSelectorCommit,
 } = {}) {
@@ -170,8 +168,6 @@ async function mergeRoutingConfig(mutator, {
                     applyLockCapability,
                     networkLifecycleCapability: liveNetworkLifecycleCapability,
                     activationOperationId,
-                    preserveActivationLineage,
-                    additiveLineage,
                     beforeSelectorCommit,
                     afterSelectorCommit,
                     ...carry,

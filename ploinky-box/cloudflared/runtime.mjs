@@ -413,7 +413,15 @@ export function createEdgePublicationRouteCoordinator({
                     throw publicationRuntimeError('edge sources changed before publication commit');
                 }
             } catch (error) {
-                try { edgeOps.inactivate('publication-commit-failed', { workspaceRoot }); } catch (_) {}
+                if (error?.code !== 'EDGE_GENERATION_RACE') {
+                    try {
+                        edgeOps.inactivate('publication-commit-failed', {
+                            workspaceRoot,
+                            preserveActivationLineage: true,
+                            lineageExpectedGeneration: expected,
+                        });
+                    } catch (_) {}
+                }
                 throw error;
             }
             onCommit(result.selector.activationId);

@@ -151,8 +151,8 @@ function sleepSyncMs(ms) {
 // briefly only if a commit is mid-flight between renaming active.json and
 // renaming active-lineage.json; a genuine mismatch stays visible and fails closed.
 function readConsistentLiveAndLineage(identity, options) {
-    const maxAttempts = Math.max(1, Number(options.consistencyAttempts) || 6);
-    const retryDelayMs = options.consistencyDelayMs === undefined ? 20 : Number(options.consistencyDelayMs);
+    const maxAttempts = Math.max(1, Number(options.consistencyAttempts) || 12);
+    const retryDelayMs = options.consistencyDelayMs === undefined ? 25 : Number(options.consistencyDelayMs);
     let live = entry('absent');
     let lineage = entry('absent');
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
@@ -161,10 +161,11 @@ function readConsistentLiveAndLineage(identity, options) {
         const second = readLiveEntry(identity, options);
         live = second;
         lineage = currentLineage;
-        const stableLive = first.state === second.state
-            && (first.state !== 'valid' || sameSelectorIdentity(first.value, second.value));
-        const lineageAligned = second.state !== 'valid'
-            || (currentLineage.state === 'valid'
+        const stableLive = (first.state === 'absent' && second.state === 'absent')
+            || (first.state === 'valid' && second.state === 'valid'
+                && sameSelectorIdentity(first.value, second.value));
+        const lineageAligned = second.state === 'absent'
+            || (second.state === 'valid' && currentLineage.state === 'valid'
                 && sameSelectorIdentity(currentLineage.value.currentSelector, second.value));
         if (stableLive && lineageAligned) break;
         if (attempt + 1 < maxAttempts) sleepSyncMs(retryDelayMs);

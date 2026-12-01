@@ -1361,6 +1361,20 @@ test('guarded maintenance refuses missing, unrooted, tampered, or foreign lineag
                 });
             },
         })],
+        ['active selector with error publicationState', inBoxPublishes({
+            afterPublish({ options, workspace, intended }) {
+                const errored = writeLive(workspace, sealEdgeSelector({
+                    schemaVersion: 1, state: 'active', generation: intended.generation, publicationState: 'error',
+                    activationId: crypto.randomUUID(), activatedAt: new Date().toISOString(),
+                }));
+                writeLineage(workspace, {
+                    rootOperationId: options.activationContext.operationId,
+                    rootSelector: selectorIdentity(intended),
+                    activeGeneration: intended.generation,
+                    currentSelector: selectorIdentity(errored),
+                });
+            },
+        })],
     ]) {
         const f = world(t, { discoveredRunning: true, maintenanceMode: true });
         const prior = writeLive(f.workspace, inactive({ generation: undefined, previousGeneration: GEN_OLD, reason: 'cli-workspace-stop' }));
@@ -1395,4 +1409,47 @@ test('classifyFailedActivation keeps an activation as R4 when live selector adva
     });
     assert.equal(decision.row, 'R4');
     assert.equal(decision.verdict, 'kept-activated');
+});
+
+test('guarded maintenance predecessor drift before launch does not plant a Q30 barrier', async t => {
+    const f = world(t, { discoveredRunning: true, maintenanceMode: true });
+    const prior = writeLive(f.workspace, inactive({ generation: undefined, previousGeneration: GEN_OLD, reason: 'cli-workspace-stop' }));
+    const binding = { workspaceRoot: f.workspace, containerId: BOX, imageId: `sha256:${'b'.repeat(64)}`,
+        predecessorSelector: selectorIdentity(prior), coreArgv: ['start', 'agent', '8080'] };
+    let reads = 0;
+    f.state.evidenceHook = () => {
+        reads += 1;
+        if (reads === 1) writeLive(f.workspace, active(GEN_NEW));
+    };
+    await assert.rejects(f.supervisor.runStartTransaction(null, { maintenance: binding }), /predecessor selector changed/);
+    assert.equal(barrierOf(f), null);
+    assert.equal(coreCalls(f.events).length, 0);
+});
+
+test('readActivationEvidence retries when active.json is transiently invalid during rename', t => {
+    const f = world(t);
+    const live = writeLive(f.workspace, active(GEN_NEW));
+    const lin = writeLineage(f.workspace, {
+        rootOperationId: '4'.repeat(32),
+        rootSelector: selectorIdentity(live),
+        activeGeneration: live.generation,
+        currentSelector: selectorIdentity(live),
+    });
+    let liveReads = 0;
+    const realOpen = fs.openSync;
+    const fsApi = {
+        ...fs,
+        openSync(file, ...rest) {
+            if (file.endsWith('active.json')) {
+                liveReads += 1;
+                if (liveReads <= 2) throw Object.assign(new Error('transient'), { code: 'EAGAIN' });
+            }
+            return realOpen(file, ...rest);
+        },
+    };
+    const ev = readActivationEvidence(f.identity, null, null, { fsApi, consistencyAttempts: 4, consistencyDelayMs: 0 });
+    assert.equal(ev.live.state, 'valid');
+    assert.equal(ev.lineage.state, 'valid');
+    assert.deepEqual(ev.lineage.value, lin);
+    assert.ok(liveReads >= 4);
 });

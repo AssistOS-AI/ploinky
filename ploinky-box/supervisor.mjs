@@ -1696,10 +1696,11 @@ export function createBoxSupervisor({
                     });
                 }
                 const hostReachableIpv4 = await resolveHostReachableIpv4({ platform });
-                attempt = beginActivation(identity, { operation: 'start', containerId });
-                if (maintenance && !sameSelectorIdentity(attempt.baseline, maintenance.predecessorSelector)) {
+                const nextAttempt = beginActivation(identity, { operation: 'start', containerId });
+                if (maintenance && !sameSelectorIdentity(nextAttempt.baseline, maintenance.predecessorSelector)) {
                     throw supervisorError('Maintenance predecessor selector changed before activation');
                 }
+                attempt = nextAttempt;
                 graphMutated = true;
                 await executeBoundedActivation({
                     identity, engine: ownership.engine, containerId, prepared, selection, skillScopeEnv, hostReachableIpv4,
@@ -1720,7 +1721,8 @@ export function createBoxSupervisor({
                             rootSelector: evidence.intent?.value?.intended,
                             currentSelector: evidence.live?.value,
                         });
-                    const liveStateAdmissible = evidence.live?.value?.state === 'active'
+                    const liveStateAdmissible = (evidence.live?.value?.state === 'active'
+                        && ['reconciling', 'ready'].includes(evidence.live.value.publicationState))
                         || (evidence.live?.value?.state === 'inactive'
                             && Boolean(evidence.lineage?.value?.activeGeneration)
                             && evidence.live.value.previousGeneration === evidence.lineage.value.activeGeneration);

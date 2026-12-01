@@ -289,6 +289,11 @@ function discardEmptyDestroyTombstone(paths, present) {
         || selector.reason !== 'cli-workspace-destroy'
         || selector.generation
         || selector.previousGeneration) return false;
+    if (fs.existsSync(paths.activeLineageFile)) {
+        const lineage = readActivationLineage(paths);
+        if (!lineage || lineage.rootOperationId !== null
+            || !sameSelectorIdentity(lineage.currentSelector, selector)) return false;
+    }
     if (fs.existsSync(paths.topologyCurrentFile)) return false;
     for (const directory of [paths.generationsDir, paths.topologyGenerationsDir]) {
         try {
@@ -297,12 +302,12 @@ function discardEmptyDestroyTombstone(paths, present) {
             if (error?.code !== 'ENOENT') return false;
         }
     }
-    fs.unlinkSync(paths.activeSelectorFile);
     try {
         fs.unlinkSync(paths.activeLineageFile);
     } catch (error) {
         if (error?.code !== 'ENOENT') throw error;
     }
+    fs.unlinkSync(paths.activeSelectorFile);
     fsyncDirectory(path.dirname(paths.activeSelectorFile));
     return true;
 }
@@ -2073,18 +2078,50 @@ function computeNextActivationLineage({ paths, before, selector, options = {} })
     });
 }
 
+function writeSyncedTempFile(file, bytes, mode = 0o600) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.${crypto.randomUUID()}.tmp`);
+    let fd;
+    try {
+        fd = fs.openSync(tmp, 'wx', mode);
+        fs.writeFileSync(fd, bytes);
+        fs.fsyncSync(fd);
+        fs.closeSync(fd);
+        fd = undefined;
+        return tmp;
+    } catch (error) {
+        if (fd !== undefined) {
+            try { fs.closeSync(fd); } catch (_) {}
+        }
+        try { removeDurableTemp(tmp); } catch (_) {}
+        throw error;
+    }
+}
+
 function writeOwnedEdgeSelector(paths, selector, options = {}) {
     adoptEffectivePendingProdGates({ file: path.join(paths.ploinkyDir, 'data', 'mcp-prod-gates.json') });
     const before = readSelector(paths);
     const nextLineage = computeNextActivationLineage({ paths, before, selector, options });
-    atomicWrite(paths.activeSelectorFile, Buffer.from(JSON.stringify(selector, null, 2)), {
-        mode: 0o600,
-        afterRename: options.testHooks?.afterSelectorRename
-            ? () => options.testHooks.afterSelectorRename({ paths, selector, before }) : undefined,
-    });
-    atomicWrite(paths.activeLineageFile, Buffer.from(JSON.stringify(nextLineage, null, 2)), {
-        mode: 0o600,
-    });
+    const selectorTmp = writeSyncedTempFile(paths.activeSelectorFile, Buffer.from(JSON.stringify(selector, null, 2)), 0o600);
+    let lineageTmp = null;
+    let selectorRenamed = false;
+    let lineageRenamed = false;
+    try {
+        lineageTmp = writeSyncedTempFile(paths.activeLineageFile, Buffer.from(JSON.stringify(nextLineage, null, 2)), 0o600);
+        fs.renameSync(selectorTmp, paths.activeSelectorFile);
+        selectorRenamed = true;
+        options.testHooks?.afterSelectorRename?.({ paths, selector, before });
+        fs.renameSync(lineageTmp, paths.activeLineageFile);
+        lineageRenamed = true;
+        fsyncDirectory(path.dirname(paths.activeSelectorFile));
+    } finally {
+        if (!selectorRenamed) {
+            try { removeDurableTemp(selectorTmp); } catch (_) {}
+        }
+        if (lineageTmp && !lineageRenamed) {
+            try { removeDurableTemp(lineageTmp); } catch (_) {}
+        }
+    }
     recordOwnedEdgeSelection({ selectorFile: paths.activeSelectorFile, before, after: selector });
 }
 
@@ -3028,6 +3065,7 @@ export function applyEdgeRoutingGeneration(options = {}) {
     } = acquireApplyLockCapability(paths, options);
     let applyLockHeld = true;
     let transactionStarted = false;
+    let preserveLineageGeneration = null;
     let selectorCommitted = false;
     let beforeSelectorRollback = null;
     let selectorWriteAttempted = false;
@@ -3067,7 +3105,7 @@ export function applyEdgeRoutingGeneration(options = {}) {
         const selectedBefore = readSelector(paths);
         const previous = selectedPreviousGeneration(paths, selectedBefore);
         const carrySource = publicationCarrySource(paths, selectedBefore, options);
-        let preserveLineageGeneration = options.preserveActivationLineage === true
+        preserveLineageGeneration = options.preserveActivationLineage === true
             && expectedGeneration !== null
             && options.desiredCandidateFile === undefined
             && !options.preparationLease
@@ -3291,8 +3329,8 @@ export function applyEdgeRoutingGeneration(options = {}) {
                 applyLockCapability,
                 preserveSelectedGeneration: true,
                 activationOperationId: undefined,
-                preserveActivationLineage: false,
-                lineageExpectedGeneration: undefined,
+                preserveActivationLineage: Boolean(preserveLineageGeneration),
+                lineageExpectedGeneration: preserveLineageGeneration || undefined,
             });
         }
         throw error;

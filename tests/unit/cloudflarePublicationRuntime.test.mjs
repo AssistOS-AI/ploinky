@@ -332,6 +332,24 @@ test('edge publication coordinator fails immediately when a busy retry observes 
     assert.equal(waits, 1);
 });
 
+test('edge publication coordinator commit does not clobber a newer generation on EDGE_GENERATION_RACE', async () => {
+    const desired = { hosts: {} };
+    const race = Object.assign(new Error('edge routing sources no longer match'), { code: 'EDGE_GENERATION_RACE' });
+    const inactivations = [];
+    const edgeOps = {
+        load: () => ({ selector: { generation: GENERATION }, generation: { desired } }),
+        inactivate: (reason, options) => { inactivations.push({ reason, options }); },
+        apply: () => { throw race; },
+    };
+    const coordinator = createEdgePublicationRouteCoordinator({ workspaceRoot: '/fixture', edgeOps });
+    await coordinator.inactivate({ configurationGeneration: GENERATION, reason: 'test' });
+    await assert.rejects(
+        coordinator.commit({ mode: 'local-only', publicationState: 'ready', configurationGeneration: GENERATION, hosts: {} }),
+        error => error === race,
+    );
+    assert.deepEqual(inactivations.map(e => e.reason), ['test']);
+});
+
 test('edge publication coordinator permits error only for the exact captured Cloudflare generation', async () => {
     const hosts = {
         'app.example.test': {
