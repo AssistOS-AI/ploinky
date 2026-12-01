@@ -7,6 +7,7 @@ import path from 'node:path';
 import http from 'node:http';
 import { isDeepStrictEqual } from 'node:util';
 import { assertNonProductionRecovery } from './profileRecoveryPreflight.mjs';
+import { normalizeImageId } from './contract/image-id.mjs';
 
 import {
     BOX_LABELS,
@@ -1115,8 +1116,30 @@ export function createBoxSupervisor({
         branchPolicy = null,
         imageRef = resolveBoxImageReference(env),
         readOnly = false,
+        requireExistingContainerId = null,
+        requireExistingImageId = null,
+        requireWorkspaceRoot = null,
     } = {}) {
+        const requireExactBox = requireExistingContainerId !== null || requireExistingImageId !== null || requireWorkspaceRoot !== null;
+        const authorize = (ownership) => {
+            assertMutableOwnership(ownership);
+            const container = ownership.handles?.container;
+            if (requireExactBox && (!/^[a-f0-9]{64}$/.test(String(requireExistingContainerId || ''))
+                || !/^sha256:[a-f0-9]{64}$/.test(String(requireExistingImageId || ''))
+                || typeof requireWorkspaceRoot !== 'string' || !path.isAbsolute(requireWorkspaceRoot)
+                || ownership.state !== 'owned' || container?.id !== requireExistingContainerId
+                || normalizeImageId(container.runtime?.imageId) !== requireExistingImageId)) {
+                throw supervisorError('Required existing Box identity or image is absent or changed', 'PLOINKY_BOX_EXISTING_REQUIRED');
+            }
+            return ownership;
+        };
         return lockedMutation(async (identity, lock, ownership) => {
+            if (requireExactBox) {
+                if (identity.workspaceRoot !== requireWorkspaceRoot) {
+                    throw supervisorError('Required workspace identity changed', 'PLOINKY_BOX_EXISTING_REQUIRED');
+                }
+                ownership = authorize(inspect(identity));
+            }
             // Q30: while an activation barrier is held, a generic command may
             // only read the running Box; anything else is refused before the
             // Box is reconciled.
@@ -1185,6 +1208,8 @@ export function createBoxSupervisor({
                 routerBinding,
                 gpu,
                 imageRef,
+                requireExistingContainerId,
+                allowReplacement: !requireExactBox,
                 platform,
                 env,
                 stdout,
@@ -1192,7 +1217,9 @@ export function createBoxSupervisor({
             });
             const containerId = prepared.ownership.handles.container.id;
             try {
-                await ensureBoxDependencies(ownership.engine, containerId, runner, { workspaceRoot: identity.workspaceRoot, stdout, stderr });
+                await ensureBoxDependencies(ownership.engine, containerId, runner, {
+                    workspaceRoot: identity.workspaceRoot, stdout, stderr, readOnly: requireExactBox,
+                });
                 prepared.finalize?.();
                 return Object.freeze({
                     identity, ...prepared, containerId, engine: ownership.engine, agentLib: selection,
@@ -1204,7 +1231,7 @@ export function createBoxSupervisor({
                     restoreGraph: false,
                 });
             }
-        });
+        }, { authorize });
     }
 
     // Adopt only an already-running, compatible, initialized Box for a
