@@ -182,6 +182,8 @@ function mapOperationError(res, error) {
         sendError(res, 401, 'authentication_required');
     } else if (code === 'WEBTTY_ADMIN_REQUIRED') {
         sendError(res, 403, 'administrator_required');
+    } else if (code === 'WEBTTY_TARGET_PROD_DISABLED') {
+        sendError(res, 403, 'terminal_target_prod_disabled');
     } else if (code === 'WEBTTY_OWNER_REQUIRED') {
         sendError(res, 403, 'owner_required');
     } else if (RETRYABLE_CLIENT_OPERATION_ERRORS.has(code)) {

@@ -789,6 +789,7 @@ test('Box targets resolve through the explicit workspace root and display the wo
     const { root } = fixture(t);
     const targetResolver = new TerminalTargetResolver({
         workspaceRoot: root,
+        readProd: () => false,
         inspectContainer: async () => inspected([bind(root, root, true)]),
         workspaceIdentity: () => ({ hash: WORKSPACE_HASH, canonical: root }),
     });
@@ -1004,9 +1005,12 @@ test('under the captured PROD the Box target is refused at launch revalidation a
         (error) => error.code === 'WEBTTY_TARGET_PROD_DISABLED',
     );
     assert.equal((await targetResolver.revalidate({ routePlan: plan, target: agent })).kind, 'agent');
-    // Discovery still returns the launch-record shape (Box first); the refusal is at launch.
+    // Discoveries built after the policy change omit the Box entirely.
     const underProd = await targetResolver.discover({ routePlan: plan, requestedDirectory: 'projects/demo' });
-    assert.deepEqual(underProd.targets.map((target) => target.kind), ['box', 'agent']);
+    assert.deepEqual(underProd.targets.map((target) => target.kind), ['agent']);
+    assert.equal(underProd.boxSuppressed, true);
+    const noProvider = await targetResolver.discover({ routePlan: plan, requestedDirectory: 'projects/demo', agentProviderAvailable: false });
+    assert.deepEqual(noProvider.targets, []);
     // Back to PROD false: the same Box target is accepted again.
     prod = false;
     assert.equal((await targetResolver.revalidate({ routePlan: plan, target: box })).kind, 'box');
@@ -1021,8 +1025,9 @@ test('the default production reader is the captured file and an unavailable capt
     });
     const plan = routePlan({});
     const discovery = await targetResolver.discover({ routePlan: plan, requestedDirectory: 'projects/demo' });
-    const [box] = discovery.targets;
-    // No capture exists in this process's workspace: PROD true, fail closed.
+    assert.deepEqual(discovery.targets, []);
+    const box = { kind: 'box', directory: discovery.directory };
+    // An already-issued Box row must also fail closed.
     await assert.rejects(
         targetResolver.revalidate({ routePlan: plan, target: box }),
         (error) => error.code === 'WEBTTY_TARGET_PROD_DISABLED',

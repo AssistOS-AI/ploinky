@@ -139,6 +139,8 @@ function terminalTargets(relativePath = 'Projects') {
 }
 
 function installBoxLaunchTestHelper(manager) {
+    // These synthetic Box sessions model a running development workspace.
+    manager.targetResolver.boxTargetsAllowed = () => true;
     const productionRevalidate = manager.targetResolver.revalidate?.bind(manager.targetResolver);
     manager.targetResolver.revalidate = (options) => (
         options.target?.kind === 'box'
@@ -1212,6 +1214,15 @@ test('idle and absolute lifetimes reclaim sessions at their configured bounds', 
         await manager.validateLiveSessions();
         assert.equal(manager.activeCount(), 0);
     });
+});
+
+test('a Box session closes on the next policy check when production becomes active', async t => {
+    const manager = await createManager(t);
+    await manager.create({ req: {}, routePlan: routePlan(), cwdRelative: '' });
+    assert.equal(manager.activeCount(), 1);
+    manager.targetResolver.boxTargetsAllowed = () => false;
+    await manager.validateLiveSessions();
+    assert.equal(manager.activeCount(), 0);
 });
 
 test('validated PTY output refreshes idle activity while absolute lifetime remains authoritative', async (t) => {

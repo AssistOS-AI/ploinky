@@ -78,7 +78,7 @@ export class SupervisedPairs {
                 throw fail('WEBTTY_PROFILE_UNAVAILABLE');
             }
         }
-        const provider = findHomeProfileProvider(routePlan.snapshot, supervisor.profile.provider);
+        const provider = findHomeProfileProvider(routePlan.snapshot, supervisor.profile.provider, req);
         if (!provider) throw fail('WEBTTY_PROFILE_UNAVAILABLE');
         const pair = { id, supervisor, worker, controlId, owner: lease.principal, routePlan,
             folder: supervisor.target.directory.absolutePath, status: '', relay: null, active: true };

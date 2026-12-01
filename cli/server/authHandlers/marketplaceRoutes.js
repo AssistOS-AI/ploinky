@@ -268,34 +268,29 @@ function readAuthorizationBearer(req) {
     return value.slice(7).trim();
 }
 
-function readMarketplaceBody(req, { maxBytes = 1024 * 1024 } = {}) {
+function readMarketplaceBytes(req, { maxBytes = 1024 * 1024 } = {}) {
     return new Promise((resolve, reject) => {
         const chunks = [];
         let bytes = 0;
-        let tooLarge = false;
-        req.on('data', (chunk) => {
+        req.on('data', chunk => {
             bytes += chunk.length;
-            if (bytes > maxBytes) {
-                tooLarge = true;
-                return;
-            }
-            chunks.push(chunk);
+            if (bytes <= maxBytes) chunks.push(chunk);
         });
         req.on('end', () => {
-            try {
-                if (tooLarge) {
-                    reject(new Error('request_body_too_large'));
-                    return;
-                }
-                const rawBody = Buffer.concat(chunks);
-                const text = rawBody.toString('utf8');
-                resolve({ rawBody, body: text ? JSON.parse(text) : {} });
-            } catch (error) {
-                reject(error);
-            }
+            if (bytes > maxBytes) reject(new Error('request_body_too_large'));
+            else resolve(Buffer.concat(chunks));
         });
         req.on('error', reject);
     });
+}
+
+function parseMarketplaceBody(rawBody) {
+    return rawBody.length ? JSON.parse(rawBody.toString('utf8')) : {};
+}
+
+async function readMarketplaceBody(req, options) {
+    const rawBody = await readMarketplaceBytes(req, options);
+    return { rawBody, body: parseMarketplaceBody(rawBody) };
 }
 
 function verifyMarketplaceAgentRequest({ req, method, query = '', tool, requestPath = MARKETPLACE_PATH, rawBody = Buffer.alloc(0), replayCache = marketplaceAssertionReplayCache }) {
@@ -943,13 +938,29 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
     // Read once: the handler top, the action check and the permission fields of
     // this request all see the same captured value.
     const prod = readProd() === true;
-    // Under PROD a mutating request to a resource the table does not list is
-    // refused here, by method and resource only. `repos` and `agents` are
-    // listed; their action is checked after the single body parse below, and
-    // `cache` and `hardware-limits` keep their own body handling.
-    if (prod && method !== 'GET' && method !== 'HEAD' && !isProdAllowedResource(route.resource)) {
-        sendJson(res, 403, { ok: false, error: 'disabled_in_production', resource: route.resource });
-        return true;
+    const authorizeBrowserMutation = async () => {
+        if (!await ensureAdmin(req, res, parsedUrl, { routePlan })) return false;
+        const publicContext = publicMarketplaceAuthContext(routePlan);
+        const decision = publicContext
+            ? verifyBrowserMutationRequest(req, { routePlan, authContext: publicContext, sessionId: req.sessionId })
+            : verifyAdminMutationRequest(req, req.sessionId);
+        if (!decision.ok) {
+            sendMarketplaceError(res, 403, decision.code.toLowerCase(), 'Exact control Origin and CSRF proof are required.');
+        }
+        return decision.ok;
+    };
+    if (method !== 'GET' && method !== 'HEAD' && !isProdAllowedResource(route.resource)) {
+        // There is no machine operation for this resource. Its absence is public;
+        // the production policy for an administrative session is private.
+        if (readAuthorizationBearer(req)) {
+            sendMarketplaceError(res, 404, 'not_found', 'Marketplace resource not found.');
+            return true;
+        }
+        if (!await authorizeBrowserMutation()) return true;
+        if (prod) {
+            sendJson(res, 403, { ok: false, error: 'disabled_in_production', resource: route.resource });
+            return true;
+        }
     }
 
     if (route.resource === 'hardware-limits' || route.resource === 'cache') {
@@ -987,6 +998,10 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
         const authResult = await ensureMarketplaceUser(req, res, { routePlan });
         return authResult.ok;
     };
+    const permissions = () => marketplacePermissions({
+        canManage: isAdminUser(req.user) && Boolean(publicMarketplaceAuthContext(routePlan) || canonicalControlOrigin(req)),
+        prod,
+    });
     // Resolves to MARKETPLACE_REQUEST_CLOSED when the client went away while the inventory waited for a slot: nothing is built or sent then.
     const agentsMarketplace = async () => {
         let options = agentListOptions;
@@ -1012,11 +1027,7 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
         options = { ...options, machine: verifiedAgentCaller(req) };
         return {
             ...buildMarketplaceAgents(req.user, options),
-            permissions: marketplacePermissions({
-                canManage: isAdminUser(req.user)
-                    && Boolean(publicMarketplaceAuthContext(routePlan) || canonicalControlOrigin(req)),
-                prod,
-            }),
+            permissions: permissions(),
         };
     };
 
@@ -1042,7 +1053,15 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
     }
 
     const isRepos = route.resource === 'repos';
-    const marketplacePayload = async () => runPreparedRepositoryRead(res, () => (isRepos ? buildMarketplaceRepositories({ user: req.user, machine: verifiedAgentCaller(req) }) : agentsMarketplace()), { catalog: isRepos });
+    const marketplacePayload = async () => runPreparedRepositoryRead(res, () => {
+        if (!isRepos) return agentsMarketplace();
+        const access = permissions();
+        return {
+            ...buildMarketplaceRepositories({ user: req.user, machine: verifiedAgentCaller(req) }),
+            permissions: { canManage: access.canManage, production: access.production,
+                canInstall: access.canManage && !prod, canRemove: access.canManage && !prod },
+        };
+    }, { catalog: isRepos });
 
     if (method === 'GET') {
         if (!isRepos && parsedUrl.searchParams.has('operation')) {
@@ -1068,24 +1087,15 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
 
     if (method === 'POST') {
         const agentRequest = Boolean(readAuthorizationBearer(req));
-        if (!agentRequest) {
-            if (!(await ensureAdmin(req, res, parsedUrl, { routePlan }))) {
-                return true;
-            }
-            const publicContext = publicMarketplaceAuthContext(routePlan);
-            const mutationDecision = publicContext
-                ? verifyBrowserMutationRequest(req, { routePlan, authContext: publicContext, sessionId: req.sessionId })
-                : verifyAdminMutationRequest(req, req.sessionId);
-            if (!mutationDecision.ok) {
-                sendMarketplaceError(res, 403, mutationDecision.code.toLowerCase(), 'Exact control Origin and CSRF proof are required.');
-                return true;
-            }
-        }
+        if (!agentRequest && !await authorizeBrowserMutation()) return true;
 
-        let rawBody;
         let body;
         try {
-            ({ rawBody, body } = await readMarketplaceBody(req));
+            const rawBody = await readMarketplaceBytes(req);
+            if (agentRequest && !ensureMarketplaceAgentRequest(req, res, {
+                method, query: parsedUrl.search.slice(1), requestPath: parsedUrl.pathname, rawBody,
+            })) return true;
+            body = parseMarketplaceBody(rawBody);
         } catch (_) {
             sendMarketplaceError(res, 400, 'invalid_json', 'Request body must be valid JSON.');
             return true;
@@ -1096,6 +1106,19 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
         }
 
         const action = String(body?.action || '').trim();
+        if (agentRequest) {
+            const agentAllowed = isRepos ? ['install', 'remove', 'install_repo'] : ['enable_agent'];
+            if (!agentAllowed.includes(action)) {
+                sendMarketplaceError(res, 403, 'agent_action_forbidden', 'Unsupported agent repository action.');
+                return true;
+            }
+            const tool = action === 'enable_agent' ? MARKETPLACE_ENABLE_TOOL
+                : action === 'install_repo' ? 'repositories.prepare' : `repositories.${action}`;
+            if (req.marketplaceAgent.payload.tool !== tool) {
+                sendMarketplaceError(res, 401, 'agent_assertion_rejected', 'Agent authentication failed.');
+                return true;
+            }
+        }
         // Under PROD an action the table does not allow is refused before the
         // dispatch and before the unknown-action answer, so a Restart or
         // Reinstall request is 403 rather than 400.
@@ -1108,21 +1131,6 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
             sendMarketplaceError(res, 400, 'unknown_action', 'Unsupported marketplace action.');
             return true;
         }
-        if (agentRequest) {
-            const agentAllowed = isRepos ? ['install', 'remove', 'install_repo'] : ['enable_agent'];
-            if (!agentAllowed.includes(action)) {
-                sendMarketplaceError(res, 403, 'agent_action_forbidden', 'Unsupported agent repository action.');
-                return true;
-            }
-            if (!ensureMarketplaceAgentRequest(req, res, {
-                method: 'POST',
-                query: parsedUrl.search ? parsedUrl.search.slice(1) : '',
-                tool: action === 'enable_agent' ? MARKETPLACE_ENABLE_TOOL : action === 'install_repo' ? 'repositories.prepare' : `repositories.${action}`,
-                requestPath: parsedUrl.pathname,
-                rawBody,
-            })) return true;
-        }
-
         let mutationWatch;
         try {
             let result;

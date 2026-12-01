@@ -152,7 +152,7 @@ test('Marketplace assertion is bound to the exact query', () => {
     }), /request hash|rch/i);
 });
 
-test('Marketplace rejects agent mutation actions other than enable_agent', async () => {
+test('Marketplace authenticates an agent before interpreting its requested mutation', async () => {
     const req = Readable.from([Buffer.from(JSON.stringify({
         action: 'disable_agent',
         agentRef: 'repo/worker',
@@ -177,8 +177,8 @@ test('Marketplace rejects agent mutation actions other than enable_agent', async
     );
 
     assert.equal(handled, true);
-    assert.equal(response.statusCode, 403);
-    assert.equal(JSON.parse(response.payload).error, 'agent_action_forbidden');
+    assert.equal(response.statusCode, 401);
+    assert.equal(JSON.parse(response.payload).error, 'agent_assertion_rejected');
 });
 
 for (const resource of ['install', 'remove']) {

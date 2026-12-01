@@ -36,7 +36,7 @@ export async function codingSessionReadiness(manager, req, routePlan) {
     if (!routePlan.lease.isCurrent() || routePlan.lease.commit() !== true) throw fail('Routing changed.', 'WEBTTY_GENERATION_CHANGED');
     if (!manager.availability().ok) return { ok: true, ready: false, message: 'Waiting for terminal services…' };
     const candidates = Object.entries(routePlan.snapshot.manifests || {}).filter(([key, manifest]) =>
-        codingSessionDeclaration(manifest, key) && findHomeProfileProvider(routePlan.snapshot, key));
+        codingSessionDeclaration(manifest, key) && findHomeProfileProvider(routePlan.snapshot, key, req));
     if (candidates.length !== 1) return { ok: true, ready: false, message: 'Waiting for the coding-session provider…' };
     try {
         await manager.homeProfiles.callCodingSession({ req, routePlan, providerName: candidates[0][0], operation: 'robots', body: {} });
@@ -64,9 +64,9 @@ async function execute(manager, req, routePlan, body) {
     // Preserve the canonical cwd used by native catalogs, including when the browser selected a symlink.
     const dir = path.relative(directory.workspaceRealPath, directory.absolutePath).split(path.sep).join('/');
     const candidates = Object.entries(routePlan.snapshot.manifests || {})
-        .filter(([key, manifest]) => codingSessionDeclaration(manifest, key) && findHomeProfileProvider(routePlan.snapshot, key));
+        .filter(([key, manifest]) => codingSessionDeclaration(manifest, key) && findHomeProfileProvider(routePlan.snapshot, key, req));
     if (candidates.length !== 1) throw fail('Exactly one enabled coding session provider is required.', 'CODING_SESSIONS_UNAVAILABLE');
-    const provider = findHomeProfileProvider(routePlan.snapshot, candidates[0][0]);
+    const provider = findHomeProfileProvider(routePlan.snapshot, candidates[0][0], req);
     const api = (operation, input) => manager.homeProfiles.callCodingSession({ req, routePlan,
         providerName: candidates[0][0], operation, body: input });
     const live = async () => (await manager.listLiveSessions({ req, routePlan })).sessions.filter(row => row.status !== 'exited');

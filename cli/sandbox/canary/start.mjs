@@ -22,7 +22,7 @@ import { inspectExactContainerById, assertExactContainerOwnership } from '../doc
 import { workspaceNetworkIdentity } from '../networkIdentity.js';
 import { normalizeImageId } from '../docker/runtimeImageIdentity.js';
 import { verifyRegisteredLaunchId } from '../../utils/security/agentIdentityEnv.js';
-import { getRuntimeForAgent } from '../docker/common.js';
+import { getRuntimeForAgent, isPloinkyBoxRuntime } from '../docker/common.js';
 import { ensureAgentService } from '../docker/agentServiceManager.js';
 import { buildRelayReadinessRoute, waitForAgentReady } from '../../server/utils/agentReadiness.js';
 import { waitForEnabledAgentReadiness } from '../../utils/agents.js';
@@ -177,7 +177,8 @@ export async function startCanary({ workspaceRoot, agentRef, commit, share = 10,
     if (Object.values(generation.routing.routes).some(r => r.canary) || Object.values(generation.agents).some(isCanaryRecord)
         || canaryReceipts(workspaceRoot).some(r => !r.terminal)) throw new Error('workspace already has a canary rollout');
     if (!manifest.canary?.probe) throw new Error('manifest has no canary probe declaration');
-    if (primary.runtime !== 'podman' || (deps.runtimeForAgent || getRuntimeForAgent)(manifest) !== 'podman') {
+    if (!(deps.isBoxRuntime || isPloinkyBoxRuntime)() || primary.runtime !== 'podman'
+        || (deps.runtimeForAgent || getRuntimeForAgent)(manifest) !== 'podman') {
         throw new Error('canary requires the Podman runtime');
     }
     const containerName = route.container + '__canary';

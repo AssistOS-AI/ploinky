@@ -217,6 +217,7 @@ export class WebttyLaunchRecordStore {
         agentTargetsAvailable = true,
         profile = null,
         directory: trustedDirectory,
+        boxSuppressed = false,
     } = {}) {
         const now = this.now();
         this.cleanupExpired(now);
@@ -225,7 +226,7 @@ export class WebttyLaunchRecordStore {
         const responseProfile = safeProfile(profile);
         const live = responseProfile?.mode === 'live-agent';
         if (!Array.isArray(targets) || targets.length > this.limits.maxTargetsPerDiscovery
-            || (live ? (!trustedDirectory || targets.some((target) => target.kind !== 'agent'))
+            || ((live || boxSuppressed) ? (!trustedDirectory || targets.some((target) => target.kind !== 'agent'))
                 : (targets.length < 1 || targets[0]?.kind !== 'box'))) {
             throw launchError('WEBTTY_LAUNCH_TARGET_INVALID');
         }

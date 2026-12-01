@@ -497,6 +497,7 @@ export class WebttySessionManager {
                 targets: discovered.targets,
                 directory: discovered.directory,
                 agentTargetsAvailable: discovered.agentTargetsAvailable,
+                boxSuppressed: discovered.boxSuppressed === true,
                 ...(resolvedProfile ? { profile: resolvedProfile.profile } : {}),
             });
         } catch (error) {
@@ -1056,8 +1057,7 @@ export class WebttySessionManager {
                 },
             });
         } catch (error) {
-            if (['WEBTTY_TARGET_STALE', 'WEBTTY_TARGET_DIRECTORY_STALE', 'WEBTTY_TARGET_GENERATION_STALE',
-                'WEBTTY_TARGET_PROD_DISABLED'].includes(error?.code)) throw errorWithCode('WEBTTY_TARGET_STALE');
+            if (['WEBTTY_TARGET_STALE', 'WEBTTY_TARGET_DIRECTORY_STALE', 'WEBTTY_TARGET_GENERATION_STALE'].includes(error?.code)) throw errorWithCode('WEBTTY_TARGET_STALE');
             if (error?.code === 'WEBTTY_TARGET_PROVIDER_UNAVAILABLE') {
                 throw errorWithCode('WEBTTY_TARGET_PROVIDER_UNAVAILABLE');
             }
@@ -2354,7 +2354,8 @@ export class WebttySessionManager {
         for (const session of sessions) {
             if (session.closed || session.closing || session.startupInProgress) continue;
             let reason = '';
-            if (now - session.createdAt >= this.limits.absoluteLifetimeMs) reason = 'absolute_timeout';
+            if (session.target.kind === 'box' && this.targetResolver.boxTargetsAllowed?.() === false) reason = 'target_prod_disabled';
+            else if (now - session.createdAt >= this.limits.absoluteLifetimeMs) reason = 'absolute_timeout';
             else if (now - session.lastActivityAt >= this.limits.idleLifetimeMs) reason = 'idle_timeout';
             else if (Number.isFinite(session.targetUndecidedSince)
                 && now - session.targetUndecidedSince >= this.limits.targetUndecidedLimitMs) reason = 'target_unverifiable';

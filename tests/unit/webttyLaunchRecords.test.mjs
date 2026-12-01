@@ -155,6 +155,18 @@ test('discovery mints 192-bit opaque IDs and returns only safe bounded target ro
     assert.equal(serialized.includes('"containerId"'), false);
 });
 
+test('a production discovery keeps only agent rows and binds even an empty list to the resolved directory', () => {
+    const records = store();
+    const base = { owner: OWNER, routeBinding: ROUTE };
+    assert.throws(() => records.createDiscovery({ ...base, targets: [agent()] }));
+    assert.throws(() => records.createDiscovery({ ...base, targets: [], boxSuppressed: true }));
+    assert.throws(() => records.createDiscovery({ ...base, targets: [box()], directory: directory(), boxSuppressed: true }));
+    assert.deepEqual(records.createDiscovery({ ...base, targets: [], directory: directory(), boxSuppressed: true }).targets, []);
+    const found = records.createDiscovery({ ...base, targets: [agent()], directory: directory(), boxSuppressed: true });
+    assert.equal(found.targets[0].kind, 'agent');
+    assert.match(found.targets[0].launch, /^[A-Za-z0-9_-]{32}$/);
+});
+
 test('consume is synchronous single-use and invalidates every sibling row', () => {
     const records = store();
     const discovery = records.createDiscovery({

@@ -299,6 +299,7 @@ async function activeFixture(t, { withSibling = false, primaryProfile, ...source
     const calls = [];
     const deps = {
         observePrimary: () => observed, admission: () => accepted, runtimeForAgent: () => 'podman',
+        isBoxRuntime: () => true,
         withNetwork: async fn => fn({}),
         async ensureService(name, launchManifest, _dir, options) {
             assert.deepEqual(launchManifest, JSON.parse(fs.readFileSync(path.join(f.agentPath, 'manifest.json'), 'utf8')));
@@ -450,6 +451,7 @@ test('start publishes both members only after the exact runtime passes readiness
 test('start refuses other runtimes and never publishes a runtime whose operator probe failed', async t => {
     const { startCanary, reconcileCanaryCommands } = await import('../../cli/sandbox/canary/start.mjs');
     const { f, deps, receipt, active, calls, args, nextId } = await activeFixture(t);
+    await assert.rejects(startCanary(args, { ...deps, isBoxRuntime: () => false }), /Podman/);
     await assert.rejects(startCanary(args, { ...deps, runtimeForAgent: () => 'docker' }), /Podman/);
     assert.equal(receipt(), null);
     assert.deepEqual(calls, []);

@@ -130,19 +130,21 @@ test('the handler action lists are the table keys, with and without PROD', async
     assert.equal((await send({ resource: 'repos', body: { action: 'enable_agent' }, prod: false })).res.body.error, 'unknown_action');
 });
 
-test('under PROD an unlisted resource is refused at the handler top, before authentication and any body read', async () => {
+test('unlisted mutations disclose policy only to an authorized administrator', async () => {
     for (const method of ['POST', 'PUT', 'DELETE', 'PATCH']) {
-        const result = await send({ method, resource: 'restart', prod: true, csrf: false, headers: { cookie: '' } });
-        refused(result, 'restart');
+        const input = { method, resource: 'restart', csrf: false };
+        const on = (await send({ ...input, prod: true })).res;
+        const off = (await send({ ...input, prod: false })).res;
+        assert.equal(on.status, 403);
+        assert.deepEqual(on.body, off.body);
+        assert.notEqual(on.body.error, 'disabled_in_production');
+        refused(await send({ method, resource: 'restart', prod: true }), 'restart');
     }
-    // list-repos is a GET-only resource: a mutation of it is refused too.
     refused(await send({ method: 'POST', resource: 'list-repos', prod: true }), 'list-repos');
-    // An agent (bearer) caller is refused identically.
-    refused(await send({ resource: 'restart', prod: true, bearer: true }), 'restart');
-    // The same request without PROD is an ordinary 404.
-    const off = await send({ resource: 'restart', prod: false });
-    assert.equal(off.res.status, 404);
-    assert.equal(off.res.body.error, 'not_found');
+    assert.equal((await send({ resource: 'restart', prod: false })).res.status, 404);
+    for (const prod of [true, false]) {
+        assert.equal((await send({ resource: 'restart', prod, bearer: true })).res.status, 404);
+    }
 });
 
 test('under PROD repos and agents refuse an action the table does not allow, after the single body parse', async () => {
@@ -173,9 +175,21 @@ test('under PROD repos and agents refuse an action the table does not allow, aft
     assert.equal(res.body.error, 'invalid_json');
 });
 
-test('under PROD an agent (bearer) caller is refused the same repository and unlisted actions', async () => {
-    refused(await send({ resource: 'repos', body: { action: 'install_repo', url: 'https://example.test/r.git' }, prod: true, bearer: true }), 'repos', 'install_repo');
-    refused(await send({ resource: 'agents', body: { action: 'restart_agent' }, prod: true, bearer: true }), 'agents', 'restart_agent');
+test('agent authentication precedes action and production policy checks', async () => {
+    for (const prod of [true, false]) {
+        const result = await send({ resource: 'repos', body: { action: 'install_repo' }, prod, bearer: true });
+        assert.equal(result.res.status, 401);
+        assert.equal(result.res.body.error, 'agent_assertion_rejected');
+    }
+});
+
+test('repository clients receive installation and removal permissions for the captured mode', async () => {
+    for (const prod of [true, false]) {
+        const result = await send({ resource: 'repos', method: 'GET', prod });
+        assert.equal(result.res.status, 200);
+        assert.deepEqual(result.res.body.marketplace.permissions,
+            { canManage: true, production: prod, canInstall: !prod, canRemove: !prod });
+    }
 });
 
 test('under PROD enable_agent and disable_agent behave as today', async () => {

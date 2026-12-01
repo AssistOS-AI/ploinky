@@ -369,27 +369,34 @@ export class WebttyHomeProfileProvider {
         if (!['robots', 'agents', 'history', 'sync-history', 'launch', 'index', 'control-create', 'control-close'].includes(operation)) {
             throw profileError('coding_operation');
         }
-        const snapshot = currentSnapshot(routePlan);
-        const provider = findHomeProfileProvider(snapshot, providerName);
-        const declaration = provider && codingSessionDeclaration(snapshot.manifests?.[provider.routeKey], provider.routeKey);
-        if (!declaration) throw profileError('coding_declaration');
-        return this.callProvider({ req, routePlan, snapshot, provider,
-            control: { path: `${declaration.api}/${operation}`, body },
-            // Native history runs a confined helper; it is not a cheap home-path lookup.
-            ...(['history', 'sync-history'].includes(operation) ? { deadlineMs: 15_000 } : {}),
-            ...(operation === 'index' ? { responseBytes: 8 * 1024 * 1024 } : {}) });
+        return this.callCodingProvider({ req, routePlan, providerName, operation, body });
     }
 
     async callControl({ req, routePlan, providerName, expectedProvider, operation, body }) {
         if (!isAdminUser(req?.user)) throw profileError('administrator');
         if (!['poll', 'close'].includes(operation)) throw profileError('control_operation');
+        return this.callCodingProvider({
+            req, routePlan, providerName, expectedProvider, operation: `control-${operation}`, body,
+        });
+    }
+
+    async callCodingProvider({ req, routePlan, providerName, expectedProvider, operation, body }) {
         const snapshot = currentSnapshot(routePlan);
-        const provider = findHomeProfileProvider(snapshot, providerName);
-        if (!provider || (expectedProvider && !sameProvider(provider, expectedProvider))) throw profileError('provider');
-        const declaration = codingSessionDeclaration(snapshot.manifests?.[provider.routeKey], provider.routeKey);
-        if (!declaration) throw profileError('control_declaration');
-        return this.callProvider({ req, routePlan, snapshot, provider,
-            control: { path: `${declaration.api}/control-${operation}`, body } });
+        for (let attempt = 0; ; attempt++) {
+            const provider = findHomeProfileProvider(snapshot, providerName, req);
+            if (!provider || (expectedProvider && !sameProvider(provider, expectedProvider))) throw profileError('provider');
+            const declaration = codingSessionDeclaration(snapshot.manifests?.[provider.routeKey], provider.routeKey);
+            if (!declaration) throw profileError('coding_declaration');
+            try {
+                return await this.callProvider({ req, routePlan, snapshot, provider,
+                    control: { path: `${declaration.api}/${operation}`, body },
+                    ...(['history', 'sync-history'].includes(operation) ? { deadlineMs: 15_000 } : {}),
+                    ...(operation === 'index' ? { responseBytes: 8 * 1024 * 1024 } : {}) });
+            } catch (error) {
+                // A selection refusal occurs before the relay dispatches the request.
+                if (error.code !== 'CANARY_SELECTION_CHANGED' || attempt !== 0) throw error;
+            }
+        }
     }
 
     async callProvider({ req, routePlan, snapshot, provider, id, mode, control, deadlineMs = this.limits.deadlineMs, responseBytes = 100000 }) {

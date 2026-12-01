@@ -602,11 +602,7 @@ export class TerminalTargetResolver {
         );
     }
 
-    // Under the captured PROD the Box shell target is refused: it reaches the
-    // whole workspace runtime, which production code changes must not use. The
-    // launch record contract still lists the Box row first, so the refusal is
-    // at revalidation, which every launch and every periodic session check
-    // passes through. Agent targets are unaffected.
+    // Discovery and launch must both use the running graph's captured policy.
     boxTargetsAllowed() {
         return this.readProd() !== true;
     }
@@ -614,19 +610,20 @@ export class TerminalTargetResolver {
     async discover({ routePlan, requestedDirectory, agentProviderAvailable = true, home = null, live = false } = {}) {
         const snapshot = routeSnapshot(routePlan);
         const directory = resolveDirectory(requestedDirectory, this);
-        const box = boxProfileTarget(directory, home);
+        const boxSuppressed = !this.boxTargetsAllowed();
+        const boxTargets = live || boxSuppressed ? [] : [boxProfileTarget(directory, home)];
         if (!agentProviderAvailable) {
             routeSnapshot(routePlan);
             return Object.freeze({
                 directory,
-                agentTargetsAvailable: false,
-                targets: Object.freeze(live ? [] : [box]),
+                boxSuppressed, agentTargetsAvailable: false,
+                targets: Object.freeze(boxTargets),
             });
         }
         const workspaceHash = exactText(this.workspaceIdentity()?.hash);
         if (!workspaceHash) {
             routeSnapshot(routePlan);
-            return Object.freeze({ directory, agentTargetsAvailable: false, targets: Object.freeze(live ? [] : [box]) });
+            return Object.freeze({ directory, boxSuppressed, agentTargetsAvailable: false, targets: Object.freeze(boxTargets) });
         }
         const candidates = Object.entries(snapshot.agents || {})
             .map(([name, record]) => exactCandidate(name, record, this.supportedRuntimes))
@@ -674,15 +671,15 @@ export class TerminalTargetResolver {
         if (resolved === null) {
             return Object.freeze({
                 directory,
-                agentTargetsAvailable: false,
-                targets: Object.freeze(live ? [] : [box]),
+                boxSuppressed, agentTargetsAvailable: false,
+                targets: Object.freeze(boxTargets),
             });
         }
         const agents = disambiguateAgentDisplays(resolved.filter(Boolean));
         return Object.freeze({
             directory,
-            agentTargetsAvailable: true,
-            targets: Object.freeze(live ? agents : [box, ...agents]),
+            boxSuppressed, agentTargetsAvailable: true,
+            targets: Object.freeze([...boxTargets, ...agents]),
         });
     }
 

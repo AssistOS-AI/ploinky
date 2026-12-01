@@ -6,13 +6,14 @@ import { buildLiveSessionsRouterInventory, assertLiveSessionsRouterInventory } f
 
 const bytes = fs.readFileSync(new URL('../../../cli/server/handlers/webtty.js', import.meta.url));
 
-test('current Live Sessions inventory preserves historical checks and explicitly adds five administrator routes', () => {
+test('current Live Sessions inventory preserves historical checks and explicitly adds nine administrator routes', () => {
     assert.equal(routerInventoryHistorical.length, 128);
-    assert.equal(routerInventory.length, 134);
+    assert.equal(routerInventory.length, 138);
     const liveSessions = routerInventory.slice(0, -1);
-    assert.equal(liveSessions.length, 133);
+    assert.equal(liveSessions.length, 137);
     assert.equal(assertLiveSessionsRouterInventory(liveSessions, routerInventoryHistorical, bytes), true);
-    for (const id of ['webtty-live-sessions.get', 'webtty-attach-token.post', 'webtty-attachment.post',
+    for (const id of ['webtty-coding-readiness.get', 'webtty-coding-sessions.post', 'webtty-supervised-pairs.post',
+        'webtty-session-output.get', 'webtty-live-sessions.get', 'webtty-attach-token.post', 'webtty-attachment.post',
         'webtty-close-policy.post', 'webtty-close-intents.post']) {
         const row = routerInventory.find(row => row.id === id);
         assert.ok(row);

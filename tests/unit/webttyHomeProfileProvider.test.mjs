@@ -989,3 +989,36 @@ test('native history gets a bounded helper deadline without extending ordinary p
     await client.callCodingSession({ ...options, operation: 'robots' });
     assert.deepEqual(deadlines, [15000, client.limits.deadlineMs]);
 });
+
+test('coding-session and control calls bind the selected provider and retry only a selection refusal', async () => {
+    const manifest = keeperManifest();
+    manifest.webtty.codingSessions = { version: 1, api: '/base-agent-additional-server/keeper/7001/api/coding-sessions' };
+    const primary = { type: 'agent', agentName: 'keeper', repoName: 'fixtures', containerId: 'old-id' };
+    const snapshot = {
+        routing: { routes: { keeper: { repo: 'fixtures', agent: 'keeper', container: 'old', canary: {
+            container: 'trial', codePath: 'trial-code', rolloutId: 'trial', mode: 'split', share: 0,
+            testAccounts: [ADMIN.id],
+        } } } },
+        manifests: { keeper: manifest },
+        agents: { old: primary, trial: { ...primary, canaryOf: 'keeper', containerId: 'trial-id' } },
+    };
+    const routePlan = { snapshot, lease: { snapshot, isCurrent: () => true } };
+    const client = new WebttyHomeProfileProvider();
+    const seen = [];
+    client.callProvider = async ({ provider }) => {
+        seen.push(provider.containerId);
+        if (seen.length === 1) throw Object.assign(new Error('selection changed'), { code: 'CANARY_SELECTION_CHANGED' });
+        return { ok: true };
+    };
+    const options = { req: ADMIN_REQ, routePlan, providerName: 'keeper', body: {} };
+    await client.callCodingSession({ ...options, operation: 'robots' });
+    await client.callControl({ ...options, operation: 'poll',
+        expectedProvider: findHomeProfileProvider(snapshot, 'keeper', ADMIN_REQ) });
+    assert.deepEqual(seen, ['trial-id', 'trial-id', 'trial-id']);
+    await assert.rejects(client.callControl({ ...options, operation: 'poll',
+        expectedProvider: findHomeProfileProvider(snapshot, 'keeper') }));
+    assert.equal(seen.length, 3);
+    client.callProvider = async () => { seen.push('sent'); throw new Error('transport failed'); };
+    await assert.rejects(client.callCodingSession({ ...options, operation: 'launch' }), /transport failed/);
+    assert.deepEqual(seen.slice(3), ['sent']);
+});
