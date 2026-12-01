@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -157,6 +158,52 @@ test('a failed pending adoption leaves its accepted selector and policy intact',
     assert.deepEqual(fs.readFileSync(selectorFile), before);
     assert.deepEqual(fs.readFileSync(`${fixture.policyFile}.pending`), pending);
     assert.equal(readCapturedProdGates({ file: fixture.policyFile }).prod, false);
+});
+
+test('a dead pre-rename writer leaves a trusted pending capture that retry can roll back and supersede', (t) => {
+    const fixture = createFixture(t);
+    fs.unlinkSync(fixture.policyFile);
+    const edgeModule = new URL('../../cli/sandbox/edgeGeneration.js', import.meta.url).href;
+    const activationModule = new URL('../../cli/sandbox/activationRecords.mjs', import.meta.url).href;
+    const gatesModule = new URL('../../cli/utils/runtime/mcpProdGates.mjs', import.meta.url).href;
+    const script = `
+        import { applyEdgeRoutingGeneration } from ${JSON.stringify(edgeModule)};
+        import { activationCommitHooks } from ${JSON.stringify(activationModule)};
+        import { stageProdGates } from ${JSON.stringify(gatesModule)};
+        const [workspace, file] = process.argv.slice(1);
+        const capture = { schema: 1, prod: false, routes: {}, workspaceProfile: 'qa' };
+        const hooks = activationCommitHooks({ prodCapture: capture, workspaceRoot: workspace,
+            stageProdGates: (value, options) => stageProdGates(value, { ...options, file }) });
+        applyEdgeRoutingGeneration({ workspaceRoot: workspace, ...hooks,
+            testHooks: { beforeSelectorWrite() { process.exit(41); } } });
+    `;
+    const dead = spawnSync(process.execPath, ['--input-type=module', '-e', script, fixture.workspace, fixture.policyFile], { encoding: 'utf8' });
+    assert.equal(dead.status, 41, dead.stderr);
+    const pendingFile = `${fixture.policyFile}.pending`;
+    const abandoned = fs.readFileSync(pendingFile);
+    const capture = { schema: 1, prod: false, routes: {}, workspaceProfile: 'qa' };
+    const intended = readJson(pendingFile).selector;
+    assert.throws(() => stageProdGates(capture, { file: fixture.policyFile, selector: intended,
+        pendingSupersession: { workspaceRoot: fixture.workspace, capability: {}, predecessor: {} } }),
+    { code: 'PLOINKY_PROD_POLICY_UNAVAILABLE' });
+    fs.chmodSync(pendingFile, 0o644);
+    assert.ok(commit(fixture, { capture }).error, 'a non-private pending record is refused');
+    assert.deepEqual(fs.readFileSync(pendingFile), abandoned);
+    fs.chmodSync(pendingFile, 0o600);
+    const target = `${pendingFile}.target`;
+    fs.renameSync(pendingFile, target);
+    fs.symlinkSync(target, pendingFile);
+    assert.ok(commit(fixture, { capture }).error, 'a symlinked pending record is refused');
+    assert.deepEqual(fs.readFileSync(target), abandoned);
+    fs.unlinkSync(pendingFile);
+    fs.renameSync(target, pendingFile);
+    const rollback = commit(fixture, { capture, testHooks: { beforeSelectorWrite() { throw new Error('rollback'); } } });
+    assert.equal(rollback.error?.message, 'rollback');
+    assert.deepEqual(fs.readFileSync(pendingFile), abandoned);
+    const retry = commit(fixture, { capture });
+    assert.ifError(retry.error);
+    assert.equal(readCapturedProdGates({ file: fixture.policyFile }).workspaceProfile, 'qa');
+    assert.equal(fs.existsSync(pendingFile), false);
 });
 
 const intentFile = (fixture) => activationRecordPath(fixture.workspace, OWN, 'intent');

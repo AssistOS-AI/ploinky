@@ -523,8 +523,8 @@ export function activationCommitHooks({
         }
     };
     return {
-        beforeSelectorCommit({ selector, predecessorSelector } = {}) {
-            staged = prodCapture ? stageProdGates(prodCapture, { selector }) : null;
+        beforeSelectorCommit({ selector, predecessorSelector, pendingSupersession } = {}) {
+            staged = prodCapture ? stageProdGates(prodCapture, { selector, pendingSupersession }) : null;
             if (records) {
                 try {
                     intent = writeActivationIntent({

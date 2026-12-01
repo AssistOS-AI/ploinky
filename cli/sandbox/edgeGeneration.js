@@ -7,6 +7,7 @@ import { assertWorkspaceMutationLease } from '../utils/runtime/maintenanceLocks.
 import { assertNetworkLifecycleCapability } from './networkLifecycle.js';
 import { recordOwnedEdgeSelection } from './edgeSelectionMutations.mjs';
 import { parseSealedEdgeSelector } from './edgeSelectorRecord.mjs';
+import { createEdgeApplyCapability, hasEdgeApplyCapability, revokeEdgeApplyCapability } from './edgeApplyCapability.mjs';
 import { adoptEffectivePendingProdGates } from '../utils/runtime/mcpProdGates.mjs';
 import { isCanaryRecord, validateCanaryField, validateCanaryLinks } from './canaryRecord.mjs';
 
@@ -102,7 +103,6 @@ const ACTIVE_BOUND_LEASE_MODES = new Set(['additive', 'withdrawn']);
 const DRAIN_OWNER_REASONS = new Set(['probe-failure', 'replacement', 'hardware-readback']);
 const DRAIN_OWNER_KEYS = Object.freeze(['containerName', 'enableGeneration', 'instanceId', 'reason']);
 const COMMIT_FROM_MUTABLE_SOURCES = Symbol('commitFromMutableSources');
-const APPLY_LOCK_CAPABILITIES = new WeakMap();
 const PREPARED_HOST_MODE_CAPABILITIES = new WeakMap();
 
 // A box media address must be an operator-configured ordinary public unicast
@@ -334,8 +334,8 @@ export function initializeFreshEdgeRoutingSources(options = {}) {
     const paths = resolveEdgeGenerationPaths(options);
     const release = acquireApplyLock(paths, options);
     // Process-local proof that this init holds the apply lock, for the store.
-    const applyLockCapability = Object.freeze({});
-    APPLY_LOCK_CAPABILITIES.set(applyLockCapability, paths.applyLockFile);
+    let applyLockCapability;
+    try { applyLockCapability = createEdgeApplyCapability(paths.applyLockFile); } catch (error) { release(); throw error; }
     try {
         const sources = [
             ['routing.json', paths.routingFile, EMPTY_ROUTING_BYTES, 0o600],
@@ -379,7 +379,7 @@ export function initializeFreshEdgeRoutingSources(options = {}) {
         }
         return Object.freeze({ initialized: true, paths, hardwareAvailability });
     } finally {
-        APPLY_LOCK_CAPABILITIES.delete(applyLockCapability);
+        revokeEdgeApplyCapability(applyLockCapability);
         release();
     }
 }
@@ -1767,8 +1767,7 @@ function acquireApplyLock(paths, options = {}) {
 }
 
 function hasApplyLockCapability(paths, capability) {
-    return Boolean(capability)
-        && APPLY_LOCK_CAPABILITIES.get(capability) === paths.applyLockFile;
+    return hasEdgeApplyCapability(paths.applyLockFile, capability);
 }
 
 function acquireApplyLockCapability(paths, options = {}) {
@@ -1779,12 +1778,12 @@ function acquireApplyLockCapability(paths, options = {}) {
         };
     }
     const releaseLock = acquireApplyLock(paths, options);
-    const capability = Object.freeze({});
-    APPLY_LOCK_CAPABILITIES.set(capability, paths.applyLockFile);
+    let capability;
+    try { capability = createEdgeApplyCapability(paths.applyLockFile); } catch (error) { releaseLock(); throw error; }
     return {
         capability,
         release() {
-            APPLY_LOCK_CAPABILITIES.delete(capability);
+            revokeEdgeApplyCapability(capability);
             releaseLock();
         },
     };
@@ -3151,6 +3150,7 @@ export function applyEdgeRoutingGeneration(options = {}) {
             // activation intent names both before the rename (Q30).
             beforeSelectorRollback = beforeSelectorCommit({
                 paths, generation, topology, selector, predecessorSelector: inactiveSelector,
+                pendingSupersession: { workspaceRoot: paths.root, capability: applyLockCapability, predecessor: inactiveSelector },
             }) || null;
             if (beforeSelectorRollback && typeof beforeSelectorRollback !== 'function') throw edgeError('invalid pre-selector rollback', 'EDGE_ADDITIVE_CALLBACK_INVALID');
         }
@@ -3434,7 +3434,10 @@ export function commitAdditiveEdgeRoutingGeneration(preparationLease, options = 
         const beforeSelectorCommit = options.beforeSelectorCommit || options.testHooks?.beforeSelectorCommit;
         if (typeof beforeSelectorCommit === 'function') {
             adoptEffectivePendingProdGates({ file: path.join(paths.ploinkyDir, 'data', 'mcp-prod-gates.json') });
-            const rollback = beforeSelectorCommit({ paths, generation, topology, selector });
+            assertPreparedSelectorStillSelected(paths, lease);
+            const predecessorSelector = readSelector(paths);
+            const rollback = beforeSelectorCommit({ paths, generation, topology, selector, predecessorSelector,
+                pendingSupersession: { workspaceRoot: paths.root, capability: options.applyLockCapability, predecessor: predecessorSelector } });
             if (rollback !== undefined && typeof rollback !== 'function') {
                 throw edgeError(
                     'additive pre-selector commit callback returned an invalid rollback callback',

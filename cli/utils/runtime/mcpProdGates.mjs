@@ -17,6 +17,7 @@ import path from 'node:path';
 import { CONTROLLER_STATE_DIR } from '../config.js';
 import { readProd } from '../prodMode.mjs';
 import { parseSealedEdgeSelector, sameSelectorIdentity, validateSealedEdgeSelector } from '../../sandbox/edgeSelectorRecord.mjs';
+import { verifyPendingPolicySupersession } from '../../sandbox/edgeApplyCapability.mjs';
 
 export const PROD_DISABLED_TAG = 'prod-disabled';
 export const PROD_GATES_DIRTY_CODE = 'PLOINKY_PROD_GATES_DIRTY';
@@ -269,7 +270,7 @@ export function dryCaptureProdGates({ prod = readProd(), routes, workspaceProfil
 // except an absent one under a PROD capture: lease-less readers (the Router,
 // Marketplace) must see PROD before the new selector does, so the capture
 // itself is staged and its rollback removes it again.
-export function stageProdGates(capture, { file = PROD_GATES_FILE, selector = null } = {}) {
+export function stageProdGates(capture, { file = PROD_GATES_FILE, selector = null, pendingSupersession = null } = {}) {
     let previousBytes;
     try { previousBytes = fs.readFileSync(file); } catch (error) {
         if (error.code !== 'ENOENT') throw error;
@@ -278,6 +279,7 @@ export function stageProdGates(capture, { file = PROD_GATES_FILE, selector = nul
     const previous = previousBytes === null ? unavailable('absent') : parseProdGates(previousBytes.toString('utf8'));
     let staged = false;
     const pendingFile = `${file}.pending`;
+    let previousPending = null;
     let pendingStaged = false;
     if (!previous.unavailable) {
         const routes = {};
@@ -297,11 +299,38 @@ export function stageProdGates(capture, { file = PROD_GATES_FILE, selector = nul
         staged = true;
     } else if (previousBytes === null && capture?.prod === false && selector) {
         if (!validateSealedEdgeSelector(selector) || selector.state !== 'active') throw new Error('Pending production policy requires the intended sealed active selector');
-        try {
-            fs.lstatSync(pendingFile);
-            throw gateError(PROD_GATES_UNAVAILABLE_CODE, 'A pending production policy requires recovery before another selector is staged.');
-        } catch (error) {
+        let before;
+        try { before = fs.lstatSync(pendingFile); } catch (error) {
             if (error.code !== 'ENOENT') throw error;
+        }
+        if (before) {
+          try {
+            if (!before.isFile() || before.nlink !== 1 || (before.mode & 0o077) !== 0
+                || (typeof process.getuid === 'function' && before.uid !== process.getuid())
+                || before.size > MAX_CAPTURE_BYTES || !pendingSupersession) {
+                throw gateError(PROD_GATES_UNAVAILABLE_CODE, 'A pending production policy requires recovery before another selector is staged.');
+            }
+            const fd = fs.openSync(pendingFile, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+            try {
+                const opened = fs.fstatSync(fd);
+                if (opened.dev !== before.dev || opened.ino !== before.ino) throw new Error('pending policy changed');
+                previousPending = fs.readFileSync(fd);
+            } finally { fs.closeSync(fd); }
+            const after = fs.lstatSync(pendingFile);
+            if (after.dev !== before.dev || after.ino !== before.ino || after.size !== before.size
+                || after.mtimeMs !== before.mtimeMs) throw new Error('pending policy changed');
+            const pending = JSON.parse(previousPending.toString('utf8'));
+            const oldCapture = parseProdGates(JSON.stringify(pending?.capture));
+            if (!pending || Object.keys(pending).sort().join(',') !== 'capture,selector'
+                || !validateSealedEdgeSelector(pending.selector) || pending.selector.state !== 'active'
+                || oldCapture.unavailable || oldCapture.prod
+                || !verifyPendingPolicySupersession({ file, pendingSelector: pending.selector, proof: pendingSupersession })) {
+                throw new Error('pending policy cannot be safely superseded');
+            }
+          } catch (error) {
+            if (error.code === PROD_GATES_UNAVAILABLE_CODE) throw error;
+            throw gateError(PROD_GATES_UNAVAILABLE_CODE, 'The pending production policy cannot be safely superseded.');
+          }
         }
         writeAtomicBytes(pendingFile, `${JSON.stringify({ selector, capture })}\n`);
         pendingStaged = true;
@@ -312,8 +341,11 @@ export function stageProdGates(capture, { file = PROD_GATES_FILE, selector = nul
         rollback() {
             if (!staged) return;
             if (pendingStaged) {
-                fs.rmSync(pendingFile, { force: true });
-                fsyncDirectory(path.dirname(pendingFile));
+                if (previousPending) writeAtomicBytes(pendingFile, previousPending);
+                else {
+                    fs.rmSync(pendingFile, { force: true });
+                    fsyncDirectory(path.dirname(pendingFile));
+                }
                 return;
             }
             if (previousBytes === null) {

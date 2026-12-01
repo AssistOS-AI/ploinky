@@ -1101,17 +1101,19 @@ export function mergeEnableRouteGates({ agentName, mode, repoNameParam, aliasPar
     return merge(routeKey, { agentDir });
 }
 
-function captureEnableRouteGates(request) {
+export function captureEnableRouteGates(request, { initialEnvironment = null } = {}) {
     const existing = readCapturedProdGates();
-    if (existing.unavailable) {
+    if (existing.unavailable && !(existing.reason === 'absent' && initialEnvironment)) {
         if (existing.reason === 'absent') return null;
         throw Object.assign(new Error('Captured production policy is unavailable'), { code: 'PLOINKY_PROD_POLICY_UNAVAILABLE' });
     }
     const normalized = normalizeEnableArgs(request.agentName, request.mode, request.repoNameParam);
     const found = findAgent(normalized.agentName);
     const routeKey = normalizeAlias(request.aliasParam) || found.shortAgentName;
-    const route = dryCaptureProdGates({ prod: existing.prod, routes: [{ routeKey, agentDir: path.dirname(found.manifestPath) }] });
-    return { ...existing, routes: { ...existing.routes, ...route.routes } };
+    const policy = existing.unavailable ? { prod: false, routes: {}, workspaceProfile: initialEnvironment.workspaceProfile } : existing;
+    const route = dryCaptureProdGates({ prod: policy.prod, routes: [{ routeKey, agentDir: path.dirname(found.manifestPath) }] });
+    return { ...policy, ...route, routes: { ...policy.routes, ...route.routes },
+        ...(policy.workspaceProfile ? { workspaceProfile: policy.workspaceProfile } : {}) };
 }
 
 // Absence is a cold-start exception only when no persisted graph or activation
@@ -1165,10 +1167,11 @@ export async function enableAgent(agentName, mode, repoNameParam, aliasParam, au
     }
     const environment = { prod: applied.unavailable ? false : applied.prod,
         workspaceProfile: applied.unavailable ? getActiveProfile() : (applied.workspaceProfile || getActiveProfile()) };
+    const captureOptions = { initialEnvironment: applied.unavailable ? environment : null };
     return runWithRuntimePolicyEnvironment(environment, async () => {
     const request = { agentName, mode, repoNameParam, aliasParam, authModeParam, authOptions };
     assertEnableProfileRules(request);
-    captureEnableRouteGates(request);
+    captureEnableRouteGates(request, captureOptions);
     return withMpsEnablePreparation(request, async ({ mps, mpsLaunch }) => {
     let prepared;
     try {
@@ -1261,11 +1264,11 @@ export async function enableAgent(agentName, mode, repoNameParam, aliasParam, au
             const finalLease = started?.preparationLease
                 || prepared.preparedGeneration?.preparationLease;
             await mps.verifyMpsRuntimeReady(started);
-            const capture = captureEnableRouteGates(request);
+            const capture = captureEnableRouteGates(request, captureOptions);
             let stagedPolicy;
             const policyOptions = capture ? {
-                beforeSelectorCommit({ selector }) {
-                    stagedPolicy = stageProdGates(capture, { selector });
+                beforeSelectorCommit({ selector, pendingSupersession }) {
+                    stagedPolicy = stageProdGates(capture, { selector, pendingSupersession });
                     return () => stagedPolicy.rollback();
                 },
                 afterSelectorCommit() {

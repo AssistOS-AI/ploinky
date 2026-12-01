@@ -36,6 +36,8 @@ const { getProfileEnvVars } = await import('../../cli/utils/runtime/profileServi
 const { buildRouterEnv, collectProdGateRoutes, commitProdCapture } = await import('../../cli/commands/workspaceUtil.js');
 const agentsSvc = await import('../../cli/utils/agents.js');
 const { sealEdgeSelector } = await import('../../cli/sandbox/edgeSelectorRecord.mjs');
+const edge = await import('../../cli/sandbox/edgeGeneration.js');
+const policyContext = await import('../../cli/utils/runtime/runtimePolicyContext.mjs');
 
 const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ploinky-prod-gates-repos-')));
 test.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
@@ -98,6 +100,76 @@ test('first non-production capture follows only its exact sealed selector and su
     committed.finalize();
     assert.equal(fs.existsSync(pendingFile), false);
     assert.equal(gates.readCapturedProdGates({ file: captureFile }).prod, false);
+});
+
+test('two fresh-workspace enables persist and reuse one applied non-production policy', async () => {
+    const setup = () => { reset(); for (const name of ['first', 'second']) {
+        const dir = path.join(workspace, '.ploinky', 'repos', 'r', name);
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({ container: 'node:20', profiles: { default: {} } }));
+        fs.writeFileSync(path.join(dir, 'mcp-config.json'), JSON.stringify({ tools: [{ name, tags: ['prod-disabled'] }] }));
+    } };
+    setup();
+    const lease = { mode: 'additive' };
+    const mps = { trackMpsRuntimePending() {}, async verifyMpsRuntimeReady() {}, async acknowledgeMpsRuntimeReady() {} };
+    let activePlan;
+    let policyAtCommit;
+    let interruptNextCommit = false;
+    const bindings = {
+        withHeldOrAcquiredWorkspaceMutationLease: async (_options, callback) => callback(),
+        readCapturedProdGates: gates.readCapturedProdGates,
+        isFreshEnablePolicyWorkspace: agentsSvc.isFreshEnablePolicyWorkspace,
+        getActiveProfile: () => 'default', runWithRuntimePolicyEnvironment: policyContext.runWithRuntimePolicyEnvironment,
+        assertEnableProfileRules: agentsSvc.assertEnableProfileRules,
+        captureEnableRouteGates: agentsSvc.captureEnableRouteGates,
+        withMpsEnablePreparation: async (_request, callback) => callback({ mps }),
+        prepareAgentEnableBatch: ([request]) => {
+            if (!fs.existsSync(path.join(workspace, '.ploinky', 'data', 'edge-routing', 'active.json'))) {
+                edge.initializeFreshEdgeRoutingSources({ workspaceRoot: workspace });
+                edge.applyEdgeRoutingGeneration({ workspaceRoot: workspace });
+            }
+            const name = request.agentName.split('/').at(-1);
+            const record = { type: 'agent', repoName: 'r', agentName: name, auth: { mode: 'sso' } };
+            activePlan = { agentPath: path.join(workspace, '.ploinky', 'repos', 'r', name), alias: '', containerName: name,
+                enableGeneration: 'gen', instanceId: 'instance', manifest: {}, preferredHostPort: 0,
+                profileResolution: { resolvedProfileName: 'default', network: { mode: 'none' } }, record,
+                repoName: 'r', routeKey: name, runMode: 'global', shortAgentName: name };
+            return { plans: [activePlan], previousAgents: {}, preparedGeneration: { preparationLease: lease, generation: { agents: {}, routing: { routes: {} } } } };
+        },
+        withNetworkLifecycleLock: async (callback) => callback({}),
+        registeredRuntimeTuple: () => null,
+        ensureAgentService: async () => ({ containerName: activePlan.containerName, registryRecord: activePlan.record, preparationLease: lease }),
+        verifyEnabledAgentStarted() {}, waitForEnabledAgentReadiness: async () => {},
+        mergeRuntimeRoute: (_old, value) => value, stageProdGates: gates.stageProdGates,
+        withEdgeGenerationApplyLock: (callback) => edge.withEdgeGenerationApplyLock(callback, { workspaceRoot: workspace }),
+        commitAdditiveEdgeRoutingGeneration: (_lease, options) => {
+            edge.applyEdgeRoutingGeneration({ workspaceRoot: workspace, applyLockCapability: options.applyLockCapability,
+                beforeSelectorCommit: options.beforeSelectorCommit,
+                testHooks: { afterSelectorRename() { if (interruptNextCommit) { interruptNextCommit = false; throw new Error('interrupted'); } } },
+                afterSelectorCommit: (payload) => { policyAtCommit = gates.readCapturedProdGates(); options.afterSelectorCommit(payload); } });
+        },
+        retireRuntimeCandidate() {}, cleanupExactAgentRuntimeCandidate() {}, abortEdgeRoutingPreparation() {},
+        wrapLifecycleError: (message, cause) => Object.assign(new Error(message), { cause }),
+        console: { log() {}, warn() {} },
+    };
+    const enable = new Function(...Object.keys(bindings), `return (${agentsSvc.enableAgent.toString()});`)(...Object.values(bindings));
+    await enable('r/first', 'global');
+    assert.equal(policyAtCommit.prod, false);
+    assert.deepEqual(policyAtCommit.routes.first.tools, ['first']);
+    const first = gates.readCapturedProdGates();
+    assert.equal(first.workspaceProfile, 'default');
+    await enable('r/second', 'global');
+    const second = gates.readCapturedProdGates();
+    assert.equal(policyAtCommit.prod, false);
+    assert.deepEqual(Object.keys(second.routes).sort(), ['first', 'second']);
+    assert.equal(second.workspaceProfile, first.workspaceProfile);
+    setup();
+    interruptNextCommit = true;
+    await assert.rejects(enable('r/first', 'global'), /activated; settlement requires recovery/);
+    assert.equal(fs.existsSync(captureFile), false);
+    assert.deepEqual(gates.readCapturedProdGates().routes.first.tools, ['first']);
+    await enable('r/second', 'global');
+    assert.deepEqual(Object.keys(gates.readCapturedProdGates().routes).sort(), ['first', 'second']);
 });
 
 test('the dry capture lists exactly the prod-disabled tools per route, without writing', () => {
