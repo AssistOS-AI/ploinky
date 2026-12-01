@@ -70,6 +70,9 @@ function realEnableWithDependencies(f, { failReadiness = false, indeterminateCom
     const bindings = {
         // enableAgent runs under the workspace lease it holds or acquires; the lease is not what this lifecycle test observes.
         withHeldOrAcquiredWorkspaceMutationLease: async (_options, callback) => callback({}),
+        readCapturedProdGates: () => ({ unavailable: true, reason: 'absent' }),
+        getActiveProfile: () => 'default',
+        runWithRuntimePolicyEnvironment: (_environment, callback) => callback(),
         // The profile rules and the production-gate merge are outside what this lifecycle test observes.
         assertEnableProfileRules: () => {},
         mergeEnableRouteGates: () => ({ merged: false }),

@@ -712,6 +712,13 @@ export function startCloudflarePublicationRuntime({
     // The same for a retry's selector load: a failure repeated unchanged by
     // consecutive retries is audited once, until a load succeeds.
     let lastRetryLoadFailure = '';
+    const retryFaults = new Map();
+    function auditRetryFault(label, entry) {
+        const key = JSON.stringify(entry);
+        if (retryFaults.get(label) === key) return;
+        retryFaults.set(label, key);
+        audit(label, entry);
+    }
 
     function releasePublicationLease(lease) {
         return releaseExactPublicationLease(lease, {
@@ -788,8 +795,9 @@ export function startCloudflarePublicationRuntime({
             let workspaceLease;
             try {
                 workspaceLease = acquirePublicationLease(activationId);
+                retryFaults.delete('cloudflare-workspace-lease-error');
             } catch (error) {
-                audit('cloudflare-workspace-lease-error', {
+                auditRetryFault('cloudflare-workspace-lease-error', {
                     operation: `cloudflare-publication:${activationId}`,
                     code: error?.code || 'PLOINKY_WORKSPACE_LEASE_ERROR',
                     message: String(error?.message || error).slice(0, 1024),
@@ -805,6 +813,8 @@ export function startCloudflarePublicationRuntime({
             try {
                 try {
                     const selected = loadActive({ workspaceRoot });
+                    retryFaults.delete('cloudflare-generation-load-error');
+                    retryFaults.delete('cloudflare-generation-inactivation-error');
                     if (selected.selector.activationId !== activationId
                         || selected.selector.generation !== retry.input.configurationGeneration) {
                         superseded = true;
@@ -812,7 +822,7 @@ export function startCloudflarePublicationRuntime({
                     }
                 } catch (error) {
                     if (error?.code !== 'EDGE_GENERATION_INACTIVE') {
-                        audit('cloudflare-generation-load-error', {
+                        auditRetryFault('cloudflare-generation-load-error', {
                             code: error?.code || 'EDGE_GENERATION_LOAD_FAILED',
                             message: String(error?.message || error).slice(0, 1024),
                         });
@@ -823,7 +833,7 @@ export function startCloudflarePublicationRuntime({
                         try {
                             inactivateInvalidGeneration('publication-generation-invalid', { workspaceRoot });
                         } catch (inactivationError) {
-                            audit('cloudflare-generation-inactivation-error', {
+                            auditRetryFault('cloudflare-generation-inactivation-error', {
                                 code: inactivationError?.code || 'EDGE_GENERATION_INACTIVATION_FAILED',
                                 message: String(inactivationError?.message || inactivationError).slice(0, 1024),
                             });

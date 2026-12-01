@@ -34,6 +34,7 @@ const structure = await import('../../cli/utils/workspaceStructure.js');
 const dockerCommon = await import('../../cli/sandbox/docker/common.js');
 const agents = await import('../../cli/utils/agents.js');
 const { parseStartArgs } = await import('../../cli/utils/repos.js');
+const { runWithRuntimePolicyEnvironment } = await import('../../cli/utils/runtime/runtimePolicyContext.mjs');
 
 const { ensureGraphNodesEnabled, resolveExtraEnabledRuntimeNodes } = workspaceUtil;
 const containerOf = (name) => dockerCommon.getAgentContainerName(name, 'repo');
@@ -46,6 +47,16 @@ function writeAgent(name, manifest) {
 }
 
 const FULL = { default: {}, dev: {}, qa: {}, prod: {} };
+
+test('enable profile rules and runtime profile resolution use the same applied policy', () => {
+    writeAgent('applied-policy', { profiles: FULL });
+    const request = { agentName: 'repo/applied-policy', mode: 'global', authOptions: { profile: 'prod' } };
+    runWithRuntimePolicyEnvironment({ prod: true, workspaceProfile: 'prod' }, () => {
+        assert.doesNotThrow(() => agents.assertEnableProfileRules(request));
+        assert.equal(profileService.resolveManifestRuntimeProfile({ profiles: FULL }).resolvedProfileName, 'prod');
+        assert.equal(profileService.getRuntimePolicyEnvironment().prod, true);
+    });
+});
 // The static agent enables a dependency pinned to the `default` environment, a
 // role-pinned one, and one pinned to `qa`.
 writeAgent('static', {

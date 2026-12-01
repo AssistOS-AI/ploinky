@@ -35,6 +35,7 @@ const { readProd } = await import('../../cli/utils/prodMode.mjs');
 const { getProfileEnvVars } = await import('../../cli/utils/runtime/profileService.js');
 const { buildRouterEnv, collectProdGateRoutes, commitProdCapture } = await import('../../cli/commands/workspaceUtil.js');
 const agentsSvc = await import('../../cli/utils/agents.js');
+const { sealEdgeSelector } = await import('../../cli/sandbox/edgeSelectorRecord.mjs');
 
 const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ploinky-prod-gates-repos-')));
 test.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
@@ -73,6 +74,29 @@ const captureFile = path.join(workspace, '.ploinky', 'data', 'mcp-prod-gates.jso
 function reset() {
     fs.rmSync(path.join(workspace, '.ploinky'), { recursive: true, force: true });
 }
+
+test('first non-production capture follows only its exact sealed selector and survives interrupted finalization', () => {
+    reset();
+    const capture = { schema: 1, prod: false, routes: {}, workspaceProfile: 'qa' };
+    const selector = sealEdgeSelector({ schemaVersion: 1, state: 'active', generation: `sha256:${'a'.repeat(64)}`, activationId: 'first' });
+    const selectorFile = path.join(path.dirname(captureFile), 'edge-routing', 'active.json');
+    const pendingFile = `${captureFile}.pending`;
+    fs.mkdirSync(path.dirname(selectorFile), { recursive: true });
+    fs.writeFileSync(pendingFile, 'predecessor bytes');
+    const rollback = gates.stageProdGates(capture, { file: captureFile, selector });
+    assert.equal(gates.readCapturedProdGates({ file: captureFile }).unavailable, true);
+    rollback.rollback();
+    assert.equal(fs.readFileSync(pendingFile, 'utf8'), 'predecessor bytes');
+    const committed = gates.stageProdGates(capture, { file: captureFile, selector });
+    fs.writeFileSync(selectorFile, JSON.stringify(selector));
+    assert.equal(gates.readCapturedProdGates({ file: captureFile }).workspaceProfile, 'qa');
+    fs.writeFileSync(selectorFile, JSON.stringify(sealEdgeSelector({ ...selector, activationId: 'other' })));
+    assert.equal(gates.readCapturedProdGates({ file: captureFile }).unavailable, true);
+    fs.writeFileSync(selectorFile, JSON.stringify(selector));
+    committed.finalize();
+    assert.equal(fs.existsSync(pendingFile), false);
+    assert.equal(gates.readCapturedProdGates({ file: captureFile }).prod, false);
+});
 
 test('the dry capture lists exactly the prod-disabled tools per route, without writing', () => {
     reset();

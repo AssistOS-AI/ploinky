@@ -2244,20 +2244,17 @@ export function createBoxSupervisor({
         try {
             current = updateStore(identity).read('update-recovery', identity.instance);
         } catch (error) {
-            stderr?.write?.(`[ploinky] Warning: the settled activation recovery record could not be read: ${error.message}\n`);
-            return;
+            throw new Error(`The committed graph is running, but the settled activation recovery record could not be read: ${error.message}`);
         }
         if (!isActivationBarrier(current, identity) || current.operationId !== settled.operationId) {
-            stderr?.write?.('[ploinky] Warning: the activation recovery record changed during the settle restart; it was kept\n');
-            return;
+            throw new Error('The committed graph is running, but the activation recovery record changed during the settle restart; it was kept');
         }
         // The in-Box commit removes the settled marker. The record names only
         // this barrier, so any marker still present is stale: the settled one
         // (its removal failed) or a writer marker of a converted settle.
         // Remove it through the Box by its own operation id.
         const marker = readActivationBarrierMarker({ workspaceRoot: identity.workspaceRoot });
-        const kept = (what) => stderr?.write?.(`[ploinky] Warning: ${what}; the activation recovery record was kept; run \`ploinky stop\` `
-            + 'to clear both\n');
+        const kept = (what) => { throw new Error(`${what}; the committed graph is running and the activation recovery record was kept; run \`ploinky stop\` to clear both`); };
         if (marker.state === 'malformed') {
             kept('an unreadable in-Box activation guard remains');
             return;
@@ -2274,8 +2271,7 @@ export function createBoxSupervisor({
         try {
             updateStore(identity).remove('update-recovery', identity.instance);
         } catch (error) {
-            stderr?.write?.(`[ploinky] Warning: the settled activation recovery record could not be removed: ${error.message}\n`);
-            return;
+            throw new Error(`The committed graph is running, but the settled activation recovery record could not be removed: ${error.message}`);
         }
         stdout?.write?.(`[ploinky] Activation recovery settled: the earlier ${settled.operation} (${shortId(settled.operationId)}) `
             + 'was superseded by this restart.\n');

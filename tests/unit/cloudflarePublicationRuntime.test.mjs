@@ -944,6 +944,41 @@ test('publication runtime retries a failed selected activation without changing 
     await runtime.stop();
 });
 
+test('repeated retry lease faults are audited once and retries continue to recovery', async (t) => {
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'ploinky-publication-retry-audit-'));
+    t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+    let selected = null;
+    let acquisitions = 0;
+    let reconciliations = 0;
+    const audits = [];
+    let recovered;
+    const done = new Promise((resolve) => { recovered = resolve; });
+    const runtime = startCloudflarePublicationRuntime({
+        workspaceRoot: workspace, statusFile: path.join(workspace, 'status.json'), pollIntervalMs: 60_000,
+        retryInitialDelayMs: 1, retryMaximumDelayMs: 2,
+        loadActive: () => { if (!selected) throw Object.assign(new Error('inactive'), { code: 'EDGE_GENERATION_INACTIVE' }); return selected; },
+        createWorkspaceLease: ({ operation }) => {
+            acquisitions += 1;
+            if (acquisitions > 1 && acquisitions < 5) throw Object.assign(new Error('fixture lease fault'), { code: 'LEASE_FAULT' });
+            return { token: `lease-${acquisitions}`, operation };
+        },
+        releaseWorkspaceLease: () => true,
+        routeCoordinatorFactory: () => ({ inactivate() {}, commit() {} }),
+        controllerFactory: () => ({
+            reconcile: async () => { if (++reconciliations === 1) throw new Error('retry'); recovered(); },
+            getStatus: () => ({ state: 'fixture' }), stop: async () => {},
+        }),
+        probeHostname: async () => ({ ok: true }), audit: (event, entry) => audits.push({ event, entry }),
+    });
+    selected = { selector: { generation: GENERATION, activationId: 'retry-audit', publicationState: 'ready' },
+        generation: { desired: { cloudflare: { tunnelId: 'fixture' }, hosts: {} } } };
+    await runtime.scan();
+    await Promise.race([done, new Promise((_, reject) => setTimeout(() => reject(new Error('retry stalled')), 1_000))]);
+    assert.equal(acquisitions, 5);
+    assert.equal(audits.filter(({ event }) => event === 'cloudflare-workspace-lease-error').length, 1);
+    await runtime.stop();
+});
+
 test('publication runtime follows connector error commits across bounded retry activations', async (t) => {
     const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'ploinky-publication-runtime-error-retry-'));
     t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));

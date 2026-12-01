@@ -35,6 +35,7 @@ import { resolveAgentRepositoryPath } from './agentRepositorySource.mjs';
 import { getActiveProfile, resolveManifestRuntimeProfile } from './runtime/profileService.js';
 import { followWorkspaceProfile, isEnvironmentProfile } from './runtime/profileFollow.mjs';
 import { capturedProdIfCaptured, dryCaptureProdGates, mergeEnabledRouteGates, readCapturedProdGates, stageProdGates } from './runtime/mcpProdGates.mjs';
+import { currentRuntimePolicyEnvironment, runWithRuntimePolicyEnvironment } from './runtime/runtimePolicyContext.mjs';
 import { resolveRouterEndpoint } from '../sandbox/routerPort.js';
 import { resolveAgentExecutionMode, resolveAgentReadinessProtocol, resolveManifestReadinessWaitOptions } from './runtime/startupReadiness.js';
 import { normalizeProbeConfig, runContainerScriptReadiness } from '../sandbox/docker/healthProbes.js';
@@ -1046,8 +1047,8 @@ export async function withMpsEnablePreparation(request, stage, {
 //    refuses: profiles are single-select, so an agent never runs another
 //    environment's profile than the workspace. A role name stays allowed.
 export function assertEnableProfileRules({ agentName, mode, repoNameParam, authOptions = {} }, {
-    workspaceProfile = getActiveProfile(),
-    prod = capturedProdIfCaptured(),
+    workspaceProfile = currentRuntimePolicyEnvironment()?.workspaceProfile || getActiveProfile(),
+    prod = currentRuntimePolicyEnvironment()?.prod ?? capturedProdIfCaptured(),
 } = {}) {
     let manifestPath;
     let agentRef;
@@ -1119,6 +1120,13 @@ export async function enableAgent(agentName, mode, repoNameParam, aliasParam, au
     // operation, before any runtime lock. The GPU peers are coordinated (under
     // the network lifecycle lock) only after the lease is held.
     return withHeldOrAcquiredWorkspaceMutationLease({ operation: 'agent-enable' }, async () => {
+    const applied = readCapturedProdGates();
+    if (applied.unavailable && applied.reason !== 'absent') {
+        throw Object.assign(new Error('Captured production policy is unavailable'), { code: 'PLOINKY_PROD_POLICY_UNAVAILABLE' });
+    }
+    const environment = { prod: applied.unavailable ? false : applied.prod,
+        workspaceProfile: applied.unavailable ? getActiveProfile() : (applied.workspaceProfile || getActiveProfile()) };
+    return runWithRuntimePolicyEnvironment(environment, async () => {
     const request = { agentName, mode, repoNameParam, aliasParam, authModeParam, authOptions };
     assertEnableProfileRules(request);
     captureEnableRouteGates(request);
@@ -1217,8 +1225,8 @@ export async function enableAgent(agentName, mode, repoNameParam, aliasParam, au
             const capture = captureEnableRouteGates(request);
             let stagedPolicy;
             const policyOptions = capture ? {
-                beforeSelectorCommit() {
-                    stagedPolicy = stageProdGates(capture);
+                beforeSelectorCommit({ selector }) {
+                    stagedPolicy = stageProdGates(capture, { selector });
                     return () => stagedPolicy.rollback();
                 },
                 afterSelectorCommit() {
@@ -1291,6 +1299,7 @@ export async function enableAgent(agentName, mode, repoNameParam, aliasParam, au
             error,
         );
     }
+    });
     });
     });
 }

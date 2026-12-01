@@ -13,7 +13,7 @@ import {
     readActivationRequest,
 } from '../../cli/sandbox/activationRecords.mjs';
 import { applyEdgeRoutingGeneration, loadActiveEdgeRoutingGeneration } from '../../cli/sandbox/edgeGeneration.js';
-import { stageProdGates, writeProdGates } from '../../cli/utils/runtime/mcpProdGates.mjs';
+import { readCapturedProdGates, stageProdGates, writeProdGates } from '../../cli/utils/runtime/mcpProdGates.mjs';
 
 // Q30 AC2: the in-Box crash windows of a start's selector commit (W0-W3) and
 // the marker removal rules on commit.
@@ -80,13 +80,13 @@ function admit(fixture, purpose, settlesOperationId = null) {
     return readActivationRequest({ [ACTIVATION_CONTEXT_ENV]: JSON.stringify(context) });
 }
 
-function commit(fixture, { request, testHooks = {}, afterCommit = null }) {
+function commit(fixture, { request, testHooks = {}, afterCommit = null, capture = CAPTURE }) {
     let activated = false;
     const hooks = activationCommitHooks({
-        prodCapture: CAPTURE,
+        prodCapture: capture,
         activationRequest: request,
         workspaceRoot: fixture.workspace,
-        stageProdGates: (capture) => stageProdGates(capture, { file: fixture.policyFile }),
+        stageProdGates: (policy, options) => stageProdGates(policy, { ...options, file: fixture.policyFile }),
         onActivated() { activated = true; },
         log() {},
     });
@@ -106,6 +106,19 @@ function commit(fixture, { request, testHooks = {}, afterCommit = null }) {
     }
     return { result, error, activated: () => activated };
 }
+
+test('W2: a first non-production capture remains readable after selector publication is interrupted', (t) => {
+    const fixture = createFixture(t);
+    fs.unlinkSync(fixture.policyFile);
+    const capture = { schema: 1, prod: false, routes: {}, workspaceProfile: 'qa' };
+    const { error } = commit(fixture, {
+        request: admit(fixture, 'activate'), capture,
+        testHooks: { afterSelectorRename() { throw new Error('interrupted'); } },
+    });
+    assert.ok(error);
+    assert.equal(fs.existsSync(fixture.policyFile), false);
+    assert.equal(readCapturedProdGates({ file: fixture.policyFile }).workspaceProfile, 'qa');
+});
 
 const intentFile = (fixture) => activationRecordPath(fixture.workspace, OWN, 'intent');
 const receiptFile = (fixture) => activationRecordPath(fixture.workspace, OWN, 'receipt');

@@ -524,7 +524,7 @@ export function activationCommitHooks({
     };
     return {
         beforeSelectorCommit({ selector, predecessorSelector } = {}) {
-            staged = prodCapture ? stageProdGates(prodCapture) : null;
+            staged = prodCapture ? stageProdGates(prodCapture, { selector }) : null;
             if (records) {
                 try {
                     intent = writeActivationIntent({

@@ -1072,10 +1072,9 @@ test('a settle restart reports the barrier settled only when it removed it', asy
         fixture.store.write('update-recovery', fixture.identity.instance, other);
         return inBoxPublishes({ status: 0 })(context);
     };
-    await fixture.supervisor.runRestartTransaction(['restart']);
+    await assert.rejects(fixture.supervisor.runRestartTransaction(['restart']), /committed graph is running.*record changed/);
     assert.doesNotMatch(fixture.stdout.value(), /Activation recovery settled/);
     assert.deepEqual(barrierOf(fixture), other, 'a record that changed meanwhile is kept');
-    assert.match(fixture.stderr.value(), /Warning: the activation recovery record changed during the settle restart; it was kept/);
 });
 
 test('after a successful settle the host removes a marker the in-Box commit left behind', async (t) => {
@@ -1181,9 +1180,8 @@ test('D1: a settle removes a leftover marker of another operation, or keeps its 
         const held = structuredClone(barrierOf(fixture));
         prepare(fixture);
         fixture.state.inBox = inBoxPublishes({ status: 0 });
-        await fixture.supervisor.runRestartTransaction(['restart']);
+        await assert.rejects(fixture.supervisor.runRestartTransaction(['restart']), /committed graph is running.*activation recovery record was kept/, label);
         assert.deepEqual(barrierOf(fixture), held, `${label}: the record is kept while the marker remains`);
-        assert.match(fixture.stderr.value(), /the activation recovery record was kept; run `ploinky stop`/, label);
         assert.doesNotMatch(fixture.stdout.value(), /Activation recovery settled/, label);
         fixture.state.discoveredRunning = true;
         fixture.state.boxStatus = 'exited';

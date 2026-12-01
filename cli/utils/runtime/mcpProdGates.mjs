@@ -16,6 +16,7 @@ import path from 'node:path';
 
 import { CONTROLLER_STATE_DIR } from '../config.js';
 import { readProd } from '../prodMode.mjs';
+import { parseSealedEdgeSelector, sameSelectorIdentity, validateSealedEdgeSelector } from '../../sandbox/edgeSelectorRecord.mjs';
 
 export const PROD_DISABLED_TAG = 'prod-disabled';
 export const PROD_GATES_DIRTY_CODE = 'PLOINKY_PROD_GATES_DIRTY';
@@ -74,7 +75,26 @@ export function readCapturedProdGates({ file = PROD_GATES_FILE } = {}) {
         stat = fs.statSync(file);
     } catch (error) {
         cache.delete(file);
-        return unavailable(error?.code === 'ENOENT' ? 'absent' : 'unreadable');
+        if (error?.code !== 'ENOENT') return unavailable('unreadable');
+        // A pending first capture is usable only after its exact sealed selector
+        // is live. Re-read both records every time; neither is cache authority.
+        try {
+            const pendingStat = fs.lstatSync(`${file}.pending`);
+            if (!pendingStat.isFile() || pendingStat.size > MAX_CAPTURE_BYTES) return unavailable('corrupt');
+            const pending = JSON.parse(fs.readFileSync(`${file}.pending`, 'utf8'));
+            const selectorFile = path.join(path.dirname(file), 'edge-routing', 'active.json');
+            const selectorStat = fs.lstatSync(selectorFile);
+            if (!selectorStat.isFile() || selectorStat.size > MAX_CAPTURE_BYTES) return unavailable('corrupt');
+            const selector = parseSealedEdgeSelector(fs.readFileSync(selectorFile, 'utf8'));
+            const capture = parseProdGates(JSON.stringify(pending.capture));
+            if (!pending || Object.keys(pending).sort().join(',') !== 'capture,selector'
+                || !selector || !validateSealedEdgeSelector(pending.selector)
+                || !sameSelectorIdentity(selector, pending.selector)
+                || selector.state !== 'active' || capture.unavailable || capture.prod) return unavailable('corrupt');
+            return capture;
+        } catch (pendingError) {
+            return unavailable(pendingError?.code === 'ENOENT' && !fs.existsSync(`${file}.pending`) ? 'absent' : 'corrupt');
+        }
     }
     if (!stat.isFile() || stat.size > MAX_CAPTURE_BYTES) {
         cache.delete(file);
@@ -129,16 +149,19 @@ function normalizeTag(tag) {
 // Reading HEAD through ls-tree also distinguishes a service without an MCP
 // config from a tracked config that was deleted from the working tree.
 function runGit(directory, args) {
-    const env = { ...process.env, GIT_NO_REPLACE_OBJECTS: '1' };
+    const env = { ...process.env, GIT_NO_REPLACE_OBJECTS: '1', LC_ALL: 'C' };
     for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_COMMON_DIR']) delete env[name];
     try {
         return execFileSync('git', ['-C', directory, '-c', 'core.fsmonitor=false', ...args], {
             env,
-            stdio: ['ignore', 'pipe', 'ignore'],
+            stdio: ['ignore', 'pipe', 'pipe'],
             timeout: 30_000,
             maxBuffer: MAX_CAPTURE_BYTES,
         });
-    } catch {
+    } catch (error) {
+        if (String(error?.stderr || '').includes('detected dubious ownership')) {
+            throw new Error('git refused repository ownership; verify the checkout owner and Git trust for this runtime user');
+        }
         return null;
     }
 }
@@ -227,7 +250,7 @@ export function dryCaptureProdGates({ prod = readProd(), routes, workspaceProfil
 // except an absent one under a PROD capture: lease-less readers (the Router,
 // Marketplace) must see PROD before the new selector does, so the capture
 // itself is staged and its rollback removes it again.
-export function stageProdGates(capture, { file = PROD_GATES_FILE } = {}) {
+export function stageProdGates(capture, { file = PROD_GATES_FILE, selector = null } = {}) {
     let previousBytes;
     try { previousBytes = fs.readFileSync(file); } catch (error) {
         if (error.code !== 'ENOENT') throw error;
@@ -235,6 +258,9 @@ export function stageProdGates(capture, { file = PROD_GATES_FILE } = {}) {
     }
     const previous = previousBytes === null ? unavailable('absent') : parseProdGates(previousBytes.toString('utf8'));
     let staged = false;
+    const pendingFile = `${file}.pending`;
+    let previousPending = null;
+    let pendingStaged = false;
     if (!previous.unavailable) {
         const routes = {};
         for (const key of new Set([...Object.keys(previous.routes), ...Object.keys(capture.routes)])) {
@@ -251,11 +277,26 @@ export function stageProdGates(capture, { file = PROD_GATES_FILE } = {}) {
     } else if (previousBytes === null && capture?.prod === true) {
         writeProdGates(capture, { file });
         staged = true;
+    } else if (previousBytes === null && capture?.prod === false && selector) {
+        if (!validateSealedEdgeSelector(selector) || selector.state !== 'active') throw new Error('Pending production policy requires the intended sealed active selector');
+        try { previousPending = fs.readFileSync(pendingFile); } catch (error) {
+            if (error.code !== 'ENOENT') throw error;
+        }
+        writeAtomicBytes(pendingFile, `${JSON.stringify({ selector, capture })}\n`);
+        pendingStaged = true;
+        staged = true;
     }
     return {
         staged,
         rollback() {
             if (!staged) return;
+            if (pendingStaged) {
+                if (previousPending === null) {
+                    fs.rmSync(pendingFile, { force: true });
+                    fsyncDirectory(path.dirname(pendingFile));
+                } else writeAtomicBytes(pendingFile, previousPending);
+                return;
+            }
             if (previousBytes === null) {
                 fs.rmSync(file, { force: true });
                 fsyncDirectory(path.dirname(file));
@@ -266,7 +307,13 @@ export function stageProdGates(capture, { file = PROD_GATES_FILE } = {}) {
             fs.renameSync(temporary, file);
             fsyncDirectory(path.dirname(file));
         },
-        finalize() { writeProdGates(capture, { file }); },
+        finalize() {
+            writeProdGates(capture, { file });
+            if (pendingStaged) {
+                fs.rmSync(pendingFile, { force: true });
+                fsyncDirectory(path.dirname(pendingFile));
+            }
+        },
     };
 }
 
@@ -294,6 +341,14 @@ function writeDurable(file, bytes) {
     } finally {
         fs.closeSync(fd);
     }
+}
+
+function writeAtomicBytes(file, bytes) {
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    const temporary = `${file}.${process.pid}.${Date.now()}.tmp`;
+    writeDurable(temporary, bytes);
+    fs.renameSync(temporary, file);
+    fsyncDirectory(path.dirname(file));
 }
 
 // Atomic, durable write into controller-only state. An identical file is left

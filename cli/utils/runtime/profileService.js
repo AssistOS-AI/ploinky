@@ -278,7 +278,7 @@ export function resolveManifestRuntimeProfile(manifest, {
     agentName = 'agent',
     profileName,
     persistedProfileName,
-    fallbackProfileName = getActiveProfile(),
+    fallbackProfileName = currentRuntimePolicyEnvironment()?.workspaceProfile || getActiveProfile(),
     path: manifestPath = `manifest(${agentName})`,
 } = {}) {
     const optionProfileName = String(profileName || '').trim().toLowerCase();
