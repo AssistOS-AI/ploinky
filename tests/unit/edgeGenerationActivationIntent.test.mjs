@@ -13,7 +13,20 @@ import {
     buildActivationBarrierMarker,
     readActivationRequest,
 } from '../../cli/sandbox/activationRecords.mjs';
-import { applyEdgeRoutingGeneration, inactivateEdgeRoutingGeneration, loadActiveEdgeRoutingGeneration } from '../../cli/sandbox/edgeGeneration.js';
+import {
+    applyEdgeRoutingGeneration,
+    commitAdditiveEdgeRoutingGeneration,
+    inactivateEdgeRoutingGeneration,
+    loadActiveEdgeRoutingGeneration,
+    prepareAdditiveEdgeRoutingGeneration,
+    withEdgeGenerationApplyLock,
+} from '../../cli/sandbox/edgeGeneration.js';
+import {
+    ACTIVATION_LINEAGE_FILENAME,
+    matchesActivationLineage,
+    parseSealedActivationLineage,
+    selectorIdentity,
+} from '../../cli/sandbox/edgeSelectorRecord.mjs';
 import { readCapturedProdGates, stageProdGates, writeProdGates } from '../../cli/utils/runtime/mcpProdGates.mjs';
 
 // Q30 AC2: the in-Box crash windows of a start's selector commit (W0-W3) and
@@ -327,4 +340,198 @@ test('without a request or a capture the hooks only mark the workspace activated
     applyEdgeRoutingGeneration({ workspaceRoot: fixture.workspace, ...hooks });
     assert.equal(activated, true);
     assert.equal(fs.existsSync(path.join(fixture.workspace, '.ploinky', 'data', 'edge-routing', 'activations')), false);
+});
+
+const lineageFile = (fixture) => path.join(fixture.workspace, '.ploinky', 'data', 'edge-routing', ACTIVATION_LINEAGE_FILENAME);
+const readLineage = (fixture) => parseSealedActivationLineage(fs.readFileSync(lineageFile(fixture), 'utf8'));
+
+function addSecondAgent(fixture, name = 'beta', port = 43102) {
+    const ploinkyDir = path.join(fixture.workspace, '.ploinky');
+    const agentDir = path.join(ploinkyDir, 'repos', 'fixtures', name);
+    fs.mkdirSync(agentDir, { recursive: true });
+    fs.writeFileSync(path.join(agentDir, 'manifest.json'), '{}');
+    const routing = readJson(path.join(ploinkyDir, 'routing.json'));
+    const agents = readJson(path.join(ploinkyDir, 'agents.json'));
+    routing.routes[name] = { repo: 'fixtures', agent: name, container: `${name}-container`, hostPath: agentDir, hostPort: port };
+    agents[`${name}-container`] = {
+        type: 'agent', repoName: 'fixtures', agentName: name, instanceId: `${name}-instance`,
+        enableGeneration: `${name}-enable-generation`, auth: { mode: 'sso' },
+    };
+    return { routing, agents };
+}
+
+test('sealed activation lineage survives Cloudflare convergence and no-wait additive commits in either order', (t) => {
+    const fixture = createFixture(t);
+    fs.writeFileSync(path.join(fixture.workspace, '.ploinky', 'data', 'edge-routing', 'desired.json'), JSON.stringify({
+        hosts: {
+            'app.synthetic.test': {
+                agent: 'fixtures/alpha',
+                routerSurfaces: ['agent-mcp', 'browser-auth'],
+            },
+        },
+        cloudflare: {
+            accountId: 'fixture-account',
+            zoneId: 'fixture-zone',
+            tunnelName: 'fixture-tunnel',
+            apiTokenSecret: 'publication/fixture-api',
+            deleteTunnelOnTeardown: true,
+        },
+    }, null, 2));
+    const { result, error } = commit(fixture, { request: admit(fixture, 'activate') });
+    assert.ifError(error);
+    assert.equal(result.selector.publicationState, 'reconciling');
+    const rootSelector = selectorIdentity(result.selector);
+    const gen1 = result.selector.generation;
+    const initialLineage = readLineage(fixture);
+    assert.ok(initialLineage);
+    assert.equal(matchesActivationLineage(initialLineage, { operationId: OWN, rootSelector, currentSelector: result.selector }), true);
+    assert.equal(initialLineage.activeGeneration, gen1);
+
+    // Ordering A: Cloudflare reconciling inactivation -> publication-reconciling -> publication-ready -> no-wait additive commit
+    const inact = inactivateEdgeRoutingGeneration('selected-edge-generation', {
+        workspaceRoot: fixture.workspace,
+        preserveActivationLineage: true,
+        lineageExpectedGeneration: gen1,
+    });
+    assert.equal(inact.state, 'inactive');
+    const inactLineage = readLineage(fixture);
+    assert.equal(matchesActivationLineage(inactLineage, { operationId: OWN, rootSelector, currentSelector: inact }), true);
+    assert.equal(inactLineage.activeGeneration, gen1);
+
+    const pubReconciling = applyEdgeRoutingGeneration({
+        workspaceRoot: fixture.workspace,
+        reason: 'publication-reconciling',
+        publicationState: 'reconciling',
+        expectedGeneration: gen1,
+        preserveActivationLineage: true,
+    });
+    assert.equal(matchesActivationLineage(readLineage(fixture), {
+        operationId: OWN, rootSelector, currentSelector: pubReconciling.selector,
+    }), true);
+
+    const pubReady = applyEdgeRoutingGeneration({
+        workspaceRoot: fixture.workspace,
+        reason: 'publication-ready',
+        publicationState: 'ready',
+        expectedGeneration: gen1,
+        preserveActivationLineage: true,
+    });
+    assert.equal(matchesActivationLineage(readLineage(fixture), {
+        operationId: OWN, rootSelector, currentSelector: pubReady.selector,
+    }), true);
+
+    const { routing: routing2, agents: agents2 } = addSecondAgent(fixture, 'beta', 43102);
+    const noWaitCommitted = withEdgeGenerationApplyLock((applyLockCapability) => {
+        const prepared = prepareAdditiveEdgeRoutingGeneration({
+            workspaceRoot: fixture.workspace,
+            agents: agents2,
+            routing: routing2,
+            reason: 'no-wait-runtime-ready:beta',
+            expectedActiveGeneration: gen1,
+            applyLockCapability,
+        });
+        return commitAdditiveEdgeRoutingGeneration(prepared.preparationLease, {
+            workspaceRoot: fixture.workspace,
+            agents: agents2,
+            routing: routing2,
+            applyLockCapability,
+            preserveActivationLineage: true,
+            additiveLineage: true,
+        });
+    }, { workspaceRoot: fixture.workspace });
+    const gen2 = noWaitCommitted.selector.generation;
+    assert.notEqual(gen2, gen1);
+    const afterNoWaitLineage = readLineage(fixture);
+    assert.equal(matchesActivationLineage(afterNoWaitLineage, {
+        operationId: OWN, rootSelector, currentSelector: noWaitCommitted.selector,
+    }), true);
+    assert.equal(afterNoWaitLineage.activeGeneration, gen2);
+
+    // Ordering B: Cloudflare reconciles the new generation G2 after no-wait advanced it
+    const pubG2 = applyEdgeRoutingGeneration({
+        workspaceRoot: fixture.workspace,
+        reason: 'publication-ready',
+        publicationState: 'ready',
+        expectedGeneration: gen2,
+        preserveActivationLineage: true,
+    });
+    assert.equal(matchesActivationLineage(readLineage(fixture), {
+        operationId: OWN, rootSelector, currentSelector: pubG2.selector,
+    }), true);
+});
+
+test('foreign stop, ordinary apply, non-no-wait additive commit, restore, and tampering all break activation lineage', (t) => {
+    // 1. Stop breaks lineage and subsequent publication preserve cannot resurrect it.
+    {
+        const fixture = createFixture(t);
+        const { result } = commit(fixture, { request: admit(fixture, 'activate') });
+        const gen1 = result.selector.generation;
+        inactivateEdgeRoutingGeneration('cli-workspace-stop', { workspaceRoot: fixture.workspace });
+        assert.equal(readLineage(fixture).rootOperationId, null);
+        applyEdgeRoutingGeneration({
+            workspaceRoot: fixture.workspace,
+            reason: 'publication-ready',
+            publicationState: 'ready',
+            expectedGeneration: gen1,
+            preserveActivationLineage: true,
+        });
+        assert.equal(readLineage(fixture).rootOperationId, null);
+    }
+
+    // 2. Non-no-wait additive commit breaks lineage even if preserve flags are passed.
+    {
+        const fixture = createFixture(t);
+        const { result } = commit(fixture, { request: admit(fixture, 'activate') });
+        const { routing, agents } = addSecondAgent(fixture, 'gamma', 43103);
+        withEdgeGenerationApplyLock((applyLockCapability) => {
+            const prepared = prepareAdditiveEdgeRoutingGeneration({
+                workspaceRoot: fixture.workspace,
+                agents,
+                routing,
+                reason: 'agent-enable-prelaunch',
+                expectedActiveGeneration: result.selector.generation,
+                applyLockCapability,
+            });
+            commitAdditiveEdgeRoutingGeneration(prepared.preparationLease, {
+                workspaceRoot: fixture.workspace,
+                agents,
+                routing,
+                applyLockCapability,
+                preserveActivationLineage: true,
+                additiveLineage: true,
+            });
+        }, { workspaceRoot: fixture.workspace });
+        assert.equal(readLineage(fixture).rootOperationId, null);
+    }
+
+    // 3. Ordinary apply without activationOperationId breaks lineage.
+    {
+        const fixture = createFixture(t);
+        commit(fixture, { request: admit(fixture, 'activate') });
+        assert.equal(readLineage(fixture).rootOperationId, OWN);
+        applyEdgeRoutingGeneration({ workspaceRoot: fixture.workspace, reason: 'policy-write' });
+        assert.equal(readLineage(fixture).rootOperationId, null);
+    }
+
+    // 4. Tampered active-lineage.json cannot be preserved across publication commit.
+    {
+        const fixture = createFixture(t);
+        const { result } = commit(fixture, { request: admit(fixture, 'activate') });
+        fs.writeFileSync(lineageFile(fixture), '{"tampered":true}', { mode: 0o600 });
+        applyEdgeRoutingGeneration({
+            workspaceRoot: fixture.workspace,
+            reason: 'publication-ready',
+            publicationState: 'ready',
+            expectedGeneration: result.selector.generation,
+            preserveActivationLineage: true,
+        });
+        assert.equal(readLineage(fixture).rootOperationId, null);
+    }
+
+    // 5. Restore purpose writes an unrooted lineage.
+    {
+        const fixture = createFixture(t);
+        commit(fixture, { request: admit(fixture, 'restore') });
+        assert.equal(readLineage(fixture).rootOperationId, null);
+    }
 });

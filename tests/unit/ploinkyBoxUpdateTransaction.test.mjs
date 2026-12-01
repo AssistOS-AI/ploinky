@@ -553,6 +553,7 @@ test('a reporting failure after a settled restart never stops or restores the gr
         commitAgentLibSelection() {},
         readAgentLibActive: () => null,
         restoreAgentLibActive() { events.push('restore-active'); },
+        profilePreflight: async () => {},
     });
     const result = await supervisor.runRestartTransaction(['restart']);
     assert.equal(result.action, 'reused');

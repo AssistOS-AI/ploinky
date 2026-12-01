@@ -7,7 +7,12 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { buildActivationBarrierMarker, writeActivationIntent, writeActivationReceipt } from '../../cli/sandbox/activationRecords.mjs';
-import { sealEdgeSelector, selectorIdentity } from '../../cli/sandbox/edgeSelectorRecord.mjs';
+import {
+    ACTIVATION_LINEAGE_FILENAME,
+    sealActivationLineage,
+    sealEdgeSelector,
+    selectorIdentity,
+} from '../../cli/sandbox/edgeSelectorRecord.mjs';
 import { classifyFailedActivation, postStopSelectorBound, readActivationEvidence } from '../../ploinky-box/activationRecovery.mjs';
 import { isReadOnlyGeneric } from '../../ploinky-box/command/route.mjs';
 import { writeGraphSkillScope } from '../../ploinky-box/graphSkillScope.mjs';
@@ -405,9 +410,19 @@ function liveSelectorFile(workspace) {
     return path.join(workspace, '.ploinky', 'data', 'edge-routing', 'active.json');
 }
 
+function liveLineageFile(workspace) {
+    return path.join(workspace, '.ploinky', 'data', 'edge-routing', ACTIVATION_LINEAGE_FILENAME);
+}
+
 function writeLive(workspace, selector) {
     fs.writeFileSync(liveSelectorFile(workspace), JSON.stringify(selector, null, 2), { mode: 0o600 });
     return selector;
+}
+
+function writeLineage(workspace, body) {
+    const sealed = sealActivationLineage({ schemaVersion: 1, ...body });
+    fs.writeFileSync(liveLineageFile(workspace), JSON.stringify(sealed, null, 2), { mode: 0o600 });
+    return sealed;
 }
 
 function readLive(workspace) {
@@ -419,7 +434,7 @@ function requestOf(context) {
 }
 
 // The in-Box start/restart: inactivate, write the intent, rename, then end.
-function inBoxPublishes({ status = 0, receipt = 'committed', quiescence = 'confirmed' } = {}) {
+function inBoxPublishes({ status = 0, receipt = 'committed', quiescence = 'confirmed', lineage = 'root', afterPublish = null } = {}) {
     return ({ options, workspace }) => {
         const predecessor = writeLive(workspace, inactive({ generation: GEN_OLD, previousGeneration: GEN_OLD }));
         const intended = active(GEN_NEW);
@@ -427,9 +442,25 @@ function inBoxPublishes({ status = 0, receipt = 'committed', quiescence = 'confi
             workspaceRoot: workspace, request: requestOf(options.activationContext), intended, predecessor, policyStaged: false,
         });
         writeLive(workspace, intended);
+        if (lineage === 'root') {
+            writeLineage(workspace, {
+                rootOperationId: options.activationContext.operationId,
+                rootSelector: selectorIdentity(intended),
+                activeGeneration: intended.generation,
+                currentSelector: selectorIdentity(intended),
+            });
+        } else if (lineage === 'unrooted') {
+            writeLineage(workspace, {
+                rootOperationId: null,
+                rootSelector: null,
+                activeGeneration: null,
+                currentSelector: selectorIdentity(intended),
+            });
+        }
         if (receipt) {
             writeActivationReceipt({ workspaceRoot: workspace, operationId: options.activationContext.operationId, intentDigest: intent.digest, outcome: receipt });
         }
+        afterPublish?.({ options, workspace, intended, predecessor });
         return exitRun(status, { quiescence });
     };
 }
@@ -1232,6 +1263,7 @@ test('guarded maintenance start binds workspace, image, captured argv and select
     const result = await f.supervisor.runStartTransaction(null, { maintenance: binding });
     assert.deepEqual(result.admittedSelector, selectorIdentity(readLive(f.workspace)));
     assert.equal(result.admittedSelector.state, 'active');
+    assert.match(result.admittedOperationId, /^[0-9a-f]{32}$/);
     assert.deepEqual(coreCalls(f.events).at(-1)[1], binding.coreArgv);
 });
 
@@ -1244,4 +1276,123 @@ test('guarded maintenance never rolls back a published graph with missing admiss
     await assert.rejects(f.supervisor.runStartTransaction(null, { maintenance: binding }), { code: CODE });
     assert.equal(stops(f.events), 0);
     assert.equal(readLive(f.workspace).state, 'active');
+});
+
+test('guarded maintenance admits Cloudflare convergence and no-wait lineage advancement without false Q30 barrier', async t => {
+    const GEN_NEXT = `sha256:${'c'.repeat(64)}`;
+    for (const [label, advance] of [
+        ['Cloudflare reconciling-inactive window', ({ options, workspace, intended }) => {
+            const reconcilingInact = writeLive(workspace, inactive({
+                generation: undefined, previousGeneration: intended.generation, reason: 'selected-edge-generation',
+            }));
+            writeLineage(workspace, {
+                rootOperationId: options.activationContext.operationId,
+                rootSelector: selectorIdentity(intended),
+                activeGeneration: intended.generation,
+                currentSelector: selectorIdentity(reconcilingInact),
+            });
+        }],
+        ['Cloudflare ready successor selector', ({ options, workspace, intended }) => {
+            const ready = writeLive(workspace, active(intended.generation));
+            writeLineage(workspace, {
+                rootOperationId: options.activationContext.operationId,
+                rootSelector: selectorIdentity(intended),
+                activeGeneration: intended.generation,
+                currentSelector: selectorIdentity(ready),
+            });
+        }],
+        ['no-wait additive generation advance', ({ options, workspace, intended }) => {
+            const nextGen = writeLive(workspace, active(GEN_NEXT));
+            writeLineage(workspace, {
+                rootOperationId: options.activationContext.operationId,
+                rootSelector: selectorIdentity(intended),
+                activeGeneration: GEN_NEXT,
+                currentSelector: selectorIdentity(nextGen),
+            });
+        }],
+    ]) {
+        const f = world(t, { discoveredRunning: true, maintenanceMode: true });
+        const prior = writeLive(f.workspace, inactive({ generation: undefined, previousGeneration: GEN_OLD, reason: 'cli-workspace-stop' }));
+        let rootSelector = null;
+        f.state.inBox = inBoxPublishes({
+            afterPublish(ctx) {
+                rootSelector = selectorIdentity(ctx.intended);
+                advance(ctx);
+            },
+        });
+        const binding = { workspaceRoot: f.workspace, containerId: BOX, imageId: `sha256:${'b'.repeat(64)}`,
+            predecessorSelector: selectorIdentity(prior), coreArgv: ['start', 'agent', '8080'] };
+        const result = await f.supervisor.runStartTransaction(null, { maintenance: binding });
+        assert.deepEqual(result.admittedSelector, rootSelector, label);
+        assert.match(result.admittedOperationId, /^[0-9a-f]{32}$/, label);
+        assert.notDeepEqual(selectorIdentity(readLive(f.workspace)), rootSelector, `${label}: live selector advanced`);
+    }
+});
+
+test('guarded maintenance refuses missing, unrooted, tampered, or foreign lineage without rolling back', async t => {
+    for (const [label, inBox] of [
+        ['missing lineage', inBoxPublishes({ lineage: 'none' })],
+        ['unrooted lineage after foreign mutation', inBoxPublishes({ lineage: 'unrooted' })],
+        ['tampered lineage file', inBoxPublishes({
+            afterPublish({ workspace }) {
+                fs.writeFileSync(liveLineageFile(workspace), '{"tampered":true}', { mode: 0o600 });
+            },
+        })],
+        ['foreign operationId in lineage', inBoxPublishes({
+            afterPublish({ workspace, intended }) {
+                writeLineage(workspace, {
+                    rootOperationId: '9'.repeat(32),
+                    rootSelector: selectorIdentity(intended),
+                    activeGeneration: intended.generation,
+                    currentSelector: selectorIdentity(intended),
+                });
+            },
+        })],
+        ['inactive selector with mismatched previousGeneration', inBoxPublishes({
+            afterPublish({ options, workspace, intended }) {
+                const foreignStop = writeLive(workspace, inactive({
+                    generation: undefined, previousGeneration: GEN_OLD, reason: 'cli-workspace-stop',
+                }));
+                writeLineage(workspace, {
+                    rootOperationId: options.activationContext.operationId,
+                    rootSelector: selectorIdentity(intended),
+                    activeGeneration: intended.generation,
+                    currentSelector: selectorIdentity(foreignStop),
+                });
+            },
+        })],
+    ]) {
+        const f = world(t, { discoveredRunning: true, maintenanceMode: true });
+        const prior = writeLive(f.workspace, inactive({ generation: undefined, previousGeneration: GEN_OLD, reason: 'cli-workspace-stop' }));
+        f.state.inBox = inBox;
+        const binding = { workspaceRoot: f.workspace, containerId: BOX, imageId: `sha256:${'b'.repeat(64)}`,
+            predecessorSelector: selectorIdentity(prior), coreArgv: ['start', 'agent', '8080'] };
+        await assert.rejects(f.supervisor.runStartTransaction(null, { maintenance: binding }), { code: CODE }, label);
+        assert.equal(stops(f.events), 0, label);
+    }
+});
+
+test('classifyFailedActivation keeps an activation as R4 when live selector advanced along its sealed lineage', () => {
+    const operationId = '4'.repeat(32);
+    const intended = active(GEN_NEW);
+    const advanced = active(`sha256:${'d'.repeat(64)}`);
+    const lineage = sealActivationLineage({
+        schemaVersion: 1,
+        rootOperationId: operationId,
+        rootSelector: selectorIdentity(intended),
+        activeGeneration: advanced.generation,
+        currentSelector: selectorIdentity(advanced),
+    });
+    const decision = classifyFailedActivation({
+        evidence: {
+            directories: { state: 'valid' },
+            live: { state: 'valid', value: advanced },
+            lineage: { state: 'valid', value: lineage },
+            intent: { state: 'valid', value: { operationId, intended: selectorIdentity(intended), predecessor: null } },
+            receipt: { state: 'absent' },
+        },
+        baseline: null,
+    });
+    assert.equal(decision.row, 'R4');
+    assert.equal(decision.verdict, 'kept-activated');
 });

@@ -280,6 +280,8 @@ export function createEdgePublicationRouteCoordinator({
                                 generation: current.selector.generation,
                                 activationId: current.selector.activationId,
                             },
+                            preserveActivationLineage: true,
+                            lineageExpectedGeneration: current.selector.generation,
                         });
                         if (inactivated) return { generation: current.selector.generation };
                         try {
@@ -307,7 +309,11 @@ export function createEdgePublicationRouteCoordinator({
                     throw publicationRuntimeError('publication retry is not the exact selected inactive generation');
                 }
             }
-            edgeOps.inactivate(String(reason || 'publication-reconcile'), { workspaceRoot });
+            edgeOps.inactivate(String(reason || 'publication-reconcile'), {
+                workspaceRoot,
+                preserveActivationLineage: true,
+                lineageExpectedGeneration: expected,
+            });
         },
 
         async inactivateForStop({
@@ -400,6 +406,7 @@ export function createEdgePublicationRouteCoordinator({
                     reason: `publication-${state}`,
                     publicationState: state,
                     expectedGeneration: expected,
+                    preserveActivationLineage: true,
                 });
                 if (result.selector.generation !== expected
                     || stablePublicationJson(result.generation.desired) !== stablePublicationJson(captured.desired)) {

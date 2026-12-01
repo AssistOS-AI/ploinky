@@ -523,6 +523,7 @@ export function activationCommitHooks({
         }
     };
     return {
+        ...(records ? { activationOperationId: activationRequest.operationId } : {}),
         beforeSelectorCommit({ selector, predecessorSelector, pendingSupersession } = {}) {
             staged = prodCapture ? stageProdGates(prodCapture, { selector, pendingSupersession }) : null;
             if (records) {

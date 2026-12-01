@@ -6,7 +6,15 @@ import { domainToASCII } from 'node:url';
 import { assertWorkspaceMutationLease } from '../utils/runtime/maintenanceLocks.js';
 import { assertNetworkLifecycleCapability } from './networkLifecycle.js';
 import { recordOwnedEdgeSelection } from './edgeSelectionMutations.mjs';
-import { parseSealedEdgeSelector } from './edgeSelectorRecord.mjs';
+import {
+    ACTIVATION_LINEAGE_FILENAME,
+    ACTIVATION_LINEAGE_SCHEMA_VERSION,
+    parseSealedActivationLineage,
+    parseSealedEdgeSelector,
+    sameSelectorIdentity,
+    sealActivationLineage,
+    selectorIdentity,
+} from './edgeSelectorRecord.mjs';
 import { createEdgeApplyCapability, hasEdgeApplyCapability, revokeEdgeApplyCapability } from './edgeApplyCapability.mjs';
 import { adoptEffectivePendingProdGates } from '../utils/runtime/mcpProdGates.mjs';
 import { isCanaryRecord, validateCanaryField, validateCanaryLinks } from './canaryRecord.mjs';
@@ -226,6 +234,7 @@ export function resolveEdgeGenerationPaths({ workspaceRoot } = {}) {
         edgeDir,
         generationsDir: path.join(edgeDir, 'generations'),
         activeSelectorFile: path.join(edgeDir, 'active.json'),
+        activeLineageFile: path.join(edgeDir, ACTIVATION_LINEAGE_FILENAME),
         applyLockFile: path.join(edgeDir, 'apply.lock'),
         preparationLeaseFile: path.join(edgeDir, 'preparation-lease.json'),
         availabilityWitnessFile: path.join(edgeDir, 'hardware-availability.witness.json'),
@@ -257,7 +266,9 @@ function readExact(file, { label = file } = {}) {
 }
 
 function hasPersistedGenerationEvidence(paths) {
-    if (fs.existsSync(paths.activeSelectorFile) || fs.existsSync(paths.topologyCurrentFile)) return true;
+    if (fs.existsSync(paths.activeSelectorFile)
+        || fs.existsSync(paths.activeLineageFile)
+        || fs.existsSync(paths.topologyCurrentFile)) return true;
     for (const directory of [paths.generationsDir, paths.topologyGenerationsDir]) {
         try {
             if (fs.readdirSync(directory).length > 0) return true;
@@ -287,6 +298,11 @@ function discardEmptyDestroyTombstone(paths, present) {
         }
     }
     fs.unlinkSync(paths.activeSelectorFile);
+    try {
+        fs.unlinkSync(paths.activeLineageFile);
+    } catch (error) {
+        if (error?.code !== 'ENOENT') throw error;
+    }
     fsyncDirectory(path.dirname(paths.activeSelectorFile));
     return true;
 }
@@ -1825,6 +1841,14 @@ function readSelector(paths) {
     }
 }
 
+function readActivationLineage(paths) {
+    try {
+        return parseSealedActivationLineage(fs.readFileSync(paths.activeLineageFile, 'utf8'));
+    } catch (_) {
+        return null;
+    }
+}
+
 function loadGenerationById(paths, generationId) {
     let document;
     try {
@@ -1932,7 +1956,7 @@ function selectorMatchesInactiveApply(paths, expected) {
         && current.selectorDigest === expected.selectorDigest;
 }
 
-function selectInactiveCandidate(paths, expected, generationId, reason) {
+function selectInactiveCandidate(paths, expected, generationId, reason, lineageOptions = {}) {
     if (!selectorMatchesInactiveApply(paths, expected)) {
         throw edgeError('edge selector changed before inactive candidate selection', 'EDGE_GENERATION_RACE');
     }
@@ -1945,7 +1969,7 @@ function selectInactiveCandidate(paths, expected, generationId, reason) {
         activationId: crypto.randomUUID(),
         changedAt: new Date().toISOString(),
     });
-    writeOwnedEdgeSelector(paths, selector);
+    writeOwnedEdgeSelector(paths, selector, lineageOptions);
     return deepFreeze(selector);
 }
 
@@ -1989,13 +2013,77 @@ export function prepareHostModeCapabilityForInactiveGeneration(owner, options = 
     return createPreparedHostModeCapability(paths, selector, generation, exact, preparationLease);
 }
 
+const ACTIVATION_OPERATION_ID_PATTERN = /^[0-9a-f]{32}$/;
+
+function computeNextActivationLineage({ paths, before, selector, options = {} }) {
+    const current = selectorIdentity(selector);
+    if (selector.state === 'active'
+        && typeof options.activationOperationId === 'string'
+        && ACTIVATION_OPERATION_ID_PATTERN.test(options.activationOperationId)) {
+        return sealActivationLineage({
+            schemaVersion: ACTIVATION_LINEAGE_SCHEMA_VERSION,
+            rootOperationId: options.activationOperationId,
+            rootSelector: current,
+            activeGeneration: selector.generation,
+            currentSelector: current,
+        });
+    }
+    if (options.preserveActivationLineage === true && before) {
+        const existing = readActivationLineage(paths);
+        if (existing && existing.rootOperationId !== null && existing.rootSelector !== null
+            && existing.activeGeneration !== null
+            && sameSelectorIdentity(existing.currentSelector, before)) {
+            if (options.lineageExpectedGeneration === existing.activeGeneration) {
+                const sameGeneration = selector.state === 'active'
+                    ? selector.generation === existing.activeGeneration
+                    : Boolean(selector.generation === existing.activeGeneration
+                        || selector.previousGeneration === existing.activeGeneration)
+                        && (!selector.generation || selector.generation === existing.activeGeneration)
+                        && (!selector.previousGeneration || selector.previousGeneration === existing.activeGeneration);
+                if (sameGeneration) {
+                    return sealActivationLineage({
+                        schemaVersion: ACTIVATION_LINEAGE_SCHEMA_VERSION,
+                        rootOperationId: existing.rootOperationId,
+                        rootSelector: existing.rootSelector,
+                        activeGeneration: existing.activeGeneration,
+                        currentSelector: current,
+                    });
+                }
+            }
+            if (options.additiveLineage === true
+                && before.state === 'active'
+                && selector.state === 'active'
+                && before.generation === existing.activeGeneration) {
+                return sealActivationLineage({
+                    schemaVersion: ACTIVATION_LINEAGE_SCHEMA_VERSION,
+                    rootOperationId: existing.rootOperationId,
+                    rootSelector: existing.rootSelector,
+                    activeGeneration: selector.generation,
+                    currentSelector: current,
+                });
+            }
+        }
+    }
+    return sealActivationLineage({
+        schemaVersion: ACTIVATION_LINEAGE_SCHEMA_VERSION,
+        rootOperationId: null,
+        rootSelector: null,
+        activeGeneration: null,
+        currentSelector: current,
+    });
+}
+
 function writeOwnedEdgeSelector(paths, selector, options = {}) {
     adoptEffectivePendingProdGates({ file: path.join(paths.ploinkyDir, 'data', 'mcp-prod-gates.json') });
     const before = readSelector(paths);
+    const nextLineage = computeNextActivationLineage({ paths, before, selector, options });
     atomicWrite(paths.activeSelectorFile, Buffer.from(JSON.stringify(selector, null, 2)), {
         mode: 0o600,
         afterRename: options.testHooks?.afterSelectorRename
             ? () => options.testHooks.afterSelectorRename({ paths, selector, before }) : undefined,
+    });
+    atomicWrite(paths.activeLineageFile, Buffer.from(JSON.stringify(nextLineage, null, 2)), {
+        mode: 0o600,
     });
     recordOwnedEdgeSelection({ selectorFile: paths.activeSelectorFile, before, after: selector });
 }
@@ -2062,7 +2150,10 @@ export function inactivateEdgeRoutingGeneration(reason = 'candidate-change', opt
             activationId: crypto.randomUUID(),
             changedAt: new Date().toISOString(),
         });
-        writeOwnedEdgeSelector(paths, selector);
+        writeOwnedEdgeSelector(paths, selector, {
+            preserveActivationLineage: options.preserveActivationLineage === true,
+            lineageExpectedGeneration: options.lineageExpectedGeneration,
+        });
         return deepFreeze(selector);
     } finally {
         release();
@@ -2976,10 +3067,21 @@ export function applyEdgeRoutingGeneration(options = {}) {
         const selectedBefore = readSelector(paths);
         const previous = selectedPreviousGeneration(paths, selectedBefore);
         const carrySource = publicationCarrySource(paths, selectedBefore, options);
+        let preserveLineageGeneration = options.preserveActivationLineage === true
+            && expectedGeneration !== null
+            && options.desiredCandidateFile === undefined
+            && !options.preparationLease
+            && options.activate !== false
+            && !options.activationOperationId
+            ? expectedGeneration
+            : null;
         transactionStarted = true;
         let inactiveSelector = inactivateEdgeRoutingGeneration(options.reason || 'coordinated-apply', {
             ...options,
             applyLockCapability,
+            activationOperationId: undefined,
+            preserveActivationLineage: Boolean(preserveLineageGeneration),
+            lineageExpectedGeneration: preserveLineageGeneration || undefined,
         });
         if (options.desiredCandidateFile !== undefined) {
             const candidateBytes = readDesiredCandidateFile(options.desiredCandidateFile);
@@ -3036,6 +3138,9 @@ export function applyEdgeRoutingGeneration(options = {}) {
             inactiveSelector,
             captured.generation,
             options.reason || 'coordinated-apply',
+            preserveLineageGeneration
+                ? { preserveActivationLineage: true, lineageExpectedGeneration: preserveLineageGeneration }
+                : {},
         );
         if (options.activate === false) {
             const topology = writeTopologyForGeneration(paths, generation, 'error', options);
@@ -3076,6 +3181,7 @@ export function applyEdgeRoutingGeneration(options = {}) {
             if (effective !== true) restartOwner = null;
         }
         if (restartOwner) {
+            preserveLineageGeneration = null;
             if (typeof options.restartCapabilityRuntime !== 'function') {
                 throw edgeError(
                     'media address configuration changed but no coordinated capability-runtime restart owner is installed',
@@ -3165,7 +3271,11 @@ export function applyEdgeRoutingGeneration(options = {}) {
         intendedSelector = selector;
         priorSelector = inactiveSelector;
         selectorWriteAttempted = true;
-        writeOwnedEdgeSelector(paths, selector, options);
+        writeOwnedEdgeSelector(paths, selector, {
+            ...options,
+            preserveActivationLineage: Boolean(preserveLineageGeneration),
+            lineageExpectedGeneration: preserveLineageGeneration || undefined,
+        });
         selectorCommitted = true;
         options.afterSelectorCommit?.({ paths, generation, topology, selector });
         return { selector: deepFreeze(selector), generation, topology, paths };
@@ -3180,6 +3290,9 @@ export function applyEdgeRoutingGeneration(options = {}) {
                 ...options,
                 applyLockCapability,
                 preserveSelectedGeneration: true,
+                activationOperationId: undefined,
+                preserveActivationLineage: false,
+                lineageExpectedGeneration: undefined,
             });
         }
         throw error;
@@ -3453,7 +3566,17 @@ export function commitAdditiveEdgeRoutingGeneration(preparationLease, options = 
         priorSelector = readSelector(paths);
         intendedSelector = selector;
         selectorWriteAttempted = true;
-        writeOwnedEdgeSelector(paths, selector, options);
+        const preserveAdditiveLineage = options.preserveActivationLineage === true
+            && options.additiveLineage === true
+            && lease.mode === 'additive'
+            && String(lease.reason || '').startsWith('no-wait-runtime-ready:');
+        writeOwnedEdgeSelector(paths, selector, {
+            ...options,
+            activationOperationId: undefined,
+            preserveActivationLineage: preserveAdditiveLineage,
+            additiveLineage: preserveAdditiveLineage,
+            lineageExpectedGeneration: undefined,
+        });
         selectorCommitted = true;
         options.afterSelectorCommit?.({ paths, generation, topology, selector });
         removePreparationLease(paths, lease);

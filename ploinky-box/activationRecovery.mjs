@@ -12,6 +12,9 @@ import {
     parseActivationReceipt,
 } from '../cli/sandbox/activationRecords.mjs';
 import {
+    ACTIVATION_LINEAGE_FILENAME,
+    matchesActivationLineage,
+    parseSealedActivationLineage,
     parseSealedEdgeSelector,
     sameSelectorIdentity,
     selectorIdentity,
@@ -28,6 +31,7 @@ import { boxWorkspaceEnvironment, boxWorkspaceExecOptions } from './contract/wor
 export const STOPPED_BOX_STATUSES = new Set(['exited', 'stopped', 'created', 'configured', 'initialized', 'dead']);
 
 const SELECTOR_MAX_BYTES = 64 * 1024;
+const LINEAGE_MAX_BYTES = 16 * 1024;
 const MARKER_ENTRYPOINT = '/opt/ploinky/ploinky-box/entrypoint/activation-barrier-marker.mjs';
 
 function hostUid() {
@@ -128,21 +132,65 @@ function readLiveEntry(identity, options) {
     return selector ? entry('valid', { value: selector }) : entry('invalid', { reason: 'not a sealed selector' });
 }
 
+function readLineageEntry(identity, options) {
+    const file = path.join(identity.workspaceRoot, ...EDGE_ROUTING_SEGMENTS, ACTIVATION_LINEAGE_FILENAME);
+    const read = readBoundedOwnedFile(file, LINEAGE_MAX_BYTES, options);
+    if (read.state !== 'read') return read;
+    const lineage = parseSealedActivationLineage(read.text);
+    return lineage ? entry('valid', { value: lineage }) : entry('invalid', { reason: 'not a sealed lineage' });
+}
+
+function sleepSyncMs(ms) {
+    if (ms <= 0) return;
+    try {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+    } catch (_) {}
+}
+
+// Lock-free consistent read of active.json + active-lineage.json. Retries
+// briefly only if a commit is mid-flight between renaming active.json and
+// renaming active-lineage.json; a genuine mismatch stays visible and fails closed.
+function readConsistentLiveAndLineage(identity, options) {
+    const maxAttempts = Math.max(1, Number(options.consistencyAttempts) || 6);
+    const retryDelayMs = options.consistencyDelayMs === undefined ? 20 : Number(options.consistencyDelayMs);
+    let live = entry('absent');
+    let lineage = entry('absent');
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        const first = readLiveEntry(identity, options);
+        const currentLineage = readLineageEntry(identity, options);
+        const second = readLiveEntry(identity, options);
+        live = second;
+        lineage = currentLineage;
+        const stableLive = first.state === second.state
+            && (first.state !== 'valid' || sameSelectorIdentity(first.value, second.value));
+        const lineageAligned = second.state !== 'valid'
+            || (currentLineage.state === 'valid'
+                && sameSelectorIdentity(currentLineage.value.currentSelector, second.value));
+        if (stableLive && lineageAligned) break;
+        if (attempt + 1 < maxAttempts) sleepSyncMs(retryDelayMs);
+    }
+    return { live, lineage };
+}
+
 /**
  * The host's verified view of the in-Box activation evidence:
- * `{ directories, live, intent, receipt }`, each `{ state, value?, reason? }`.
- * Pass `operationId: null` to read only the live selector (a baseline).
+ * `{ directories, live, lineage, intent, receipt }`, each `{ state, value?, reason? }`.
+ * Pass `operationId: null` to read only the live selector and lineage (a baseline).
  */
 export function readActivationEvidence(identity, operationId, expectedContext, options = {}) {
     const directories = inspectEvidenceDirectories(identity, options);
     if (!directories.valid) {
         const unknown = entry('invalid', { reason: directories.reason });
-        return Object.freeze({ directories: unknown, live: unknown, intent: unknown, receipt: unknown });
+        return Object.freeze({ directories: unknown, live: unknown, lineage: unknown, intent: unknown, receipt: unknown });
     }
     const edgePresent = directories.present >= 4;
     const activationsPresent = directories.present >= 5;
-    const live = edgePresent ? readLiveEntry(identity, options) : entry('absent');
-    if (!operationId) return Object.freeze({ directories: entry('valid'), live, intent: entry('absent'), receipt: entry('absent') });
+    const { live, lineage } = edgePresent
+        ? readConsistentLiveAndLineage(identity, options)
+        : { live: entry('absent'), lineage: entry('absent') };
+    if (!operationId) {
+        return Object.freeze({ directories: entry('valid'), live, lineage, intent: entry('absent'), receipt: entry('absent') });
+    }
     const recordFile = (kind) => path.join(identity.workspaceRoot, ...EDGE_ROUTING_SEGMENTS, 'activations', `${operationId}.${kind}.json`);
     let intent = entry('absent');
     let receipt = entry('absent');
@@ -168,7 +216,7 @@ export function readActivationEvidence(identity, operationId, expectedContext, o
             receipt = receiptRead;
         }
     }
-    return Object.freeze({ directories: entry('valid'), live, intent, receipt });
+    return Object.freeze({ directories: entry('valid'), live, lineage, intent, receipt });
 }
 
 /** The baseline identity before launch: null when absent, 'unknown' when unreadable. */
@@ -204,7 +252,14 @@ export function classifyFailedActivation({ evidence, baseline }) {
     if (intent.state !== 'valid') return verdict('R3', 'kept-indeterminate', `the activation intent is invalid (${intent.reason})`);
     const { intended, predecessor } = intent.value;
     const receiptValid = receipt.state === 'valid';
-    if (liveSelector && sameSelectorIdentity(liveSelector, intended) && (receiptValid || receipt.state === 'absent')) {
+    const lineageMatchesIntended = evidence?.lineage?.state === 'valid'
+        && matchesActivationLineage(evidence.lineage.value, {
+            operationId: intent.value.operationId,
+            rootSelector: intended,
+            currentSelector: liveSelector,
+        });
+    if (liveSelector && (sameSelectorIdentity(liveSelector, intended) || lineageMatchesIntended)
+        && (receiptValid || receipt.state === 'absent')) {
         return verdict('R4', 'kept-activated', 'the live selector is the intended one');
     }
     const notCommitted = receiptValid && receipt.value.outcome === 'not-committed';

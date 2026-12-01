@@ -160,7 +160,7 @@ import {
     readActivationBarrierMarker,
     shortId,
 } from '../cli/sandbox/activationRecords.mjs';
-import { sameSelectorIdentity } from '../cli/sandbox/edgeSelectorRecord.mjs';
+import { matchesActivationLineage, sameSelectorIdentity } from '../cli/sandbox/edgeSelectorRecord.mjs';
 import {
     STOPPED_BOX_STATUSES,
     baselineFromEvidence,
@@ -203,7 +203,7 @@ import {
     removeWorkspaceDataPaths,
 } from './workspace-data.mjs';
 
-export const GUARDED_MAINTENANCE_START_VERSION = 1;
+export const GUARDED_MAINTENANCE_START_VERSION = 2;
 
 function supervisorError(message, code = 'PLOINKY_BOX_SUPERVISOR_FAILED') {
     return new PloinkyBoxError(message, { code });
@@ -1714,17 +1714,30 @@ export function createBoxSupervisor({
                 });
                 if (maintenance) {
                     const evidence = readEvidence(identity, attempt.operationId, attempt.context);
+                    const lineageValid = evidence.lineage?.state === 'valid'
+                        && matchesActivationLineage(evidence.lineage.value, {
+                            operationId: attempt.operationId,
+                            rootSelector: evidence.intent?.value?.intended,
+                            currentSelector: evidence.live?.value,
+                        });
+                    const liveStateAdmissible = evidence.live?.value?.state === 'active'
+                        || (evidence.live?.value?.state === 'inactive'
+                            && Boolean(evidence.lineage?.value?.activeGeneration)
+                            && evidence.live.value.previousGeneration === evidence.lineage.value.activeGeneration);
                     if (evidence.directories?.state !== 'valid' || evidence.live?.state !== 'valid'
                         || evidence.intent?.state !== 'valid' || evidence.receipt?.state !== 'valid'
                         || evidence.receipt.value.outcome !== 'committed'
-                        || evidence.live.value.state !== 'active'
-                        || !sameSelectorIdentity(evidence.live.value, evidence.intent.value.intended)
-                        || evidence.intent.value.predecessor?.state !== 'inactive') {
+                        || evidence.intent.value.predecessor?.state !== 'inactive'
+                        || !lineageValid || !liveStateAdmissible) {
                         throw keepFailedActivation(identity, ownership, attempt, { verdict: 'kept-indeterminate',
                             reason: 'maintenance admission evidence is not attributable', evidence,
                             error: new Error('maintenance selector admission is unknown') });
                     }
-                    admission = { ...admission, admittedSelector: selectorIdentityOf(evidence.live.value) };
+                    admission = {
+                        ...admission,
+                        admittedOperationId: attempt.operationId,
+                        admittedSelector: selectorIdentityOf(evidence.intent.value.intended),
+                    };
                 }
             } catch (error) {
                 // A Box whose start writer may still run, or a kept
@@ -1750,7 +1763,10 @@ export function createBoxSupervisor({
                 : await reapplyDeclaredGpu(identity, lock, prepared);
             return Object.freeze({
                 identity, ...prepared, containerId, agentLib: selection,
-                ...(maintenance ? { admittedSelector: admission.admittedSelector } : {}),
+                ...(maintenance ? {
+                    admittedOperationId: admission.admittedOperationId,
+                    admittedSelector: admission.admittedSelector,
+                } : {}),
                 ...reapplied.generation,
                 ...(reapplied.gpuReapplied ? { gpuReapplied: reapplied.gpuReapplied } : {}),
             });
@@ -1764,7 +1780,7 @@ export function createBoxSupervisor({
             for (const warning of barrierWarnings) stderr?.write?.(`[ploinky] Warning: ${warning}\n`);
             const reposSource = requestedReposSource();
             const hardwareGate = selectHardwareGateForOperation(identity, 'restart', lock);
-            await assertInBoxProdProfile(identity, ownership, coreArgs, { allowRecovery: true });
+            await (profilePreflight || assertInBoxProdProfile)(identity, ownership, coreArgs, { allowRecovery: true });
             ownership = await settleHardwareTransitions(identity, lock, ownership, hardwareGate, 'restart');
             const hardware = hardwareWiringFor(identity, hardwareGate.enabled, ownership);
             const skillScopeEnv = buildHostSkillScope(identity.workspaceRoot, launchCwd);

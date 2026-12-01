@@ -260,7 +260,9 @@ test('delegated OpenAI signs for the current route and refuses a superseded rout
     assert.match(receive('alternate').reason, /launch ID mismatch/);
     activateRoute(7400, 'replacement');
     assert.match(receive('replacement').reason, /launch ID mismatch/);
-    assert.equal(mint().error, 'router_request_unavailable');
+    const superseded = mint();
+    assert.equal(superseded.status, 503);
+    assert.equal(superseded.error, 'edge_generation_changed');
 });
 
 test('share authorization delivers a token bound to the owner at the selected port', async t => {

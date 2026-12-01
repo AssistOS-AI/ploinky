@@ -677,6 +677,8 @@ export async function upsertRoute(routeKey, route, {
                     routing,
                     applyLockCapability,
                     networkLifecycleCapability,
+                    preserveActivationLineage: true,
+                    additiveLineage: true,
                 });
                 additiveCommitted = true;
                 return committed;

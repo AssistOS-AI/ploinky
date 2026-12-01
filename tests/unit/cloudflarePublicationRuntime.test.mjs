@@ -1410,6 +1410,8 @@ test('coordinator inactivate() withdraws a same-semantics active generation only
                 generation: SEMANTIC_GENERATION_THREE,
                 activationId: 'activation-3',
             },
+            preserveActivationLineage: true,
+            lineageExpectedGeneration: SEMANTIC_GENERATION_THREE,
         },
     }]);
 });
@@ -1445,7 +1447,11 @@ test('coordinator inactivate() leaves an exact generation withdrawal unchanged w
     assert.equal(result, undefined);
     assert.deepEqual(state.inactivations, [{
         reason: 'cloudflared-exit',
-        options: { workspaceRoot: '/fixture' },
+        options: {
+            workspaceRoot: '/fixture',
+            preserveActivationLineage: true,
+            lineageExpectedGeneration: SEMANTIC_GENERATION_ONE,
+        },
     }]);
 });
 
@@ -1582,8 +1588,18 @@ test('coordinator inactivate() withdraws a same-semantics flip that raced its ex
     });
     assert.deepEqual(result, { generation: SEMANTIC_GENERATION_THREE });
     assert.deepEqual(state.inactivations.map((entry) => entry.options), [
-        { workspaceRoot: '/fixture', expectedActiveSelector: { generation: SEMANTIC_GENERATION_TWO, activationId: 'activation-2' } },
-        { workspaceRoot: '/fixture', expectedActiveSelector: { generation: SEMANTIC_GENERATION_THREE, activationId: 'activation-3' } },
+        {
+            workspaceRoot: '/fixture',
+            expectedActiveSelector: { generation: SEMANTIC_GENERATION_TWO, activationId: 'activation-2' },
+            preserveActivationLineage: true,
+            lineageExpectedGeneration: SEMANTIC_GENERATION_TWO,
+        },
+        {
+            workspaceRoot: '/fixture',
+            expectedActiveSelector: { generation: SEMANTIC_GENERATION_THREE, activationId: 'activation-3' },
+            preserveActivationLineage: true,
+            lineageExpectedGeneration: SEMANTIC_GENERATION_THREE,
+        },
     ]);
 });
 

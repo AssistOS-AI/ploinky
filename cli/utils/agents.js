@@ -1137,7 +1137,7 @@ export function isFreshEnablePolicyWorkspace({ workspaceRoot = PLOINKY_WORKSPACE
                 throw error;
             }
         };
-        if ([paths.activeSelectorFile, paths.topologyCurrentFile, paths.preparationLeaseFile,
+        if ([paths.activeSelectorFile, paths.activeLineageFile, paths.topologyCurrentFile, paths.preparationLeaseFile,
             paths.availabilityWitnessFile, paths.availabilityStoreDir,
             path.join(paths.edgeDir, 'activation-barrier.json')].some(present)) return false;
         if ([paths.generationsDir, paths.topologyGenerationsDir, path.join(paths.edgeDir, 'activations')].some(nonempty)) return false;
