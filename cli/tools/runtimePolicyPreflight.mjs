@@ -47,11 +47,15 @@ export async function inspectProductionInventory(workspace) {
         if (!/^[a-f0-9]{40}$/.test(head)) throw new Error(`${routeKey}: could not establish the source revision`);
         inventory.push([routeKey, dir, head, sha(bytes), capture.routes[routeKey].sha256]);
     }
-    const enabled = Object.entries(registry).filter(([, row]) => row?.type === 'agent')
-        .map(([key, row]) => [key, row.repoName, row.agentName, row.alias, row.profile, row.enableGeneration])
-        .sort((left, right) => left[0].localeCompare(right[0], 'en'));
+    // Container/enable IDs legitimately change on restart. The digest identifies
+    // selected source and effective profiles, not an individual launch attempt.
+    const environmentNames = new Set(required);
+    const roles = Object.values(registry).filter(row => row?.type === 'agent'
+        && row.profile && !environmentNames.has(row.profile))
+        .map(row => [row.repoName, row.agentName, row.alias || '', row.profile])
+        .sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right), 'en'));
     return { schema: 1, profile: 'prod', count: byKey.size,
-        inventoryDigest: 'sha256:' + sha(JSON.stringify([registry._config.static.agent, enabled, inventory])) };
+        inventoryDigest: 'sha256:' + sha(JSON.stringify([registry._config.static.agent, roles, inventory])) };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

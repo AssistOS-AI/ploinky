@@ -460,3 +460,11 @@ test('handleDelegatedAgentOpenAiCall forwards identical bytes the upstream agent
         assert.equal(captured.headers[banned], undefined);
     }
 });
+
+test('a provider route superseded before the Router can mint its request reports a temporary outage', () => {
+    const token = signAgentHttpAssertion({ path: OPENAI_PATH, body: BODY, targetAgent: TARGET_ROUTE,
+        tool: OPENAI_TOOL, env: envFor(SOURCE_AGENT) });
+    const result = verifyAndMintAgentOpenAiCall({ token, routeKey: TARGET_ROUTE,
+        route: { ...ROUTE, container: 'retired-provider' }, body: BODY, replayCache: createMemoryReplayCache() });
+    assert.deepEqual(result, { ok: false, status: 503, error: 'edge_generation_changed' });
+});

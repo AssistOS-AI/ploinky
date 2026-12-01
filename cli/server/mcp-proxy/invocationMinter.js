@@ -105,7 +105,7 @@ export function resolveRouteTargetRecord({ routeKey, route, generation, snapshot
     const origin = verifiedRouteOrigin(route);
     const expectedGeneration = generation ?? snapshot?.generation ?? origin?.generation;
     if (origin && (origin.generation !== expectedGeneration || origin.routeKey !== routeKey)) {
-        throw new Error('invocationMinter: selected route generation changed');
+        throw Object.assign(new Error('invocationMinter: selected route generation changed'), { code: 'EDGE_GENERATION_CHANGED' });
     }
     // A host-port-only dial supplies no container selection. The issuer
     // still requires a selected record if this principal has a launch ID.
@@ -114,13 +114,13 @@ export function resolveRouteTargetRecord({ routeKey, route, generation, snapshot
     const currentRoute = routeInSnapshot(active, routeKey);
     if (expectedGeneration !== undefined && (!expectedGeneration || expectedGeneration !== active?.generation
         || (snapshot && snapshot.generation !== expectedGeneration))) {
-        throw new Error('invocationMinter: selected route generation changed');
+        throw Object.assign(new Error('invocationMinter: selected route generation changed'), { code: 'EDGE_GENERATION_CHANGED' });
     }
     // Unverified route objects still need a selection snapshot or explicit generation.
     if (route && ((!origin && generation === undefined && route !== routeInSnapshot(snapshot ?? active, routeKey))
         || (route.routeKey !== undefined && route.routeKey !== routeKey)
         || !currentRoute || (currentRoute.container ?? '') !== (route.container ?? ''))) {
-        throw new Error('invocationMinter: selected route generation changed');
+        throw Object.assign(new Error('invocationMinter: selected route generation changed'), { code: 'EDGE_GENERATION_CHANGED' });
     }
     const selected = route ?? currentRoute;
     if (!selected?.container) return undefined;

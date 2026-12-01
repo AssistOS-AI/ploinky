@@ -219,7 +219,10 @@ export function verifyAndMintAgentOpenAiCall({
             rch,
         });
         token2 = minted.token;
-    } catch (_) {
+    } catch (error) {
+        if (error?.code === 'EDGE_GENERATION_CHANGED') {
+            return { ok: false, status: 503, error: 'edge_generation_changed' };
+        }
         return { ok: false, status: 500, error: 'router_request_unavailable' };
     }
 
