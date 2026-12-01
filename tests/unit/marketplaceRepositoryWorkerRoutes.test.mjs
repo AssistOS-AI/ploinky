@@ -59,7 +59,7 @@ test('authentication, proof, action and normalization rejection happen before el
         [{ authenticated: false }, 401], [{ proof: false }, 403],
         [{ body: { action: 'unknown' } }, 400],
         [{ body: { action: 'install_repo', url: 'bad\nurl' } }, 400],
-        [{ body: { action: 'uninstall_repo', target: 'fixture' }, bearer: 'untrusted-assertion' }, 403],
+        [{ body: { action: 'uninstall_repo', target: 'fixture' }, bearer: 'untrusted-assertion' }, 401],
         [{ routePlan: { lease: { commit: () => false } } }, 503],
     ]) assert.equal((await request({ ...options, ...input })).res.status, status);
     assert.equal(selections, 0);

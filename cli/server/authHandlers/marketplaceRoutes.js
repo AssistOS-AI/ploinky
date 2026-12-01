@@ -1090,8 +1090,9 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
         if (!agentRequest && !await authorizeBrowserMutation()) return true;
 
         let body;
+        let rawBody;
         try {
-            const rawBody = await readMarketplaceBytes(req);
+            rawBody = await readMarketplaceBytes(req);
             if (agentRequest && !ensureMarketplaceAgentRequest(req, res, {
                 method, query: parsedUrl.search.slice(1), requestPath: parsedUrl.pathname, rawBody,
             })) return true;
