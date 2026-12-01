@@ -7,6 +7,7 @@ import { assertWorkspaceMutationLease } from '../utils/runtime/maintenanceLocks.
 import { assertNetworkLifecycleCapability } from './networkLifecycle.js';
 import { recordOwnedEdgeSelection } from './edgeSelectionMutations.mjs';
 import { parseSealedEdgeSelector } from './edgeSelectorRecord.mjs';
+import { adoptEffectivePendingProdGates } from '../utils/runtime/mcpProdGates.mjs';
 import { isCanaryRecord, validateCanaryField, validateCanaryLinks } from './canaryRecord.mjs';
 
 import {
@@ -1990,6 +1991,7 @@ export function prepareHostModeCapabilityForInactiveGeneration(owner, options = 
 }
 
 function writeOwnedEdgeSelector(paths, selector, options = {}) {
+    adoptEffectivePendingProdGates({ file: path.join(paths.ploinkyDir, 'data', 'mcp-prod-gates.json') });
     const before = readSelector(paths);
     atomicWrite(paths.activeSelectorFile, Buffer.from(JSON.stringify(selector, null, 2)), {
         mode: 0o600,
@@ -3144,6 +3146,7 @@ export function applyEdgeRoutingGeneration(options = {}) {
         const topology = writeTopologyForGeneration(paths, generation, publicationState, options);
         const beforeSelectorCommit = options.beforeSelectorCommit || options.testHooks?.beforeSelectorCommit;
         if (typeof beforeSelectorCommit === 'function') {
+            adoptEffectivePendingProdGates({ file: path.join(paths.ploinkyDir, 'data', 'mcp-prod-gates.json') });
             // The predecessor is the inactive selector this commit replaces; an
             // activation intent names both before the rename (Q30).
             beforeSelectorRollback = beforeSelectorCommit({
@@ -3430,6 +3433,7 @@ export function commitAdditiveEdgeRoutingGeneration(preparationLease, options = 
         const topology = writeTopologyForGeneration(paths, generation, publicationState, options);
         const beforeSelectorCommit = options.beforeSelectorCommit || options.testHooks?.beforeSelectorCommit;
         if (typeof beforeSelectorCommit === 'function') {
+            adoptEffectivePendingProdGates({ file: path.join(paths.ploinkyDir, 'data', 'mcp-prod-gates.json') });
             const rollback = beforeSelectorCommit({ paths, generation, topology, selector });
             if (rollback !== undefined && typeof rollback !== 'function') {
                 throw edgeError(

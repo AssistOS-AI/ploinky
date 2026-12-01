@@ -1114,6 +1114,45 @@ function captureEnableRouteGates(request) {
     return { ...existing, routes: { ...existing.routes, ...route.routes } };
 }
 
+// Absence is a cold-start exception only when no persisted graph or activation
+// evidence exists. Every inspection error is a refusal, never evidence of a
+// fresh workspace. This runs before MPS preview or any lifecycle mutation.
+export function isFreshEnablePolicyWorkspace({ workspaceRoot = PLOINKY_WORKSPACE_ROOT } = {}) {
+    try {
+        const paths = resolveEdgeGenerationPaths({ workspaceRoot });
+        const present = (file) => {
+            try { fs.lstatSync(file); return true; } catch (error) {
+                if (error.code === 'ENOENT') return false;
+                throw error;
+            }
+        };
+        const nonempty = (directory) => {
+            try {
+                if (!fs.lstatSync(directory).isDirectory()) return true;
+                return fs.readdirSync(directory).length > 0;
+            } catch (error) {
+                if (error.code === 'ENOENT') return false;
+                throw error;
+            }
+        };
+        if ([paths.activeSelectorFile, paths.topologyCurrentFile, paths.preparationLeaseFile,
+            paths.availabilityWitnessFile, paths.availabilityStoreDir,
+            path.join(paths.edgeDir, 'activation-barrier.json')].some(present)) return false;
+        if ([paths.generationsDir, paths.topologyGenerationsDir, path.join(paths.edgeDir, 'activations')].some(nonempty)) return false;
+        const registry = readAgentRegistrySnapshot({ workspaceRoot });
+        if (Object.keys(registry).some((key) => key !== '_config')) return false;
+        if (present(paths.routingFile)) {
+            const routing = JSON.parse(fs.readFileSync(paths.routingFile, 'utf8'));
+            if (!routing || typeof routing !== 'object' || Array.isArray(routing)
+                || !routing.routes || typeof routing.routes !== 'object' || Array.isArray(routing.routes)
+                || Object.keys(routing.routes).length || routing.static) return false;
+        }
+        return true;
+    } catch (_) {
+        return false;
+    }
+}
+
 export async function enableAgent(agentName, mode, repoNameParam, aliasParam, authModeParam, authOptions = {}) {
     // Enabling mutates the registry and admits a runtime: hold the workspace
     // mutation lease (reusing one this process already holds) for the whole
@@ -1121,7 +1160,7 @@ export async function enableAgent(agentName, mode, repoNameParam, aliasParam, au
     // the network lifecycle lock) only after the lease is held.
     return withHeldOrAcquiredWorkspaceMutationLease({ operation: 'agent-enable' }, async () => {
     const applied = readCapturedProdGates();
-    if (applied.unavailable && applied.reason !== 'absent') {
+    if (applied.unavailable && (applied.reason !== 'absent' || !isFreshEnablePolicyWorkspace())) {
         throw Object.assign(new Error('Captured production policy is unavailable'), { code: 'PLOINKY_PROD_POLICY_UNAVAILABLE' });
     }
     const environment = { prod: applied.unavailable ? false : applied.prod,

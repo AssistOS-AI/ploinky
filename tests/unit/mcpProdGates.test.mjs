@@ -82,14 +82,16 @@ test('first non-production capture follows only its exact sealed selector and su
     const selectorFile = path.join(path.dirname(captureFile), 'edge-routing', 'active.json');
     const pendingFile = `${captureFile}.pending`;
     fs.mkdirSync(path.dirname(selectorFile), { recursive: true });
-    fs.writeFileSync(pendingFile, 'predecessor bytes');
     const rollback = gates.stageProdGates(capture, { file: captureFile, selector });
     assert.equal(gates.readCapturedProdGates({ file: captureFile }).unavailable, true);
     rollback.rollback();
-    assert.equal(fs.readFileSync(pendingFile, 'utf8'), 'predecessor bytes');
+    assert.equal(fs.existsSync(pendingFile), false);
     const committed = gates.stageProdGates(capture, { file: captureFile, selector });
     fs.writeFileSync(selectorFile, JSON.stringify(selector));
     assert.equal(gates.readCapturedProdGates({ file: captureFile }).workspaceProfile, 'qa');
+    const predecessor = fs.readFileSync(pendingFile);
+    assert.throws(() => gates.stageProdGates(capture, { file: captureFile, selector }), /pending.*recovery/i);
+    assert.deepEqual(fs.readFileSync(pendingFile), predecessor);
     fs.writeFileSync(selectorFile, JSON.stringify(sealEdgeSelector({ ...selector, activationId: 'other' })));
     assert.equal(gates.readCapturedProdGates({ file: captureFile }).unavailable, true);
     fs.writeFileSync(selectorFile, JSON.stringify(selector));

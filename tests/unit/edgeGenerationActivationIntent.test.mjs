@@ -12,7 +12,7 @@ import {
     buildActivationBarrierMarker,
     readActivationRequest,
 } from '../../cli/sandbox/activationRecords.mjs';
-import { applyEdgeRoutingGeneration, loadActiveEdgeRoutingGeneration } from '../../cli/sandbox/edgeGeneration.js';
+import { applyEdgeRoutingGeneration, inactivateEdgeRoutingGeneration, loadActiveEdgeRoutingGeneration } from '../../cli/sandbox/edgeGeneration.js';
 import { readCapturedProdGates, stageProdGates, writeProdGates } from '../../cli/utils/runtime/mcpProdGates.mjs';
 
 // Q30 AC2: the in-Box crash windows of a start's selector commit (W0-W3) and
@@ -118,6 +118,45 @@ test('W2: a first non-production capture remains readable after selector publica
     assert.ok(error);
     assert.equal(fs.existsSync(fixture.policyFile), false);
     assert.equal(readCapturedProdGates({ file: fixture.policyFile }).workspaceProfile, 'qa');
+    const previous = readJson(path.join(fixture.workspace, '.ploinky', 'data', 'edge-routing', 'active.json'));
+    const next = applyEdgeRoutingGeneration({ workspaceRoot: fixture.workspace });
+    assert.notEqual(next.selector.activationId, previous.activationId);
+    assert.equal(readCapturedProdGates({ file: fixture.policyFile }).workspaceProfile, 'qa');
+    assert.equal(fs.existsSync(`${fixture.policyFile}.pending`), false);
+});
+
+test('a damaged pending capture remains unavailable and does not obstruct inactivation', (t) => {
+    const fixture = createFixture(t);
+    fs.unlinkSync(fixture.policyFile);
+    const pending = `${fixture.policyFile}.pending`;
+    fs.writeFileSync(pending, 'damaged');
+    const selector = inactivateEdgeRoutingGeneration('stop', { workspaceRoot: fixture.workspace });
+    assert.equal(selector.state, 'inactive');
+    assert.equal(fs.readFileSync(pending, 'utf8'), 'damaged');
+    assert.equal(readCapturedProdGates({ file: fixture.policyFile }).unavailable, true);
+});
+
+test('a failed pending adoption leaves its accepted selector and policy intact', (t) => {
+    const fixture = createFixture(t);
+    fs.unlinkSync(fixture.policyFile);
+    const capture = { schema: 1, prod: false, routes: {} };
+    const attempt = commit(fixture, { request: admit(fixture, 'activate'), capture,
+        testHooks: { afterSelectorRename() { throw new Error('interrupted'); } } });
+    assert.ok(attempt.error);
+    const selectorFile = path.join(fixture.workspace, '.ploinky', 'data', 'edge-routing', 'active.json');
+    const before = fs.readFileSync(selectorFile);
+    const pending = fs.readFileSync(`${fixture.policyFile}.pending`);
+    const rename = fs.renameSync;
+    try {
+        fs.renameSync = (source, destination) => {
+            if (destination === fixture.policyFile) throw new Error('adoption write failed');
+            return rename(source, destination);
+        };
+        assert.throws(() => inactivateEdgeRoutingGeneration('stop', { workspaceRoot: fixture.workspace }), /adoption write failed/);
+    } finally { fs.renameSync = rename; }
+    assert.deepEqual(fs.readFileSync(selectorFile), before);
+    assert.deepEqual(fs.readFileSync(`${fixture.policyFile}.pending`), pending);
+    assert.equal(readCapturedProdGates({ file: fixture.policyFile }).prod, false);
 });
 
 const intentFile = (fixture) => activationRecordPath(fixture.workspace, OWN, 'intent');

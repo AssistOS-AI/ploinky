@@ -131,6 +131,25 @@ export function capturedProdIfCaptured(options) {
     return captured.reason !== 'absent';
 }
 
+// Called only while the edge apply lock is held, before a selector mutation.
+// Adopt only a currently effective pending capture; an unrelated or damaged
+// pending stays fail-closed and must never prevent an inactivation.
+export function adoptEffectivePendingProdGates({ file = PROD_GATES_FILE } = {}) {
+    try { fs.lstatSync(file); return false; } catch (error) {
+        if (error.code !== 'ENOENT') return false;
+    }
+    const pendingFile = `${file}.pending`;
+    const capture = readCapturedProdGates({ file });
+    if (capture.unavailable) return false;
+    try { fs.lstatSync(file); return false; } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+    }
+    writeProdGates(capture, { file });
+    fs.rmSync(pendingFile, { force: true });
+    fsyncDirectory(path.dirname(pendingFile));
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // Capture (CLI side, deploy path)
 // ---------------------------------------------------------------------------
@@ -259,7 +278,6 @@ export function stageProdGates(capture, { file = PROD_GATES_FILE, selector = nul
     const previous = previousBytes === null ? unavailable('absent') : parseProdGates(previousBytes.toString('utf8'));
     let staged = false;
     const pendingFile = `${file}.pending`;
-    let previousPending = null;
     let pendingStaged = false;
     if (!previous.unavailable) {
         const routes = {};
@@ -279,7 +297,10 @@ export function stageProdGates(capture, { file = PROD_GATES_FILE, selector = nul
         staged = true;
     } else if (previousBytes === null && capture?.prod === false && selector) {
         if (!validateSealedEdgeSelector(selector) || selector.state !== 'active') throw new Error('Pending production policy requires the intended sealed active selector');
-        try { previousPending = fs.readFileSync(pendingFile); } catch (error) {
+        try {
+            fs.lstatSync(pendingFile);
+            throw gateError(PROD_GATES_UNAVAILABLE_CODE, 'A pending production policy requires recovery before another selector is staged.');
+        } catch (error) {
             if (error.code !== 'ENOENT') throw error;
         }
         writeAtomicBytes(pendingFile, `${JSON.stringify({ selector, capture })}\n`);
@@ -291,10 +312,8 @@ export function stageProdGates(capture, { file = PROD_GATES_FILE, selector = nul
         rollback() {
             if (!staged) return;
             if (pendingStaged) {
-                if (previousPending === null) {
-                    fs.rmSync(pendingFile, { force: true });
-                    fsyncDirectory(path.dirname(pendingFile));
-                } else writeAtomicBytes(pendingFile, previousPending);
+                fs.rmSync(pendingFile, { force: true });
+                fsyncDirectory(path.dirname(pendingFile));
                 return;
             }
             if (previousBytes === null) {
