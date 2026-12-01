@@ -1531,8 +1531,9 @@ test('bounded start requires the external Router URL and preserves normalized ar
     assert.deepEqual(calls[0][1].slice(-4), ['--debug', 'start', 'Agent', '8080']);
     // The in-Box core learns the source only through the reserved environment,
     // which names the stable mount path rather than any host path.
-    assert.deepEqual(calls[0][1].slice(0, 22), [
+    assert.deepEqual(calls[0][1].slice(0, 24), [
         'container', 'exec',
+        '--env', 'PLOINKY_DIAGNOSTIC_COLOR=0',
         '--env', 'PLOINKY_ROUTER_HOST_PORT=19090',
         '--env', 'PLOINKY_MEDIA_HOST_PORT=17891',
         '--env', 'PLOINKY_HOST_REACHABLE_IPV4=192.168.1.12',
@@ -1567,6 +1568,7 @@ test('bounded start requires the external Router URL and preserves normalized ar
     const imageArgs = imageCalls[0][1];
     const imageEnv = imageArgs.flatMap((value, index) => (value === '--env' ? [imageArgs[index + 1]] : []));
     assert.deepEqual(imageEnv, [
+        'PLOINKY_DIAGNOSTIC_COLOR=0',
         'PLOINKY_ROUTER_HOST_PORT=19090',
         'PLOINKY_MEDIA_HOST_PORT=17891',
         'PLOINKY_HOST_REACHABLE_IPV4=192.168.1.12',
