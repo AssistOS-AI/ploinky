@@ -4376,7 +4376,12 @@ function loadVerifiedActiveGeneration(paths, selector) {
 export function loadActiveEdgeRoutingGeneration(options = {}) {
     const paths = resolveEdgeGenerationPaths(options);
     const selector = readSelector(paths);
-    if (!selector || selector.state !== 'active' || !selector.generation || !selector.activationId
+    if (!selector) {
+        const error = edgeError('edge routing generation is inactive', 'EDGE_GENERATION_INACTIVE');
+        error.selectorUnverified = true;
+        throw error;
+    }
+    if (selector.state !== 'active' || !selector.generation || !selector.activationId
         || !TOPOLOGY_STATES.has(selector.publicationState)) {
         throw edgeError('edge routing generation is inactive', 'EDGE_GENERATION_INACTIVE');
     }
@@ -4549,21 +4554,25 @@ export function captureEdgeRoutingLease(options = {}) {
         })
         : null;
     const effective = resolveLeaseEffective(active.generation, options);
-    const isCurrent = () => {
+    const observeCurrent = () => {
         try {
             const current = loadActiveEdgeRoutingGeneration(options);
-            return current.selector.generation === generationId
-                && current.selector.activationId === activationId
+            if (current.selector.generation !== generationId) {
+                return { id: current.selector.generation, activationId: current.selector.activationId };
+            }
+            return current.selector.activationId === activationId
                 && resolveLeaseEffective(active.generation, options).revision === effective.revision;
         } catch (_) {
             return false;
         }
     };
+    const isCurrent = () => observeCurrent() === true;
     return Object.freeze({
         id: generationId,
         activationId,
         snapshot: active.generation,
         effective,
+        observeCurrent,
         ...(owner ? { owner } : {}),
         commit: isCurrent,
         isCurrent,

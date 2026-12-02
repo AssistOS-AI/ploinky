@@ -41,7 +41,6 @@ import {
     isMarketplaceLifecycleAction,
     lifecycleCatalogFields,
     lifecycleRefusal,
-    listLifecycleInstances,
     normalizeLifecycleAlias,
 } from './marketplaceAgentLifecycle.mjs';
 import { formatApplyCause } from '../../sandbox/hardwareLimits/applyCause.mjs';
@@ -1115,7 +1114,8 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
     routePlan = null,
     ensureAdmin = ensureMarketplaceAdmin,
     enableAgentAction = createMarketplaceEnableAction(routePlan?.lease),
-    disableAgentAction = (ref) => agentsSvc.disableAgent(ref),
+    disableAgentDependencies = {},
+    disableAgentAction = admission => agentsSvc.disableMarketplaceAgent(admission, disableAgentDependencies),
     loadAgentRegistry = () => workspaceSvc.loadAgents(),
     lifecycleAction = createMarketplaceLifecycleAction(routePlan?.lease),
     admitLifecycle = (target) => admitLifecycleTarget(target, {
@@ -1391,22 +1391,21 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
                 if (instance !== undefined && typeof instance !== 'string') {
                     throw lifecycleRefusal('invalid_agent_instance', 'The agent instance is invalid.', 400);
                 }
-                // The exact record is disabled by its container name: the agent name or an alias could name another one.
-                const records = listLifecycleInstances(loadAgentRegistry(), ref);
-                if (instance !== undefined && !records.some(({ containerName }) => containerName === instance)) {
+                const admission = agentsSvc.admitMarketplaceDisable(loadAgentRegistry(), { agentRef: ref, instance });
+                const outcome = admission.status ? admission : await disableAgentAction(admission);
+                if (outcome.status === 'agent_instance_not_found') {
                     throw lifecycleRefusal('agent_instance_not_found', 'This agent instance is not enabled. Refresh Marketplace and choose an enabled instance.');
                 }
-                if (instance === undefined && records.length > 1) {
+                if (outcome.status === 'agent_instance_required') {
                     throw lifecycleRefusal('agent_instance_required', 'This agent has several enabled instances. Choose one.');
                 }
-                const target = records.length ? (instance ?? records[0].containerName) : ref;
-                result = await disableAgentAction(target);
-                if (result?.status && result.status !== 'removed' && result.status !== 'static-removed') {
-                    sendMarketplaceError(res, 409, 'agent_disable_blocked', result.status);
+                if (outcome.status !== 'removed' && outcome.status !== 'static-removed') {
+                    sendMarketplaceError(res, 409, 'agent_disable_blocked', outcome.status);
                     return true;
                 }
-                // A disabled agent no longer owes a background dependency outcome: the next enable starts clean.
-                if (records.length <= 1) marketplaceDependencyStatus.delete(ref);
+                const { remainingInstances, ...removed } = outcome;
+                result = removed;
+                if (remainingInstances === 0) marketplaceDependencyStatus.delete(ref);
             } else if (isMarketplaceLifecycleAction(action)) {
                 const target = { action, agentRef: normalizeMarketplaceAgentRef(body?.agentRef), alias: normalizeLifecycleAlias(body?.alias) };
                 const { label } = MARKETPLACE_LIFECYCLE_ACTIONS[action];

@@ -13,6 +13,7 @@ import { commitRoutePlan, leaseForSelectedPlan, selectAgentPortPlan } from '../e
 import { observeProxyFirstByte, observeProxyOutcome } from '../canary/proxyOutcomes.js';
 import { assertSelectionCurrent, selectRouteRuntime, trackCanaryConnection } from '../canary/selection.mjs';
 import { serveAgentStaticRequest } from '../static/index.js';
+import { isReadLeaseRefusal } from '../ordinaryReadRecovery.mjs';
 import { buildRouterRequest } from '../mcp-proxy/invocationMinter.js';
 import { leaseRouteHardwareAvailability } from '../hardwareAvailability.mjs';
 
@@ -278,8 +279,10 @@ export async function withSelectedRoot({ plan, req, taskId }, dispatch) {
         if (!Number.isInteger(port) || port < 1 || port > 65535) {
             throw Object.assign(new Error('target_inactive'), { status: 503 });
         }
-        const check = () => {
-            if (!commitRoutePlan(plan)) throw Object.assign(new Error('edge_generation_changed'), {
+        const check = (beforeOpen) => {
+            const observed = beforeOpen ? plan.lease.observeCurrent() : commitRoutePlan(plan);
+            beforeOpen?.(observed);
+            if (observed !== true) throw Object.assign(new Error('edge_generation_changed'), {
                 code: 'EDGE_GENERATION_CHANGED', status: 503,
             });
             assertSelectionCurrent(selection);
@@ -308,20 +311,21 @@ export function openRootConnection(selection, check) {
     return { agent, socket };
 }
 
-export async function dispatchAgentRootHttp({ req, res, plan, taskId, agentBody, access, headersForSelection = () => ({}) }) {
+export async function dispatchAgentRootHttp({ req, res, plan, taskId, agentBody, access, beforeOpen, headersForSelection = () => ({}) }) {
     // Relay readiness imports this module while policy storage initializes.
     // Load the policy-backed dispatchers only for an admitted root request.
     const { proxyHttpBuffered, proxyHttpPassthrough } = await import('../routerHandlers.js');
     try {
         return await withSelectedRoot({ plan, req: agentBody === undefined ? req : undefined, taskId }, async (selection, check) => {
+            const checkBeforeOpen = beforeOpen ? () => check(beforeOpen) : check;
             if (agentBody === undefined && !taskId && await serveAgentStaticRequest(req, res, {
                 routeKey: plan.routeKey, hostPath: selection.route.hostPath,
-                confinedExport: selection.copy === 'canary', beforeRead: check, canaryRoute: Boolean(plan.route?.canary),
-                beforeServe: plan.route?.canary ? check : undefined,
+                confinedExport: selection.copy === 'canary', beforeRead: checkBeforeOpen, canaryRoute: Boolean(plan.route?.canary),
+                beforeServe: plan.route?.canary || beforeOpen ? check : undefined,
             })) return;
             const headers = headersForSelection(selection);
             const startedAt = performance.now();
-            const { agent, socket } = openRootConnection(selection, check);
+            const { agent, socket } = openRootConnection(selection, checkBeforeOpen);
             try {
                 const upstream = agentBody === undefined
                     ? proxyHttpPassthrough(req, res, selection.route.hostPort, plan.upstreamPath, headers, {
@@ -363,7 +367,7 @@ export async function dispatchAgentRootHttp({ req, res, plan, taskId, agentBody,
             }
         });
     } catch (error) {
-        if (!error.status) throw error;
+        if (!error.status || isReadLeaseRefusal(error)) throw error;
         res.writeHead(error.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store',
             ...(error.status === 503 && isCanaryProxyError(plan, error) ? { 'Retry-After': '1' } : {}) });
         res.end(JSON.stringify({ error: error.message,

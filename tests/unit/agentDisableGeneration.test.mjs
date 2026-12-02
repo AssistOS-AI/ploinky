@@ -210,6 +210,18 @@ function lifecycleHarness({
 
 const FALLBACK = Object.freeze({ withdrawalRefusal: 'EDGE_WITHDRAWAL_NOT_SUBSET' });
 
+test('ordinary CLI disable still accepts a repository-qualified alias', async () => {
+    const aliased = agentRecord('owner', { alias: 'blue' });
+    const harness = lifecycleHarness({
+        initialRegistry: { aliased_container: aliased, peer: agentRecord('peer') },
+        initialRouting: { routes: { blue: { container: 'aliased_container', repo: 'demo', agent: 'owner', alias: 'blue' } } },
+    });
+    const result = await agents.disableAgent('demo/blue', harness.dependencies);
+    assert.deepEqual(result, { status: 'removed', containerName: 'aliased_container', shortAgentName: 'owner', repoName: 'demo' });
+    assert.deepEqual(harness.registry(), { peer: agentRecord('peer') });
+    assert.deepEqual(harness.removalCalls[0].options.records, { aliased_container: aliased });
+});
+
 test('single disable commits exact registry and route removal before runtime removal and preserves a reused port owner (fallback staging)', async () => {
     const oldRecord = agentRecord('old');
     const currentRecord = agentRecord('current');

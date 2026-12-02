@@ -18,6 +18,8 @@ process.env.PLOINKY_MASTER_KEY = '5'.repeat(64);
 process.env.PLOINKY_WORKSPACE_ROOT = workspace;
 fs.mkdirSync('.ploinky');
 const { handleMarketplaceRoutes, __testables } = await import('../../cli/server/authHandlers/marketplaceRoutes.js');
+const { disableMarketplaceAgent } = await import('../../cli/utils/agents.js');
+const { acquireWorkspaceMutationLease, releaseWorkspaceMutationLease, WORKSPACE_START_LOCK_PATH } = await import('../../cli/utils/runtime/maintenanceLocks.js');
 const lifecycle = await import('../../cli/server/authHandlers/marketplaceAgentLifecycle.mjs');
 const { projectMarketplaceAgent } = await import('../../cli/server/authHandlers/marketplaceProjection.js');
 const { authService, SSO_AUTH_COOKIE_NAME } = await import('../../cli/server/authHandlers/shared.js');
@@ -69,7 +71,7 @@ function mockResponse() {
     return res;
 }
 
-async function send({ method = 'POST', body, session = 'admin-a', prod = false, csrf = true, bearer = false, wait = false, query = '', action = async () => ({}), readManifest = () => ({}), isDraining = () => false, admit = null, routePlan = plan(), loadRegistry = registry, disable = null } = {}) {
+async function send({ method = 'POST', body, session = 'admin-a', prod = false, csrf = true, bearer = false, wait = false, query = '', action = async () => ({}), readManifest = () => ({}), isDraining = () => false, admit = null, routePlan = plan(), loadRegistry = registry, disable, disableAgentDependencies } = {}) {
     const req = Readable.from(method === 'GET' ? [] : [Buffer.from(JSON.stringify(body ?? {}))]);
     req.method = method;
     req.headers = { host: 'explorer.example.test', origin: 'https://explorer.example.test', ...(wait ? {} : { prefer: 'respond-async' }) };
@@ -89,7 +91,8 @@ async function send({ method = 'POST', body, session = 'admin-a', prod = false, 
         loadAgentRegistry: loadRegistry,
         collectContainers: async () => [],
         enableAgentAction: () => assert.fail('a lifecycle action must not enable'),
-        disableAgentAction: disable || (() => assert.fail('a lifecycle action must not disable')),
+        disableAgentAction: disable || (disableAgentDependencies ? undefined : () => assert.fail('a lifecycle action must not disable')),
+        disableAgentDependencies,
         lifecycleAction: (target) => { calls.push(target); return action(target); },
         admitLifecycle: async (target) => {
             await admit?.();
@@ -533,11 +536,49 @@ for (const action of ['restart_agent', 'reinstall_agent']) {
 }
 
 // Disable with several enabled instances.
-async function disableSend(body, { reg = registry(), session } = {}) {
+async function disableSend(body, {
+    reg = registry(), routing = { routes: {} }, session, whileWaiting, duringReconcile, onPreparation,
+} = {}) {
     const disabled = [];
-    const result = await send({ wait: true, body: { action: 'disable_agent', ...body }, loadRegistry: () => reg, session,
-        disable: async (target) => { disabled.push(target); delete reg[target]; return { status: 'removed' }; } });
-    return { ...result, disabled, reg };
+    const mutations = [];
+    const assertLocked = () => {
+        assert.equal(JSON.parse(fs.readFileSync(WORKSPACE_START_LOCK_PATH)).ownerPid, process.pid);
+        assert.equal(JSON.parse(fs.readFileSync(path.join(workspace, '.ploinky/run/network.lock'))).pid, process.pid);
+    };
+    const dependencies = {
+        loadAgentsImpl: () => { assertLocked(); return structuredClone(reg); },
+        readRoutingImpl: () => structuredClone(routing),
+        reconcileCanariesImpl: ({ primaryContainer }) => { duringReconcile?.(reg, primaryContainer); return []; },
+        snapshotSourcesImpl: () => ({}),
+        withApplyLock: callback => callback({}),
+        readPreparationOwner: () => onPreparation?.(reg) || null,
+        disableBusyRetryMs: 1,
+        retireNoWaitMarkersImpl: () => { mutations.push('retire-markers'); },
+        commitWithdrawal(next) {
+            assertLocked();
+            mutations.push('withdraw');
+            reg = structuredClone(next.agents);
+            routing = structuredClone(next.routing);
+            return { selector: { state: 'active' } };
+        },
+        inactivateGeneration: () => assert.fail('unexpected fallback'),
+        classifyRecordRuntimeImpl: () => ({ kind: 'container' }),
+        stopAndRemoveImpl: name => { assertLocked(); disabled.push(name); return [name]; },
+        containerExistsImpl: () => false,
+    };
+    const result = await send({
+        wait: true, body: { action: 'disable_agent', ...body }, loadRegistry: () => reg, session,
+        disableAgentDependencies: dependencies,
+        disable: whileWaiting && (async admission => {
+            const lease = await acquireWorkspaceMutationLease({ operation: 'fixture-registration' });
+            try {
+                const pending = disableMarketplaceAgent(admission, dependencies);
+                whileWaiting(reg);
+                return pending;
+            } finally { releaseWorkspaceMutationLease(lease); }
+        }),
+    });
+    return { ...result, disabled, reg, routing, mutations };
 }
 
 test('disable_agent of several instances needs the instance and disables exactly that record', async () => {
@@ -572,7 +613,7 @@ test('disable_agent refuses an instance that is not a record of that agent, or n
     }
 });
 
-test('disable_agent disables a single record by its container name, and a static or unknown agent by ref', async () => {
+test('disable_agent removes an exact single record and refuses an unknown source', async () => {
     const single = await disableSend({ agentRef: 'repo/alpha' });
     assert.equal(single.res.status, 200);
     assert.deepEqual(single.disabled, ['c_alpha']);
@@ -582,15 +623,139 @@ test('disable_agent disables a single record by its container name, and a static
     const alias = await disableSend({ agentRef: 'repo/alpha' }, { reg });
     assert.deepEqual(alias.disabled, ['c_alpha'], 'an alias equal to the agent name of another record is never picked');
     const none = await disableSend({ agentRef: 'repo/unknown' });
-    assert.deepEqual(none.disabled, ['repo/unknown']);
+    assert.deepEqual([none.res.status, none.res.body.error, none.disabled, none.mutations], [409, 'agent_disable_blocked', [], []]);
+});
+
+test('a same-repository alias cannot substitute for an unregistered Marketplace source', async () => {
+    const reg = { c_peer: record('peer', { alias: 'requested' }), c_other: record('requested', { repoName: 'other' }) };
+    const routing = { routes: { requested: { agent: 'peer', repo: 'repo', alias: 'requested', container: 'c_peer' } } };
+    __testables.marketplaceDependencyStatus.set('repo/requested', { status: 'failed' });
+    const answer = await disableSend({ agentRef: 'repo/requested' }, { reg, routing });
+    assert.deepEqual([answer.res.status, answer.res.body.error, answer.res.body.message], [409, 'agent_disable_blocked', 'not-found']);
+    assert.deepEqual([answer.disabled, answer.mutations, answer.reg, answer.routing], [[], [], reg, routing]);
+    assert.ok(__testables.marketplaceDependencyStatus.delete('repo/requested'));
+});
+
+test('registered Disable follows the persisted static owner when another record has its name as an alias', async () => {
+    const reg = {
+        static_alpha: record('alpha'), c_peer: record('peer', { alias: 'alpha' }),
+        _config: { static: { agent: 'alpha' }, retained: true },
+    };
+    const routing = {
+        static: { agent: 'repo/alpha', container: 'static_alpha' },
+        routes: { alpha: { repo: 'repo', agent: 'alpha', container: 'static_alpha' } },
+    };
+    const peer = await disableSend({ agentRef: 'repo/peer' }, { reg, routing });
+    assert.deepEqual([peer.res.status, peer.disabled], [200, ['c_peer']]);
+    assert.deepEqual(peer.reg, { static_alpha: reg.static_alpha, _config: reg._config });
+    assert.deepEqual(peer.routing, routing);
+    const owner = await disableSend({ agentRef: 'repo/alpha' }, { reg, routing });
+    assert.deepEqual([owner.res.status, owner.disabled], [200, ['static_alpha']]);
+    assert.deepEqual(owner.reg, { c_peer: reg.c_peer, _config: { retained: true } });
+    assert.deepEqual(owner.routing, { routes: {} });
+
+    const aliasRoute = { repo: 'repo', agent: 'peer', alias: 'alpha', container: 'c_peer' };
+    const selected = await disableSend({ agentRef: 'repo/peer' }, {
+        reg: { ...reg, _config: { static: { agent: 'repo/peer' } } },
+        routing: { static: { agent: 'repo/peer', container: 'c_peer' }, routes: { alpha: aliasRoute } },
+    });
+    assert.deepEqual([selected.res.status, selected.reg, selected.routing], [200, { static_alpha: reg.static_alpha }, { routes: {} }]);
+    const conflicting = await disableSend({ agentRef: 'repo/peer' }, {
+        reg, routing: { static: { agent: 'repo/alpha', container: 'c_peer' }, routes: { alpha: aliasRoute } },
+    });
+    assert.deepEqual([conflicting.res.status, conflicting.res.body.error, conflicting.reg, conflicting.disabled, conflicting.mutations],
+        [409, 'agent_disable_blocked', reg, [], []]);
+});
+
+test('a replacement while Disable waits for the workspace lease cannot inherit a key', async () => {
+    for (const field of ['repoName', 'agentName', 'alias', 'instanceId', 'enableGeneration', 'containerId', 'launchId']) {
+        const reg = { c_alpha: record('alpha', { containerId: 'old-id', launchId: 'old-launch' }) };
+        const answer = await disableSend({ agentRef: 'repo/alpha', instance: 'c_alpha' }, {
+            reg, whileWaiting: current => { current.c_alpha[field] = 'replacement'; },
+        });
+        assert.deepEqual([answer.res.status, answer.res.body.error], [409, 'agent_instance_not_found'], field);
+        assert.deepEqual([answer.reg.c_alpha[field], answer.disabled, answer.mutations], ['replacement', [], []], field);
+    }
+});
+
+test('a registration that arrives during the wait neither upgrades static-only admission nor wins an omitted selection', async () => {
+    for (const registered of [false, true]) {
+        const reg = { _config: { static: { agent: 'repo/alpha' } } };
+        if (registered) reg.c_alpha = record('alpha');
+        const answer = await disableSend({ agentRef: 'repo/alpha' }, {
+            reg, whileWaiting: current => { current.c_new = record('alpha', { alias: 'new' }); },
+        });
+        assert.deepEqual([answer.res.status, answer.res.body.error],
+            [409, registered ? 'agent_instance_required' : 'agent_disable_blocked']);
+        assert.deepEqual([answer.reg, answer.disabled, answer.mutations], [reg, [], []]);
+    }
+    const reg = { c_alpha: record('alpha'), _config: { static: { agent: 'repo/alpha' } } };
+    const removed = await disableSend({ agentRef: 'repo/alpha' }, { reg, whileWaiting: current => { delete current.c_alpha; } });
+    assert.deepEqual([removed.res.status, removed.res.body.error, removed.reg, removed.mutations],
+        [409, 'agent_instance_not_found', reg, []]);
+});
+
+test('Disable rechecks the generation after canary reconciliation and on edge preparation retries', async () => {
+    for (const boundary of ['duringReconcile', 'onPreparation']) {
+        const reg = { c_alpha: record('alpha') };
+        const answer = await disableSend({ agentRef: 'repo/alpha' }, { reg, [boundary]: current => {
+            current.c_alpha.enableGeneration = 'replaced';
+            return { pid: process.pid };
+        } });
+        assert.deepEqual([answer.res.status, answer.res.body.error, answer.reg.c_alpha.enableGeneration, answer.disabled, answer.mutations],
+            [409, 'agent_instance_not_found', 'replaced', [], []], boundary);
+    }
+});
+
+test('an explicitly selected instance keeps the dependency outcome when a peer arrives while waiting', async () => {
+    __testables.marketplaceDependencyStatus.set('repo/alpha', { status: 'failed' });
+    const answer = await disableSend({ agentRef: 'repo/alpha', instance: 'c_alpha' }, {
+        reg: { c_alpha: record('alpha') },
+        whileWaiting: current => { current.c_new = record('alpha', { alias: 'new' }); },
+    });
+    assert.deepEqual([answer.res.status, answer.disabled, Object.keys(answer.reg)], [200, ['c_alpha'], ['c_new']]);
+    assert.equal('remainingInstances' in answer.res.body.result, false);
+    assert.ok(__testables.marketplaceDependencyStatus.delete('repo/alpha'));
+});
+
+test('legacy static-only Disable requires exact source ownership without a conflicting container or route', async () => {
+    const route = { agent: 'repo/alpha', container: 'c_static' };
+    for (const [agent, routed, owner, routes, accepted] of [
+        ['repo/alpha', undefined, undefined, {}, true],
+        ['repo:alpha', undefined, undefined, {}, true],
+        ['alpha', route, undefined, {}, true],
+        ['alpha', undefined, undefined, { alpha: { repo: 'repo', agent: 'alpha', container: 'c_static' } }, true],
+        ['alpha', undefined, undefined, {}, false],
+        ['OTHER/alpha', route, undefined, {}, false],
+        ['repo/alpha', route, record('peer', { alias: 'alpha' }), {}, false],
+        ['repo/alpha', route, record('alpha', { canaryOf: 'primary' }), {}, false],
+        ['repo/alpha', { ...route, container: 'other' }, undefined, {}, false],
+        ['repo/alpha', { ...route, agent: 'other/alpha' }, undefined, {}, false],
+        ['repo/alpha', route, undefined, { peer: { repo: 'other', agent: 'alpha', container: 'c_static' } }, false],
+    ]) {
+        const reg = { _config: { unrelated: true, static: { agent, container: 'c_static' } }, c_peer: record('peer') };
+        if (owner) reg.c_static = owner;
+        const routing = { routes, ...(routed ? { static: routed } : {}) };
+        const answer = await disableSend({ agentRef: 'repo/alpha' }, { reg, routing });
+        assert.deepEqual([answer.res.status, answer.disabled], [accepted ? 200 : 409, accepted ? ['c_static'] : []], JSON.stringify(reg));
+        if (accepted) {
+            assert.deepEqual(answer.reg, { _config: { unrelated: true }, c_peer: reg.c_peer });
+            assert.equal(answer.res.body.result.status, 'static-removed');
+        } else {
+            assert.equal(answer.res.body.error, 'agent_disable_blocked');
+            assert.deepEqual([answer.reg, answer.routing, answer.mutations], [reg, routing, []]);
+        }
+    }
 });
 
 test('duplicate records of one alias are disabled individually, and still refused by Restart and Reinstall', async () => {
     const unnamed = await disableSend({ agentRef: 'repo/twin' });
     assert.deepEqual([unnamed.res.status, unnamed.res.body.error, unnamed.disabled], [409, 'agent_instance_required', []]);
-    const second = await disableSend({ agentRef: 'repo/twin', instance: 'c_twin_2' });
+    const routing = { routes: { twin: { agent: 'twin', repo: 'repo', container: 'c_twin_1' } } };
+    const second = await disableSend({ agentRef: 'repo/twin', instance: 'c_twin_2' }, { routing });
     assert.deepEqual([second.res.status, second.disabled], [200, ['c_twin_2']]);
     assert.ok(second.reg.c_twin_1);
+    assert.deepEqual(second.routing, routing, 'the route still belongs to the surviving registry key');
     const restart = await send({ wait: true, body: { action: 'restart_agent', agentRef: 'repo/twin' } });
     assert.deepEqual([restart.res.status, restart.res.body.error, restart.calls], [409, 'agent_instance_ambiguous', []]);
 });

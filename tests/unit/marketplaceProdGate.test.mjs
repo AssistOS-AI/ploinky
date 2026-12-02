@@ -187,7 +187,7 @@ test('under PROD enable_agent and disable_agent behave as today', async () => {
     const disable = await send({ resource: 'agents', body: { action: 'disable_agent', agentRef: 'repo/worker' }, prod: true });
     assert.equal(disable.res.status, 200, JSON.stringify(disable.res.body));
     assert.deepEqual(calls.enable, ['repo/worker']);
-    assert.deepEqual(calls.disable, ['repo/worker']);
+    assert.deepEqual(calls.disable, [{ agentRef: 'repo/worker', identity: null }]);
     // The response is the same shape as without PROD.
     const off = await send({ resource: 'agents', body: { action: 'enable_agent', agentRef: 'repo/worker', mode: 'global' }, prod: false });
     assert.equal(off.res.status, 200);

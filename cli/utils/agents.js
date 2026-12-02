@@ -1299,7 +1299,7 @@ function routeKeyForEnabledRecord(record) {
     return String(record?.alias || record?.agentName || '').trim();
 }
 
-function removeDisabledRoutes(routing, disabledRecords) {
+function removeDisabledRoutes(routing, disabledRecords, exactRemaining) {
     const next = routing && typeof routing === 'object' ? routing : { routes: {} };
     next.routes = next.routes && typeof next.routes === 'object' ? next.routes : {};
     for (const { containerName, record } of disabledRecords) {
@@ -1309,7 +1309,10 @@ function removeDisabledRoutes(routing, disabledRecords) {
             && String(route.repo || '') === String(record?.repoName || '')
             && String(route.agent || '') === String(record?.agentName || '')
             && String(route.alias || '') === String(record?.alias || '');
-        if (route && (String(route.container || '') === containerName || exactOwner)) {
+        const ownsUnboundRoute = exactOwner && (!exactRemaining || (!route.container
+            && !Object.values(exactRemaining).some(other => other?.type === 'agent'
+                && !isCanaryRecord(other) && routeKeyForEnabledRecord(other) === routeKey)));
+        if (route && (String(route.container || '') === containerName || ownsUnboundRoute)) {
             delete next.routes[routeKey];
         }
         if (String(next.static?.container || '') === containerName) {
@@ -1468,6 +1471,7 @@ function rollBackRefusedAgentDisable(prepared, snapshot, refusal, {
 // committed after physical removal; contention is left to the caller's retry.
 function stageAgentDisableGeneration(map, disabledRecords, {
     reason,
+    exactMarketplaceSelection = false,
     inactivateGeneration = inactivateEdgeRoutingGeneration,
     saveAgentsImpl = saveAgents,
     readRoutingImpl = loadRoutingConfig,
@@ -1491,7 +1495,7 @@ function stageAgentDisableGeneration(map, disabledRecords, {
                 ? { containerName, record }
                 : containerName
         )));
-        const routing = removeDisabledRoutes(readRoutingImpl(), disabledRecords);
+        const routing = removeDisabledRoutes(readRoutingImpl(), disabledRecords, exactMarketplaceSelection ? map : null);
         try {
             const withdrawn = commitWithdrawal({
                 withdraw: disabledRecords.map(({ containerName }) => ({ containerName, mode: 'remove' })),
@@ -1764,6 +1768,111 @@ export async function disableAgent(agentRef, dependencies = {}) {
     ));
 }
 
+function marketplaceSourceRecords(map, repoName, agentName) {
+    return Object.entries(map || {}).filter(([key, record]) => key !== '_config'
+        && record?.type === 'agent' && !isCanaryRecord(record)
+        && record.repoName === repoName && record.agentName === agentName);
+}
+
+// Marketplace identifies a source and optionally a registry key. Snapshot just
+// the registered identity so an intervening replacement cannot inherit admission.
+export function admitMarketplaceDisable(map, { agentRef, instance }) {
+    const source = parseQualifiedAgentReference(agentRef);
+    if (!source.qualified || source.malformed) return { status: 'not-found' };
+    const records = marketplaceSourceRecords(map, source.repoName, source.agentName);
+    if (instance === undefined && records.length > 1) return { status: 'agent_instance_required' };
+    const selected = instance === undefined ? records[0] : records.find(([key]) => key === instance);
+    if (!selected && instance !== undefined) return { status: 'agent_instance_not_found' };
+    let identity = null;
+    if (selected) {
+        const [containerName, { repoName, agentName, alias, instanceId, enableGeneration, containerId, launchId }] = selected;
+        identity = { containerName, repoName, agentName, alias: alias || '', instanceId, enableGeneration, containerId, launchId };
+    }
+    return { agentRef, ...(instance === undefined ? {} : { instance }), identity };
+}
+
+export async function disableMarketplaceAgent(admission, dependencies = {}) {
+    const { repoName: targetRepo, agentName: targetAgent, qualified, malformed } = parseQualifiedAgentReference(admission.agentRef);
+    if (!qualified || malformed) return { status: 'not-found' };
+    return withAgentDisableRetry('agent-disable', dependencies, () => disableAgentLocked({
+        input: admission.agentRef, hasNamespace: true, targetRepo, targetAgent, admission,
+    }, dependencies));
+}
+
+function resolveMarketplaceDisableMatches(map, { admission }) {
+    const current = admitMarketplaceDisable(map, admission);
+    if (current.status) return current;
+    if (!isDeepStrictEqual(admission.identity, current.identity)) {
+        return { status: admission.identity ? 'agent_instance_not_found' : 'not-found' };
+    }
+    const key = current.identity?.containerName;
+    return { matches: key ? [[key, map[key]]] : [] };
+}
+
+function staticReferenceNames(reference, containerName, record) {
+    if (typeof reference !== 'string' || !reference) return false;
+    const source = parseQualifiedAgentReference(reference);
+    if (source.qualified) return source.repoName === record.repoName && source.agentName === record.agentName;
+    return reference === record.agentName || reference === record.alias || reference === containerName;
+}
+
+// A configured bare name can be both a primary source and another
+// registration's alias. Prefer the persisted static container and route.
+function marketplaceRegisteredStaticOwner(map, [key, record], readRouting) {
+    const configured = map._config?.static;
+    if (!configured) return {};
+    const routing = readRouting();
+    const routed = routing?.static;
+    const containers = [configured.container, routed?.container].filter(Boolean);
+    const claimed = containers.includes(key);
+    const conflict = claimed ? { status: 'not-found' } : {};
+    if (containers.some(name => name !== key)
+        || !staticReferenceNames(configured.agent, key, record)
+        || (routed?.agent && !staticReferenceNames(routed.agent, key, record))) return conflict;
+    const route = routing?.routes?.[routeKeyForEnabledRecord(record)];
+    if (route && ((route.container && route.container !== key) || (route.repo && route.repo !== record.repoName)
+        || (route.agent && route.agent !== record.agentName) || (route.alias && route.alias !== record.alias))) return conflict;
+    if (claimed) return { containerName: key };
+    // A qualified source selects its primary unless the static container
+    // identifies an alias. A bare alias needs its matching route or exact key.
+    if (record.alias && configured.agent !== record.alias && configured.agent !== key) return {};
+    if (route?.container === key && route.repo === record.repoName && route.agent === record.agentName) {
+        return { containerName: key };
+    }
+    if (record.alias && configured.agent !== key) return {};
+    const candidates = Object.entries(map).filter(([name, other]) => other?.type === 'agent' && !isCanaryRecord(other)
+        && staticReferenceNames(configured.agent, name, other)
+        && (!routed?.agent || staticReferenceNames(routed.agent, name, other))
+        && (!other.alias || configured.agent === other.alias || configured.agent === name));
+    return candidates.length === 1 && candidates[0][0] === key ? { containerName: key } : {};
+}
+
+// Without a registry record a bare configured name could belong to any repo.
+// Only its qualified source or a corroborating route can authorize this path.
+function ownsMarketplaceStatic(map, { targetRepo, targetAgent }, readRouting) {
+    const configured = map?._config?.static;
+    const isSource = (ref) => {
+        const source = parseQualifiedAgentReference(String(ref || ''));
+        return source.repoName === targetRepo && source.agentName === targetAgent;
+    };
+    if (!isSource(configured?.agent) && configured?.agent !== targetAgent) return false;
+    const routing = readRouting();
+    const routed = routing?.static;
+    if (routed?.agent && !isSource(routed.agent) && routed.agent !== targetAgent) return false;
+    if (configured.container && routed?.container && configured.container !== routed.container) return false;
+    const container = configured.container || routed?.container;
+    if (container && Object.hasOwn(map, container)) return false;
+    let corroborated = isSource(routed?.agent);
+    for (const [key, route] of Object.entries(routing?.routes || {})) {
+        if (key !== targetAgent && !(container && route?.container === container)) continue;
+        if (route?.repo !== targetRepo || route.agent !== targetAgent
+            || (container && route.container && route.container !== container)
+            || (route.container && Object.hasOwn(map, route.container))) return false;
+        corroborated = true;
+    }
+    return isSource(configured.agent) || corroborated;
+}
+
 function resolveDisableMatches(map, { input, hasNamespace, targetRepo, targetAgent }) {
     const directRecord = (map && map[input] && map[input].type === 'agent' && !isCanaryRecord(map[input])) ? map[input] : null;
     const entries = Object.entries(map || {})
@@ -1801,7 +1910,7 @@ function resolveDisableMatches(map, { input, hasNamespace, targetRepo, targetAge
     return { matches, directRecord };
 }
 
-async function reconcileDisableTargets(map, targets, dependencies) {
+async function reconcileDisableTargets(map, targets, dependencies, reload = false) {
     const reconcile = dependencies.reconcileCanariesImpl || reconcileCanaries;
     let changed = false;
     for (const primaryContainer of targets) {
@@ -1817,7 +1926,7 @@ async function reconcileDisableTargets(map, targets, dependencies) {
     }
     // Teardown published a registry without the secondaries. Stage disable
     // from that publication, or its write would restore their old records.
-    return changed ? (dependencies.loadAgentsImpl || loadAgents)() : map;
+    return changed || (reload && targets.length) ? (dependencies.loadAgentsImpl || loadAgents)() : map;
 }
 
 async function disableAgentLocked(selection, dependencies) {
@@ -1828,12 +1937,27 @@ async function disableAgentLocked(selection, dependencies) {
     const abortPreparation = dependencies.abortPreparation || abortEdgeRoutingPreparation;
     const snapshotSources = dependencies.snapshotSourcesImpl || snapshotDisableSources;
     const initial = loadAgentsImpl();
-    let { matches, directRecord } = resolveDisableMatches(initial, selection);
-    const targets = matches.length === 1 ? [matches[0][0]] : [];
-    const map = await reconcileDisableTargets(initial, targets, dependencies);
-    if (map !== initial) ({ matches, directRecord } = resolveDisableMatches(map, selection));
+    const exact = Boolean(selection.admission);
+    const resolve = exact ? resolveMarketplaceDisableMatches : resolveDisableMatches;
+    let resolved = resolve(initial, selection);
+    if (resolved.status) return resolved;
+    const targets = resolved.matches.length === 1 ? [resolved.matches[0][0]] : [];
+    const map = await reconcileDisableTargets(initial, targets, dependencies, exact);
+    if (exact || map !== initial) resolved = resolve(map, selection);
+    if (resolved.status) return resolved;
+    const { matches, directRecord } = resolved;
     const config = (map && typeof map._config === 'object') ? map._config : null;
-    const staticRegistration = configuredStaticRegistration(map, config, dependencies.readRoutingImpl);
+    if (exact && !matches.length && !ownsMarketplaceStatic(map, selection, dependencies.readRoutingImpl || loadRoutingConfig)) {
+        return { status: 'not-found', requested: input };
+    }
+    let staticRegistration = null;
+    if (matches.length && exact) {
+        const owner = marketplaceRegisteredStaticOwner(map, matches[0], dependencies.readRoutingImpl || loadRoutingConfig);
+        if (owner.status) return owner;
+        staticRegistration = owner.containerName;
+    } else if (matches.length) {
+        staticRegistration = configuredStaticRegistration(map, config, dependencies.readRoutingImpl);
+    }
 
     const clearStaticConfig = ({ repoName, shortName, containerName, rawInput }) => {
         if (!config || !config.static) return false;
@@ -1879,6 +2003,7 @@ async function disableAgentLocked(selection, dependencies) {
             const sourceSnapshot = snapshotSources();
             const prepared = stageAgentDisableGeneration(map, disabledStaticRecords, {
                 ...dependencies,
+                exactMarketplaceSelection: exact,
                 inactivateGeneration,
                 reason: 'agent-disable-static-prepare',
             });
@@ -1924,6 +2049,7 @@ async function disableAgentLocked(selection, dependencies) {
             }
             return {
                 status: 'static-removed',
+                ...(exact ? { remainingInstances: 0 } : {}),
                 requested: input
             };
         }
@@ -1956,6 +2082,7 @@ async function disableAgentLocked(selection, dependencies) {
     const sourceSnapshot = snapshotSources();
     const prepared = stageAgentDisableGeneration(map, disabledRecords, {
         ...dependencies,
+        exactMarketplaceSelection: exact,
         inactivateGeneration,
         reason: 'agent-disable-prepare',
     });
@@ -2009,6 +2136,7 @@ async function disableAgentLocked(selection, dependencies) {
 
     return {
         status: 'removed',
+        ...(exact ? { remainingInstances: marketplaceSourceRecords(map, targetRepo, targetAgent).length } : {}),
         containerName,
         shortAgentName: record.agentName,
         repoName: record.repoName

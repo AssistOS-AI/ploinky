@@ -158,8 +158,8 @@ function currentRouterInventory(historical, readSource) {
   const current = buildLiveSessionsRouterInventory(historical, readSource('cli/server/handlers/webtty.js'));
   const file = 'cli/server/RoutingServer.js';
   const bytes = readSource(file);
-  const sourceBlobSha256 = 'ea829d41454b1b5e7afa5b786c2b6dd687a0fe97c89548b33656937ca18d2aec';
-  const line = 471;
+  const sourceBlobSha256 = '193e132f70473b3eaaff975aea4ca6e43f15e99915d3716e1e55d0e24d2aabf3';
+  const line = 476;
   const path = '/api/router/canary/status';
   const anchor = `if (requestedUrl.pathname === '${path}' && routePlan.hostSelection?.kind === 'control') {`;
   assert.equal(createHash('sha256').update(bytes).digest('hex'), sourceBlobSha256, 'UNREVIEWED_CANARY_STATUS_SOURCE');
@@ -179,8 +179,8 @@ function currentRouterInventory(historical, readSource) {
 function marketplaceLifecycleRows(readSource) {
   const file = 'cli/server/authHandlers/marketplaceRoutes.js';
   const bytes = readSource(file);
-  const sourceBlobSha256 = '0c69351619d2e31510a75881af52a1dc24f077dd501628b8e59f9cc4dee84b4e';
-  const line = 1410;
+  const sourceBlobSha256 = 'f142d3ab3d7c12a4fd7eb28a45efb94ef1a3a9265153380fc637c5044f35a1fd';
+  const line = 1409;
   const anchor = '} else if (isMarketplaceLifecycleAction(action)) {';
   assert.equal(createHash('sha256').update(bytes).digest('hex'), sourceBlobSha256, 'UNREVIEWED_MARKETPLACE_LIFECYCLE_SOURCE');
   assert.equal(bytes.toString().split('\n')[line - 1]?.trim(), anchor, 'MARKETPLACE_LIFECYCLE_STATEMENT_MISMATCH');
