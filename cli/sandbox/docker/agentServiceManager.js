@@ -228,6 +228,7 @@ import {
     prepareWithdrawnReplacementEdgeRoutingGeneration,
     withEdgeGenerationApplyLock,
 } from '../edgeGeneration.js';
+import { TargetedLifecycleRefusal } from '../targetedLifecycle.mjs';
 import { readRoutingConfig, writeRoutingConfig } from '../../server/routingFile.js';
 import {
     attestRouterAuthority,
@@ -3477,6 +3478,8 @@ export function coordinateReplacementRuntimeIdentity({
     runtimeNetwork = null,
     predecessorContainerId = '',
     portMappings = [],
+    targetedPublication = null,
+    sandboxRuntime = false,
 } = {}, {
     assertNetworkCapability = assertNetworkLifecycleCapability,
     prepare = prepareAdditiveEdgeRoutingGeneration,
@@ -3534,19 +3537,29 @@ export function coordinateReplacementRuntimeIdentity({
                     withdraw: [{
                         containerName: exactContainerName,
                         mode: 'drain',
-                        drainOwner: {
+                        // An owner admits the Watchdog's own restart of a failed
+                        // replacement, which may change routing of the whole
+                        // workspace. A one-instance operation records none, so
+                        // only another explicit restart recovers it.
+                        ...(targetedPublication && !sandboxRuntime ? {} : { drainOwner: {
                             containerName: exactContainerName,
                             instanceId: String(existingRecord?.instanceId || ''),
                             enableGeneration: String(existingRecord?.enableGeneration || ''),
                             reason: 'replacement',
-                        },
+                        } }),
                     }],
                     reason: `${coordinationReason}:withdraw`,
                     applyLockCapability,
+                    ...(targetedPublication ? { pinManifests: true } : {}),
                 });
                 withdrawnRotation = true;
             } catch (error) {
                 if (edgeWithdrawalRefusalDisposition(error) === 'defer') throw error;
+                if (targetedPublication) {
+                    throw new TargetedLifecycleRefusal('edge_targeted_publication_refused',
+                        'This agent cannot be replaced without a routing change of the whole workspace, so nothing was changed. Run ploinky reinstall for this agent on the host.',
+                        { cause: error });
+                }
                 inactivate(coordinationReason, { applyLockCapability });
             }
         }
@@ -3585,6 +3598,7 @@ export function coordinateReplacementRuntimeIdentity({
                 routing,
                 reason: coordinationReason,
                 applyLockCapability,
+                ...(targetedPublication ? { targetedPublication } : {}),
             });
             return;
         }
@@ -3600,6 +3614,7 @@ export function coordinateReplacementRuntimeIdentity({
                 agents,
                 reason: coordinationReason,
                 applyLockCapability,
+                ...(targetedPublication ? { targetedPublication } : {}),
             });
             return;
         }
@@ -3710,6 +3725,8 @@ export function resolveReplacementRuntimeIdentity({
     runtimeNetwork = null,
     predecessorContainerId = '',
     portMappings = [],
+    targetedPublication = null,
+    sandboxRuntime = false,
 } = {}, dependencies = {}) {
     if (!targetedRestart && !preservePreparedRegistryRecord
         && existingRuntime && !recreateReason) {
@@ -3740,6 +3757,8 @@ export function resolveReplacementRuntimeIdentity({
             runtimeNetwork,
             predecessorContainerId,
             portMappings,
+            targetedPublication,
+            sandboxRuntime,
         }, dependencies);
     }
     if (targetedRestart || preservePreparedRegistryRecord) {
@@ -4191,6 +4210,8 @@ function ensureAgentService(agentName, manifest, agentPath, options = {}) {
                 preservePreparedRegistryRecord,
                 requestedInstanceId: String(options.instanceId || existingRecord.instanceId || ''),
                 requestedEnableGeneration: String(options.enableGeneration || existingRecord.enableGeneration || ''),
+                targetedPublication: options.targetedPublication || null,
+                sandboxRuntime: true,
             }, { preparationLease: options.preparationLease });
             sandboxRuntimeIdentity = runtimeIdentity;
             sandboxStagedRegistryRecord = capturePreparedRegistryRecord(containerName, runtimeIdentity);
@@ -4698,6 +4719,7 @@ function ensureAgentService(agentName, manifest, agentPath, options = {}) {
                 ? runtimeNetworkPlan.requiresManagedNetwork
                 : options.stageAlongsidePredecessor === true)
             : options.preserveActiveAuthorization === true,
+        targetedPublication: options.targetedPublication || null,
     };
     const runtimeIdentity = resolveReplacementRuntimeIdentity({
         containerName,

@@ -19,7 +19,7 @@ import { admitManifestRuntimeCapabilities, hardwareLimitsHashOf } from '../runti
 import { waitForManifestReadiness, activatePreparedRuntimeAfterReadiness, cleanupFailedPreparedRuntime, admitWorkspaceGraphRuntimeCapabilities } from '../../commands/workspaceUtil.js';
 import { prepareTargetedAgentRestart, commitTargetedAgentRestart, cleanupFailedTargetedAgentRestart } from '../../commands/targetedAgentRestart.js';
 import { readRoutingConfig, mergeRoutingConfig } from '../../server/routingFile.js';
-import { commitWithdrawalEdgeRoutingGeneration, withEdgeGenerationApplyLock } from '../edgeGeneration.js';
+import { assertTargetedManifest, captureTargetedPublication, commitWithdrawalEdgeRoutingGeneration, withEdgeGenerationApplyLock } from '../edgeGeneration.js';
 import { buildAvailabilityProjection, markRouteHardwareUnavailable } from '../../server/hardwareAvailability.mjs';
 import { findHardwareOutcome, assertRepresentableIdentity, HardwareLimitsError } from './errors.mjs';
 import { blockingEdgesFromGraph, classifyAvailability } from './outcomes.mjs';
@@ -212,11 +212,12 @@ function reportKeptTargetedSuccessor(error, kept, agent) {
 
 // Mark a refused instance's routes unavailable in the active generation
 // without an inactive window (W9, D3 'unavailable').
-function withdrawUnavailableRuntime({ containerName, projection }) {
+function withdrawUnavailableRuntime({ containerName, projection, pinManifests = false }) {
     return withEdgeGenerationApplyLock((applyLockCapability) => commitWithdrawalEdgeRoutingGeneration({
         withdraw: [{ containerName, mode: 'unavailable', projection }],
         reason: `hardware-apply-refused:${containerName}`,
         applyLockCapability,
+        ...(pinManifests ? { pinManifests } : {}),
     }));
 }
 
@@ -225,9 +226,11 @@ export async function reconcileExactHardwareInstance(captured, {
     deadline = Date.now() + 15 * 60 * 1000,
     authorize = () => true, isCancelled = () => false, mpsLaunch = null, onMpsPlan = () => {}, onMpsResult = () => {},
     acceptedFailedDrain: acceptedFailedDrainInput = null,
+    targetedOnly = false, targetedPublication = null, readinessKind = 'reinstall',
 } = {}, {
     loadRegistry = readAgentRegistrySnapshot, loadPlan = readPlan, readPolicy = defaultPolicy,
     policyCheck = assertHardwareApplyInputs, maintenance = withMaintenanceLock, network = withNetworkLifecycleLock,
+    coordinate = coordinateMpsLifecycle, capturePublication = captureTargetedPublication,
     prepare = prepareTargetedAgentRestart, ensure = ensureAgentService, readiness = waitForManifestReadiness,
     commit = commitTargetedAgentRestart, activate = activatePreparedRuntimeAfterReadiness,
     cleanupTargeted = cleanupFailedTargetedAgentRestart, cleanupPrepared = cleanupFailedPreparedRuntime,
@@ -266,11 +269,17 @@ export async function reconcileExactHardwareInstance(captured, {
             phase = 'apply';
             const gpuClient = Boolean(plan.runtimeAdmission?.descriptor?.hardwareGpu);
             if (plan.hardwareOutcome) throw new HardwareLimitsError(plan.hardwareOutcome);
+            // A one-instance operation is decided before anything is drained, removed or launched.
+            const publication = targetedOnly
+                ? (targetedPublication ? assertTargetedManifest(targetedPublication, plan.manifest)
+                    : capturePublication({ containerName: captured.key, agentPath: plan.agentPath, manifest: plan.manifest }))
+                : null;
             const priorMps = readAppliedObservation(captured.key, captured.record.containerId);
             if (!hasMpsLaunch(mpsLaunch) && (plan.runtimeAdmission?.descriptor?.hardwareGpu || priorMps?.mpsGeneration)) {
                 if (acceptedFailedDrain) throw acceptanceRefused(`A refused targeted drain of GPU/MPS client ${captured.key} cannot be accepted by restart.`);
                 phase = 'mps-coordination';
-                return await coordinateMpsLifecycle({ target: captured, options: { origin, expectedToken: capturedToken, deadline, authorize, isCancelled, onMpsPlan, onMpsResult, networkLifecycleCapability: capability },
+                return await coordinate({ target: captured, options: { origin, expectedToken: capturedToken, deadline, authorize, isCancelled, onMpsPlan, onMpsResult, networkLifecycleCapability: capability, readinessKind,
+                    ...(targetedOnly ? { targetedOnly, targetedPublication: publication } : {}) },
                     launchTarget: (next) => reconcileExactHardwareInstance(captured, next) });
             }
             const routeKey = captured.record.alias || captured.record.agentName;
@@ -282,6 +291,7 @@ export async function reconcileExactHardwareInstance(captured, {
                 check();
                 phase = 'restart-preparation';
                 transition = await prepare({ containerName: captured.key, routeKey, repoName: captured.record.repoName, shortAgentName: captured.record.agentName, record: captured.record, networkLifecycleCapability: capability, agentPath: plan.agentPath,
+                    ...(publication ? { targetedPublication: publication } : {}),
                     ...(acceptedFailedDrain ? { acceptedFailedDrain } : {}) });
                 phase = 'apply';
             } else if (acceptedFailedDrain) {
@@ -302,10 +312,11 @@ export async function reconcileExactHardwareInstance(captured, {
                 ...(transition ? { instanceId: transition.identity.instanceId, enableGeneration: transition.identity.enableGeneration, targetedRestart: transition.targetedRestart } : {}),
                 beforeHardwareMutation: checkPolicy,
                 mpsLaunch,
+                ...(publication ? { targetedOnly, targetedPublication: publication } : {}),
             });
             if (mpsLaunch && gpuClient) trackMpsRuntimePending(result, { mpsLaunch, key: captured.key });
             phase = 'readiness';
-            await readiness({ key: captured.key, label: captured.record.agentName, kind: 'reinstall', manifest: plan.manifest, route: { container: result.containerName, hostPort: result.hostPort || 0 } }, { deadline, beforeProbe: checkPolicy });
+            await readiness({ key: captured.key, label: captured.record.agentName, kind: readinessKind, manifest: plan.manifest, route: { container: result.containerName, hostPort: result.hostPort || 0 } }, { deadline, beforeProbe: checkPolicy });
             phase = 'apply';
             checkPolicy();
             phase = 'verify';
@@ -330,12 +341,12 @@ export async function reconcileExactHardwareInstance(captured, {
                 if (!isCanaryRecord(current) && current?.instanceId && current?.enableGeneration) {
                     const projection = buildAvailabilityProjection({ outcome: problem, instanceId: current.instanceId, enableGeneration: current.enableGeneration });
                     let withdrawn = false;
-                    try { withdrawn = (await withdrawUnavailable({ containerName: captured.key, projection }))?.selector?.state === 'active'; } catch (_) {}
-                    if (!withdrawn) await publishUnavailable((routing) => {
+                    try { withdrawn = (await withdrawUnavailable({ containerName: captured.key, projection, ...(targetedOnly ? { pinManifests: true } : {}) }))?.selector?.state === 'active'; } catch (_) {}
+                    if (!withdrawn && !targetedOnly) await publishUnavailable((routing) => {
                         for (const [routeKey, route] of Object.entries(routing.routes || {})) if (route?.container === captured.key) routing.routes[routeKey] = markRouteHardwareUnavailable(route, projection);
                         return routing;
                     }, { reason: 'hardware-apply-refused', networkLifecycleCapability: capability });
-                    if (plan && captured.record.containerId && current.containerId === captured.record.containerId) {
+                    if ((withdrawn || !targetedOnly) && plan && captured.record.containerId && current.containerId === captured.record.containerId) {
                         checkPolicy();
                         try {
                             retireUnavailable({ containerName: captured.key, containerId: captured.record.containerId, registryRecord: captured.record, runtimeNetwork: plan.profileResolution.network }, { networkLifecycleCapability: capability });

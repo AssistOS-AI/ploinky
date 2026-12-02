@@ -3,6 +3,7 @@ import { parentPort, workerData } from 'node:worker_threads';
 import { enableAgent } from '../utils/agents.js';
 import { findEnabledDirectiveRecord } from '../utils/runtime/bootstrapManifest.js';
 import { findHardwareOutcome } from '../sandbox/hardwareLimits/errors.mjs';
+import { findTargetedRefusal } from '../sandbox/targetedLifecycle.mjs';
 import { withHeldOrAcquiredWorkspaceMutationLease } from '../utils/runtime/maintenanceLocks.js';
 import { withDependencyRefresh } from '../utils/dependencies/dependencyRefresh.mjs';
 import { readAgentRegistrySnapshot } from '../utils/agentRegistrySnapshot.js';
@@ -54,7 +55,15 @@ export async function runMarketplaceEnableRequest(data, {
 // The CLI runs a reinstall in this scope too: its dependency rebuild request is
 // only seen inside it. The Router that runs this worker is up.
 export function reinstallFromRouter(reinstall) {
-    return (key) => withDependencyRefresh('reinstall', () => reinstall(key, { routerRunning: true }));
+    return (key, options) => withDependencyRefresh('reinstall', () => reinstall(key, { routerRunning: true, ...options }));
+}
+
+// A refusal of the one-instance boundary is a refusal of the request: the caller
+// reads its own code, message and status, not those of the routine around it.
+export function serializeLifecycleError(error) {
+    const refusal = findTargetedRefusal(error);
+    if (!refusal) return { ...serializeError(error), ...(error?.marketplaceRefusal === true ? { marketplaceRefusal: true } : {}) };
+    return { ...serializeError(refusal), marketplaceRefusal: true };
 }
 
 // One restart or reinstall, under the workspace lease its caller holds. The
@@ -71,7 +80,7 @@ export async function runMarketplaceLifecycleRequest(data, {
     const target = { agentRef: boundedString(data?.agentRef), alias: boundedString(data?.alias) };
     const { containerName } = resolveLifecycleInstance(loadRegistry(), target);
     const run = data.action === 'restart' ? await loadRestart() : await loadReinstall();
-    await run(containerName);
+    await run(containerName, { targetedOnly: true });
     return { ...target, containerName: resolveLifecycleInstance(loadRegistry(), target).containerName };
 }
 
@@ -105,8 +114,7 @@ if (parentPort) try {
 } catch (error) {
     const kind = workerData?.action;
     parentPort?.postMessage({ ok: false, error: {
-        ...serializeError(error),
-        ...(error?.marketplaceRefusal === true ? { marketplaceRefusal: true } : {}),
+        ...serializeLifecycleError(error),
         ...(kind === 'restart' || kind === 'reinstall' ? { lifecycleCause: lifecycleFailureCause(error, kind) } : {}),
     } });
 }

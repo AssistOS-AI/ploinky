@@ -36,6 +36,7 @@ import { inspectPreparedMpsImage } from './mpsStatus.mjs';
 import { createMpsLaunch, readMpsLaunchForTracking, verifyMpsLaunch } from './mpsLaunch.mjs';
 import { verifyMpsRuntimeObservation } from './mpsRuntimeObservation.mjs';
 import { runMpsTransitionAsync, MpsPartialFailureError } from './mpsTransition.mjs';
+import { assertTargetOnlyMpsPlan, isTargetMpsClient } from '../targetedLifecycle.mjs';
 import { reconcileExactHardwareInstance, captureExactHardwareInstances, assertHardwareApplyInputs } from './reconcile.mjs';
 
 function loadClientPlan(ref, record = {}) {
@@ -128,7 +129,9 @@ async function coordinateMpsLifecycleImpl({ target, options = {}, launchTarget }
             check();
             let plan = null;
             try { plan = loadPlan(candidate.ref, registry[candidate.key] || { alias: candidate.alias }); } catch (_) {}
-            const settled = settleCreatedMpsCandidate(candidate, { inspect: (value) => inspectCandidate(value, plan), remove: (value) => removeCandidate(value, plan, capability), ownerState });
+            // A one-instance operation removes only its own leftover launch.
+            const foreign = options.targetedOnly && !isTargetMpsClient(candidate, target);
+            const settled = settleCreatedMpsCandidate(candidate, { inspect: (value) => inspectCandidate(value, plan), remove: (value) => removeCandidate(value, plan, capability), ownerState: foreign ? () => 'live' : ownerState });
             if (settled === 'in-flight') { inFlight.push(candidate); continue; }
             dropSettledMpsCandidate(store, candidate);
             releaseMpsLaunchOwner(candidate.owner);
@@ -232,7 +235,8 @@ async function coordinateMpsLifecycleImpl({ target, options = {}, launchTarget }
                     retireExactAgentRuntimePredecessor({ containerName: client.key, containerId: client.containerId, registryRecord: record, runtimeNetwork: plan.profile.network }, { networkLifecycleCapability: capability });
                     return;
                 }
-                const transition = await prepareTargetedAgentRestart({ containerName: client.key, routeKey: record.alias || record.agentName, record, networkLifecycleCapability: capability, agentPath: plan.agentPath });
+                const transition = await prepareTargetedAgentRestart({ containerName: client.key, routeKey: record.alias || record.agentName, record, networkLifecycleCapability: capability, agentPath: plan.agentPath,
+                    ...(options.targetedPublication && client.key === target.key ? { targetedPublication: options.targetedPublication } : {}) });
                 check();
                 drainTargetedContainer(client.key, { ...transition.targetedRestart, runtime: plan.runtime, timeoutMs: Math.min(30_000, Math.max(1, (options.deadline || Date.now() + 30_000) - Date.now())), retireControlSocket: retireRuntimeRelaySocket });
                 check();
@@ -266,6 +270,10 @@ async function coordinateMpsLifecycleImpl({ target, options = {}, launchTarget }
                 return inApplyStep('client-launch', () => reconcile(captured, { ...options, expectedToken: token, mpsLaunch, networkLifecycleCapability: capability }));
             },
             onPlan: (plan) => {
+                if (options.targetedOnly) {
+                    assertTargetOnlyMpsPlan(plan, { target, inFlight,
+                        refusedPeers: peerRefusals.map(({ client }) => client).filter((client) => plan.drain.some((entry) => sameMpsTuple(entry, client))) });
+                }
                 // Never drain a client whose launch is still starting.
                 const starting = plan.drain.find((client) => inFlight.some((candidate) => sameMpsTuple(candidate, client)));
                 if (starting) throw new HardwareStoreError(`The GPU share client ${starting.key} is still starting under its launching operation; retry after its readiness settles.`, { code: 'hardware_limits_transition', status: 409 });

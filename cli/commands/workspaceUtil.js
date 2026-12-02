@@ -119,6 +119,7 @@ import {
 import {
   abortEdgeRoutingPreparation,
   assertActiveEdgeRoutingSourcesCurrent,
+  captureTargetedPublication,
   commitAdditiveEdgeRoutingGeneration,
   initializeFreshEdgeRoutingSources,
   inactivateEdgeRoutingGeneration,
@@ -2557,6 +2558,7 @@ function buildBlockingReadinessEntryFromNode(node, route, staticLabel, fallbackT
 function readinessKindLabel(entry) {
   if (entry.kind === 'static') return 'Static agent';
   if (entry.kind === 'reinstall') return 'Reinstalled agent';
+  if (entry.kind === 'restart') return 'Restarted agent';
   return 'Dependent agent';
 }
 
@@ -2616,7 +2618,7 @@ async function waitForReadinessEntries(readinessEntries, options = {}) {
   };
 
   for (const entry of readinessEntries) {
-    const waitLabel = entry.kind === 'static' ? 'static agent' : (entry.kind === 'reinstall' ? 'reinstalled agent' : 'dependent agent');
+    const waitLabel = { static: 'static agent', reinstall: 'reinstalled agent', restart: 'restarted agent' }[entry.kind] || 'dependent agent';
     if (entry.protocol === 'none') {
       console.log(`[start] Marking ${waitLabel} '${entry.label}' ready (no port-bound readiness probe).`);
     } else if (entry.protocol === 'script') {
@@ -2716,7 +2718,7 @@ async function waitForManifestReadiness({ key, label, kind = 'dependency', manif
       isStatic: kind === 'static',
       manifest
     };
-    const fallbackTimeoutMs = kind === 'reinstall' && resolveAgentReadinessProtocol(manifest) !== 'script'
+    const fallbackTimeoutMs = ['reinstall', 'restart'].includes(kind) && resolveAgentReadinessProtocol(manifest) !== 'script'
       ? 15000
       : 120000;
     const entry = buildBlockingReadinessEntryFromNode(node, route, label, fallbackTimeoutMs);
@@ -2841,8 +2843,8 @@ async function activatePreparedRuntimeAfterReadiness({
       };
       if (!result.hostPort) delete cfg.routes[routeKey].hostPort;
       delete cfg.routes[routeKey].hardwareAvailability;
-      // A withdrawn replacement completes the automatic drain of its route.
-      if (cfg.routes[routeKey].drainOwner) {
+      // A withdrawn replacement completes the drain of its route.
+      if (cfg.routes[routeKey].drainOwner || result.preparationLease.mode === 'withdrawn') {
         delete cfg.routes[routeKey].draining;
         delete cfg.routes[routeKey].drainOwner;
       }
@@ -4495,8 +4497,10 @@ async function runShell(agentName) {
 }
 
 // Marketplace calls this from the Router (`routerRunning`), which is the
-// process a reinstall would otherwise have to probe for and start.
-async function reinstallAgent(agentName, { routerRunning = false } = {}) {
+// process a reinstall would otherwise have to probe for and start, and for one
+// instance only (`targetedOnly`): it is refused rather than removing the runtime
+// first or changing any other agent.
+async function reinstallAgent(agentName, { routerRunning = false, targetedOnly = false } = {}) {
     const routerPort = resolvePersistedRouterPort();
     if (!agentName) { throw new Error('Usage: reinstall <name> | reinstall agent <name>'); }
 
@@ -4577,6 +4581,11 @@ async function reinstallAgent(agentName, { routerRunning = false } = {}) {
             // A refused targeted drain keeps its stopped predecessor for the
             // operator's explicit recovery; refuse before any request or removal.
             dockerSvc.assertAgentServiceNotDraining(containerName);
+            const targetedPublication = targetedOnly
+              ? captureTargetedPublication({
+                containerName, agentPath: path.dirname(resolved.manifestPath), manifest, requireCurrentManifests: isSandboxRuntime(agentRuntime),
+              })
+              : null;
             // One exact logical registration gets a persistent desired rebuild
             // request (reused while it is still pending or failed). Its runtime
             // then builds from empty npm state, bypassing seeds.
@@ -4597,7 +4606,8 @@ async function reinstallAgent(agentName, { routerRunning = false } = {}) {
                 throw error;
               }
             };
-            const stageAlongsidePredecessor = edgeSelection.selector.state === 'active' && activeSourcesCurrent();
+            const stageAlongsidePredecessor = targetedOnly
+              || (edgeSelection.selector.state === 'active' && activeSourcesCurrent());
             if (!stageAlongsidePredecessor) {
               retireAbandonedAgentPreparation(containerName, { workspaceMutationLease, networkLifecycleCapability });
             }
@@ -4644,6 +4654,7 @@ async function reinstallAgent(agentName, { routerRunning = false } = {}) {
                 runtimeAdmission: directAdmission.runtimeAdmission,
                 networkLifecycleCapability,
                 stageAlongsidePredecessor,
+                ...(targetedOnly ? { targetedOnly, targetedPublication, readinessKind: 'reinstall' } : {}),
                 // The registration read before the call (and re-verified under
                 // the locks above) is the runtime a reinstall replaces.
                 expectedPredecessor: registryRecord?.record?.instanceId && registryRecord?.record?.enableGeneration

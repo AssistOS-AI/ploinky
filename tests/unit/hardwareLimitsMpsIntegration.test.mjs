@@ -635,3 +635,69 @@ test('MI.unprovable-peer-identity-fails-closed-with-every-outcome', async () => 
         assert.equal(f.events.some((value) => ['stop:b', 'quit', 'start', 'launch:z'].includes(value) || value.startsWith('unavailable:')), false, `${label}: ${f.events.join(' ')}`);
     }
 });
+
+// Marketplace Restart and Reinstall (`targetedOnly`) change one instance: a plan that needs any other GPU client is refused
+// before the journal, a drain, the daemon or a recreate is touched.
+const mutation = (entry) => /^(journal|drain|reconcile|stop-daemon|cleanup-daemon|start-daemon|launch)/.test(entry);
+const launchers = {
+    restart: (f, nextShare) => f.input.launchTarget,
+    // Reinstall launches through ensureMpsAgentService, which returns the runtime of its own exact reconcile.
+    reinstall: (f) => async (options) => { readMpsLaunch(options.mpsLaunch, 'a', f.policies.get('demo/a')?.gpu || null); f.events.push('launch:a'); return Object.defineProperty({ containerName: 'a', containerId: 'c'.repeat(64) }, 'mpsReady', { value: true }); },
+};
+for (const action of ['restart', 'reinstall']) {
+    const targeted = (f) => ({ ...f.input, options: { ...f.input.options, targetedOnly: true }, launchTarget: launchers[action](f) });
+    const refused = async (f) => {
+        await assert.rejects(coordinateMpsLifecycle(targeted(f), f.dependencies), (error) => {
+            assert.equal(error.code, 'mps_peer_restart_required'); assert.equal(error.status, 409);
+            assert.match(error.message, /demo\/b/); assert.doesNotMatch(error.message, /\/Users|\/root/);
+            return true;
+        });
+        assert.deepEqual(f.events.filter(mutation), []);
+    };
+    test(`MI.targeted ${action} refuses a daemon default change that takes down a peer`, async () => {
+        const f = fixture({ nextShare: { ...share, smPercent: 50 }, peer: true }); await refused(f);
+    });
+    test(`MI.targeted ${action} refuses a plan that only expands to a missing peer`, async () => {
+        const f = fixture({ peer: true }); const applied = f.dependencies.readApplied;
+        f.dependencies.readApplied = (key) => applied(key);
+        f.dependencies.store.write({ ...f.state(), pendingClients: [{ key: 'b', ref: 'demo/b', alias: '', instanceId: 'i-b', enableGeneration: 'g-b', containerId: null, share, phase: 'pending' }] });
+        f.events.length = 0; await refused(f);
+    });
+    test(`MI.targeted ${action} refuses an unhealthy daemon shared with a peer`, async () => {
+        const f = fixture({ peer: true }); f.dependencies.backend.verify = () => false; await refused(f);
+    });
+    test(`MI.targeted ${action} proceeds on one instance: unchanged cohort, own share change, single client`, async () => {
+        const reuse = fixture({ peer: true }); await coordinateMpsLifecycle(targeted(reuse), reuse.dependencies);
+        assert.deepEqual(reuse.events.filter(mutation), ['launch:a']);
+        const own = fixture({ nextShare: { ...share, memoryMiB: 512, vramMiB: 512, memoryBytes: 512 * 1024 ** 2 }, peer: true });
+        await coordinateMpsLifecycle(targeted(own), own.dependencies);
+        assert.deepEqual(own.events.filter((entry) => /^(drain|reconcile|stop-daemon|start-daemon|launch)/.test(entry)), ['drain:a', 'launch:a']);
+        const single = fixture({ nextShare: { ...share, smPercent: 50 } }); await coordinateMpsLifecycle(targeted(single), single.dependencies);
+        assert.ok(single.events.includes('start-daemon') && single.events.includes('launch:a'));
+    });
+    test(`MI.targeted ${action} leaves a peer's leftover created candidate alone`, async () => {
+        const f = fixture({ peer: true }); const removed = [];
+        const leftover = { key: 'b--candidate', ref: 'demo/b', alias: '', instanceId: 'i-c', enableGeneration: 'g-c', containerId: 'd'.repeat(64), share, mpsGeneration: 'old:config', phase: 'readiness' };
+        f.dependencies.store.write({ ...f.state(), pendingClients: [leftover] }); f.events.length = 0;
+        f.dependencies.inspectCandidate = () => ({ state: 'exact', id: leftover.containerId, running: true });
+        f.dependencies.removeCandidate = (candidate) => { removed.push(candidate.key); return { state: 'removed' }; }; f.dependencies.ownerState = () => 'gone';
+        await coordinateMpsLifecycle(targeted(f), f.dependencies);
+        assert.deepEqual(removed, []); assert.deepEqual(f.state().pendingClients, [leftover]);
+        // Without the option the same coordination settles it, as before.
+        await coordinateMpsLifecycle({ ...f.input, launchTarget: launchers[action](f) }, f.dependencies);
+        assert.deepEqual(removed, ['b--candidate']);
+    });
+}
+test('MI.reconcile hands the one-instance boundary to the GPU coordination before its route is prepared', async () => {
+    const record = { type: 'agent', repoName: 'demo', agentName: 'a', instanceId: 'i', enableGeneration: 'g', containerId: 'a'.repeat(64) };
+    const seen = []; const base = {
+        loadRegistry: () => ({ a: record }), loadRouting: () => ({ routes: { a: { container: 'a' } } }), policyCheck: () => {},
+        loadPlan: () => ({ runtime: 'podman', runtimeAdmission: { descriptor: { hardwareGpu: share } }, profileResolution: {}, manifest: {}, agentPath: '/fixture', routerEndpoint: null }),
+        maintenance: async (_key, _options, callback) => callback(), network: async (callback) => callback({}),
+        prepare: async () => seen.push('prepare'), coordinate: async ({ options }) => { seen.push(options.targetedOnly === true, options.readinessKind); return { state: 'applied' }; },
+        capturePublication: () => null,
+    };
+    await reconcileExactHardwareInstance({ key: 'a', record }, { targetedOnly: true, readinessKind: 'restart' }, base);
+    await reconcileExactHardwareInstance({ key: 'a', record }, {}, base);
+    assert.deepEqual(seen, [true, 'restart', false, 'reinstall']);
+});

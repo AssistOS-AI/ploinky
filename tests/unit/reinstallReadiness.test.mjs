@@ -62,6 +62,18 @@ test('reinstall readiness fails when the recreated container script exhausts its
     ));
 });
 
+test('a restart names itself in its readiness failure and keeps the reinstall timeout', async () => {
+    const limits = {};
+    for (const [kind, label] of [['restart', 'Restarted agent'], ['reinstall', 'Reinstalled agent']]) {
+        await assert.rejects(waitForManifestReadiness({
+            key: kind, label: 'database', kind, manifest: { readiness: { protocol: 'tcp' } }, route: { container: 'c', hostPort: 41000 },
+        }, {
+            waitForAgentReadyImpl: async (_route, options) => { limits[kind] = options.timeoutMs; return false; },
+        }), (error) => error.code === 'PLOINKY_READINESS_FAILED' && error.message.startsWith(`${label} 'database'`));
+    }
+    assert.deepEqual(limits, { restart: 15000, reinstall: 15000 });
+});
+
 test('reinstall readiness retains MCP and TCP host-port dispatch', async () => {
     const calls = [];
     for (const protocol of ['mcp', 'tcp']) {

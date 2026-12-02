@@ -6,6 +6,7 @@ import { findAgent } from '../utils/utils.js';
 import { resolveManifestRuntimeProfile } from '../utils/runtime/profileService.js';
 import { withHeldOrAcquiredWorkspaceMutationLease, withMaintenanceLock } from '../utils/runtime/maintenanceLocks.js';
 import { resolveRouterEndpoint } from '../sandbox/routerPort.js';
+import { captureTargetedPublication } from '../sandbox/edgeGeneration.js';
 import { withNetworkLifecycleLock } from '../sandbox/networkLifecycle.js';
 import { getRuntimeForAgent, isSandboxRuntime } from '../sandbox/docker/common.js';
 import { isBwrapProcessRunning, registeredRuntimeTuple } from '../sandbox/bwrap/bwrapFleet.js';
@@ -38,8 +39,9 @@ function withRestartLocks(containerName, lockOptions, fn) {
 
 // The targeted restart of one enabled agent: the CLI `restart <agent>` command
 // and the Marketplace Restart action. It never enables or installs anything,
-// and only the CLI operator can accept a refused drain.
-export async function restartEnabledAgent(target, { acceptedFailedDrain = null } = {}) {
+// and only the CLI operator can accept a refused drain. `targetedOnly`
+// (Marketplace) refuses rather than changing any other agent.
+export async function restartEnabledAgent(target, { acceptedFailedDrain = null, targetedOnly = false } = {}) {
     const agentName = target;
     let registryRecord = null;
     try {
@@ -83,6 +85,14 @@ export async function restartEnabledAgent(target, { acceptedFailedDrain = null }
     const routerEndpoint = resolveRouterEndpoint(profileResolution.network.mode);
 
     const agentRuntime = getRuntimeForAgent(manifest);
+    // Decided under the lifecycle locks, before the runtime is touched.
+    const targetedOptions = (exactContainerName) => (targetedOnly ? {
+        targetedOnly,
+        targetedPublication: captureTargetedPublication({
+            containerName: exactContainerName, agentPath: path.dirname(resolved.manifestPath), manifest,
+            requireCurrentManifests: isSandboxRuntime(agentRuntime),
+        }),
+    } : {});
     const containerName = registryRecord?.containerName || getAgentContainerName(resolved.shortAgentName, resolved.repo);
 
     if (acceptedFailedDrain && isSandboxRuntime(agentRuntime)) {
@@ -113,6 +123,7 @@ export async function restartEnabledAgent(target, { acceptedFailedDrain = null }
                         repo: resolved.repo,
                     },
                 }, async () => withNetworkLifecycleLock(async (networkLifecycleCapability) => {
+                    const targeted = targetedOptions(containerName);
                     await refreshRouteAgentPath({
                         routeKey: registryRecord?.record?.alias || resolved.shortAgentName,
                         containerName,
@@ -128,12 +139,13 @@ export async function restartEnabledAgent(target, { acceptedFailedDrain = null }
                         runtimeAdmission: directAdmission.runtimeAdmission,
                         networkLifecycleCapability,
                         expectedPredecessor: registeredRuntimeTuple(registryRecord?.record),
+                        ...targeted,
                     });
                     try {
                         await waitForManifestReadiness({
                             key: `start:${resolved.shortAgentName}`,
                             label: resolved.shortAgentName,
-                            kind: 'reinstall',
+                            kind: 'restart',
                             manifest,
                             route: {
                                 container: result?.containerName || containerName,
@@ -172,6 +184,7 @@ export async function restartEnabledAgent(target, { acceptedFailedDrain = null }
                 },
             }, async () => withNetworkLifecycleLock(async (networkLifecycleCapability) => {
                 const agentPath = path.dirname(resolved.manifestPath);
+                const targeted = targetedOptions(containerName);
                 await refreshRouteAgentPath({
                     routeKey: registryRecord?.record?.alias || resolved.shortAgentName,
                     containerName,
@@ -189,6 +202,7 @@ export async function restartEnabledAgent(target, { acceptedFailedDrain = null }
                     runtimeAdmission: directAdmission.runtimeAdmission,
                     networkLifecycleCapability,
                     expectedPredecessor: registeredRuntimeTuple(registryRecord?.record),
+                    ...targeted,
                 });
                 const {
                     containerName: newContainerName,
@@ -198,7 +212,7 @@ export async function restartEnabledAgent(target, { acceptedFailedDrain = null }
                     await waitForManifestReadiness({
                         key: `restart:${resolved.shortAgentName}`,
                         label: resolved.shortAgentName,
-                        kind: 'reinstall',
+                        kind: 'restart',
                         manifest,
                         route: {
                             container: newContainerName,
@@ -249,7 +263,7 @@ export async function restartEnabledAgent(target, { acceptedFailedDrain = null }
             await withHeldOrAcquiredWorkspaceMutationLease({ operation: 'exact-agent-restart' }, () => reconcileExactHardwareInstance({
                 key: registryRecord.containerName,
                 record: structuredClone(registryRecord.record),
-            }, { origin: 'cli', ...(acceptedFailedDrain ? { acceptedFailedDrain } : {}) }));
+            }, { origin: 'cli', readinessKind: 'restart', ...(acceptedFailedDrain ? { acceptedFailedDrain } : {}), ...(targetedOnly ? { targetedOnly } : {}) }));
             console.log('✓ Agent restarted.');
         } catch (e) {
             throw wrapPreservingHardwareCause(
