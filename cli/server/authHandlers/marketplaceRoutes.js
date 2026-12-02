@@ -69,6 +69,8 @@ import { handleCacheRoutes } from './cacheRoutes.mjs';
 import { isProdAllowedAction, isProdAllowedResource, marketplaceActions } from './marketplaceMutations.mjs';
 import { capturedProdOrClosed } from '../../utils/runtime/mcpProdGates.mjs';
 import { readEdgeRoutingSelection } from '../../sandbox/edgeGeneration.js';
+import { assertAgentServiceNotDraining } from '../../sandbox/docker/agentServiceManager.js';
+import { readRoutingConfig } from '../routingFile.js';
 import { planManifestDependencyEnables } from '../../utils/workspaceDependencyGraph.js';
 
 export const MARKETPLACE_PATH = '/api/marketplace';
@@ -773,6 +775,7 @@ function buildMarketplaceAgents(user = null, options = {}) {
         ? (options.summaries || [])
         : collectAgentsSummary({ includeInactive: true });
     const agents = [];
+    const routing = Object.hasOwn(options, 'routing') ? options.routing : readMarketplaceRouting();
     for (const repo of summaries) {
         for (const agent of repo.agents || []) {
             const ref = `${agent.repo}/${agent.name}`;
@@ -821,6 +824,7 @@ function buildMarketplaceAgents(user = null, options = {}) {
                     sourceReadable: !Object.hasOwn(agent, 'manifest') || Boolean(agent.manifest),
                     registry: agentsRegistry,
                     describe: (containerName, record) => marketplaceInstanceState(containerName, record, { runtimeEntries, noWaitStates }),
+                    isDraining: containerName => agentRuntimeIsDraining(containerName, routing),
                     pendingAction: target => marketplaceLifecycleFlights.pendingAction(target),
                 }),
                 ...(marketplaceDependencyStatus.has(ref) ? { dependencyStatus: { ...marketplaceDependencyStatus.get(ref) } } : {})
@@ -983,6 +987,26 @@ function createMarketplaceLifecycleJob(lifecycleAction, target, release) {
     return () => Promise.resolve().then(() => lifecycleAction(target)).finally(release);
 }
 
+// The rule reinstall itself applies before any removal (assertAgentServiceNotDraining).
+function agentRuntimeIsDraining(containerName, routing = readRoutingConfig()) {
+    try {
+        assertAgentServiceNotDraining(containerName, { loadRouting: () => routing });
+        return false;
+    } catch (error) {
+        if (error?.code !== 'PLOINKY_AGENT_DRAINING') throw error;
+        return true;
+    }
+}
+
+// The listing stays available without a readable routing document.
+function readMarketplaceRouting() {
+    try {
+        return readRoutingConfig() || {};
+    } catch (_) {
+        return {};
+    }
+}
+
 function readMarketplaceManifest(agentRef) {
     return JSON.parse(fs.readFileSync(findAgent(agentRef).manifestPath, 'utf8'));
 }
@@ -1010,7 +1034,7 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
     disableAgentAction = (ref) => agentsSvc.disableAgent(ref),
     lifecycleAction = createMarketplaceLifecycleAction(routePlan?.lease),
     admitLifecycle = (target) => admitLifecycleTarget(target, {
-        loadRegistry: () => workspaceSvc.loadAgents(), readManifest: readMarketplaceManifest,
+        loadRegistry: () => workspaceSvc.loadAgents(), readManifest: readMarketplaceManifest, isDraining: agentRuntimeIsDraining,
     }),
     agentListOptions = {}, // a test's listing observes its own live containers
     collectContainers = collectLiveAgentContainersAsync,
@@ -1307,6 +1331,10 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
                 if (running) return sendAccepted(running);
                 const admitted = await runPreparedRepositoryRead(res, () => admitLifecycle(target));
                 if (admitted === MARKETPLACE_REQUEST_CLOSED) return true;
+                // The same request may have started while this one was admitted. From
+                // here to `start` nothing awaits, so `start` cannot find it instead.
+                const started = prefersAsync ? marketplaceActivationOperations.pending({ scope, ...target }) : null;
+                if (started) return sendAccepted(started);
                 const release = marketplaceLifecycleFlights.reserve(target);
                 const job = createMarketplaceLifecycleJob(lifecycleAction, target, release);
                 if (prefersAsync) {

@@ -67,7 +67,7 @@ function mockResponse() {
     return res;
 }
 
-async function send({ method = 'POST', body, session = 'admin-a', prod = false, csrf = true, bearer = false, wait = false, query = '', action = async () => ({}), readManifest = () => ({}), routePlan = plan() } = {}) {
+async function send({ method = 'POST', body, session = 'admin-a', prod = false, csrf = true, bearer = false, wait = false, query = '', action = async () => ({}), readManifest = () => ({}), isDraining = () => false, admit = null, routePlan = plan() } = {}) {
     const req = Readable.from(method === 'GET' ? [] : [Buffer.from(JSON.stringify(body ?? {}))]);
     req.method = method;
     req.headers = { host: 'explorer.example.test', origin: 'https://explorer.example.test', ...(wait ? {} : { prefer: 'respond-async' }) };
@@ -88,7 +88,10 @@ async function send({ method = 'POST', body, session = 'admin-a', prod = false, 
         enableAgentAction: () => assert.fail('a lifecycle action must not enable'),
         disableAgentAction: () => assert.fail('a lifecycle action must not disable'),
         lifecycleAction: (target) => { calls.push(target); return action(target); },
-        admitLifecycle: (target) => lifecycle.admitLifecycleTarget(target, { loadRegistry: registry, readManifest }),
+        admitLifecycle: async (target) => {
+            await admit?.();
+            return lifecycle.admitLifecycleTarget(target, { loadRegistry: registry, readManifest, isDraining });
+        },
         readProd: () => prod,
     });
     return { res, calls };
@@ -219,6 +222,55 @@ test('a repeated request observes the running operation and every other one of t
     const next = await send({ body, action: async () => ({}) });
     assert.notEqual(next.res.body.operation.id, first.res.body.operation.id);
     await settle();
+});
+
+test('identical requests that overlap during admission share one operation and leave no reservation', async () => {
+    const admission = deferred();
+    const gate = deferred();
+    const body = { action: 'restart_agent', agentRef: 'repo/alpha' };
+    const both = [1, 2].map(() => send({ body, admit: () => admission.promise, action: () => gate.promise }));
+    await settle();
+    admission.resolve();
+    const [first, second] = await Promise.all(both);
+    assert.deepEqual([first.res.status, second.res.status], [202, 202]);
+    assert.equal(first.res.body.operation.id, second.res.body.operation.id);
+    await settle();
+    assert.equal(first.calls.length + second.calls.length, 1);
+    gate.resolve({});
+    await settle();
+    assert.equal(__testables.marketplaceLifecycleFlights.pendingAction({ agentRef: 'repo/alpha', alias: '' }), '');
+});
+
+test('a drained agent can be restarted and not reinstalled', async () => {
+    const isDraining = (containerName) => containerName === 'c_alpha';
+    const refused = await send({ body: { action: 'reinstall_agent', agentRef: 'repo/alpha' }, isDraining });
+    assert.equal(refused.res.status, 409);
+    assert.equal(refused.res.body.error, 'agent_draining');
+    assert.match(refused.res.body.message, /Use Restart/);
+    assert.deepEqual(refused.calls, []);
+    const restarted = await send({ wait: true, body: { action: 'restart_agent', agentRef: 'repo/alpha' }, isDraining });
+    assert.equal(restarted.res.status, 200);
+    const [instance] = lifecycle.lifecycleCatalogFields({ agentRef: 'repo/alpha', active: true, sourceReadable: true, registry: registry(), describe: () => ({}), isDraining }).instances;
+    assert.equal(instance.restart.available, true);
+    assert.equal(instance.reinstall.reason.code, 'agent_draining');
+    const listed = __testables.buildMarketplaceState({ id: 'a', roles: ['admin'] }, {
+        registry: registry(), runtimeEntries: [], noWaitStates: new Map(),
+        summaries: [{ agents: [{ repo: 'repo', name: 'alpha', about: '-', manifest: {} }] }],
+        routing: { routes: { alpha: { container: 'c_alpha', draining: true } } },
+    }).agents[0];
+    assert.equal(listed.reinstall.reason.code, 'agent_draining');
+    assert.equal(listed.restart.available, true);
+});
+
+test('a real worker thread carries a refusal back and leaves no workspace lease', async () => {
+    for (const run of [runMarketplaceRestartWorker, runMarketplaceReinstallWorker]) {
+        await assert.rejects(run({ agentRef: 'repo/never-enabled' }), (error) => {
+            assert.equal(error.marketplaceRefusal, true, error.stack);
+            assert.equal(error.code, 'agent_not_enabled');
+            return true;
+        });
+        assert.equal(fs.existsSync(path.join(workspace, '.ploinky', 'running', 'workspace-start.json')), false);
+    }
 });
 
 test('the admitted route lease is committed again right before the worker starts', async () => {

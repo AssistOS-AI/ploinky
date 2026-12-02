@@ -22,6 +22,8 @@ export function lifecycleRefusal(code, message, status = 409) {
 const NOT_ENABLED = Object.freeze({ code: 'agent_not_enabled', message: 'This agent is not enabled. Enable it first.' });
 const SOURCE_UNAVAILABLE = Object.freeze({ code: 'agent_source_unavailable', message: 'The agent source or its manifest cannot be read.' });
 const AMBIGUOUS = Object.freeze({ code: 'agent_instance_ambiguous', message: 'Several enabled records match this agent instance. Disable the extra one first.' });
+// After a restart that did not finish, its route stays drained: only a restart replaces that runtime.
+const DRAINING = Object.freeze({ code: 'agent_draining', message: 'The last restart of this agent did not finish, so its route is still drained. Use Restart to bring it back.' });
 const refuse = ({ code, message }) => lifecycleRefusal(code, message);
 
 export function normalizeLifecycleAlias(value) {
@@ -49,8 +51,9 @@ export function resolveLifecycleInstance(registry, { agentRef, alias = '' }) {
 }
 
 /** The target as admitted before any lifecycle work: its record and a readable manifest. */
-export function admitLifecycleTarget(target, { loadRegistry, readManifest }) {
+export function admitLifecycleTarget(target, { loadRegistry, readManifest, isDraining = () => false }) {
     const instance = resolveLifecycleInstance(loadRegistry(), target);
+    if (target.action === 'reinstall_agent' && isDraining(instance.containerName)) throw refuse(DRAINING);
     try {
         const manifest = readManifest(target.agentRef);
         if (!manifest || typeof manifest !== 'object') throw new Error('invalid manifest');
@@ -67,7 +70,7 @@ function eligibility(reason) {
 // What one catalog row can do, independent of who asks: every enabled instance
 // with a readable source and an unambiguous identity can be restarted and
 // reinstalled. `describe` reads the runtime state of one instance.
-export function lifecycleCatalogFields({ agentRef, active, sourceReadable, registry, describe, pendingAction = () => '' }) {
+export function lifecycleCatalogFields({ agentRef, active, sourceReadable, registry, describe, pendingAction = () => '', isDraining = () => false }) {
     if (!active) {
         const reason = { code: 'not_enabled', message: NOT_ENABLED.message };
         return { instances: [], restart: eligibility(reason), reinstall: eligibility(reason) };
@@ -84,7 +87,7 @@ export function lifecycleCatalogFields({ agentRef, active, sourceReadable, regis
             ...describe(containerName, record),
             ...(pending ? { pendingAction: pending } : {}),
             restart: eligibility(reason),
-            reinstall: eligibility(reason),
+            reinstall: eligibility(reason || (isDraining(containerName) ? DRAINING : null)),
         };
     }).sort((left, right) => left.alias.localeCompare(right.alias));
     const single = instances.length === 1 ? instances[0] : null;

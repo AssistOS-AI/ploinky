@@ -8,7 +8,7 @@ import { reinstallAgent } from '../../cli/commands/workspaceUtil.js';
 // be tested without installing agents or mutating a real workspace.
 function fixture({ runtime = 'docker', running = false, active = true, failure, enabled = true, changedRegistration = false,
     routerRunning = true, routerFailure = null, ambiguous = false, settlementFailure = false, applied = true, draining = false,
-    sourcesCurrent = true } = {}) {
+    sourcesCurrent = true, missingSource = false, unreadableManifest = false, probeFails = false } = {}) {
     let resolutions = 0;
     let routerReady = routerRunning;
     const calls = [];
@@ -41,6 +41,7 @@ function fixture({ runtime = 'docker', running = false, active = true, failure, 
         utils: { findAgent(name) {
             assert.equal(enabled, true, 'unregistered targets must not reach runtime lookup');
             assert.equal(name, 'repo/example');
+            if (missingSource) throw new Error("Agent 'repo/example' not found.");
             return { repo: 'repo', shortAgentName: 'example', manifestPath: '/repos/repo/example/manifest.json' };
         } },
         resolveAgentRepositoryName(agentPath) {
@@ -48,7 +49,7 @@ function fixture({ runtime = 'docker', running = false, active = true, failure, 
             return 'repo';
         },
         fs: {
-            readFileSync: () => JSON.stringify(manifest),
+            readFileSync: () => { if (unreadableManifest) throw new Error('EACCES: manifest'); return JSON.stringify(manifest); },
             mkdirSync(directory, options) {
                 assert.equal(directory, '/workspace/.ploinky/running');
                 assert.equal(options.recursive, true);
@@ -137,7 +138,7 @@ function fixture({ runtime = 'docker', running = false, active = true, failure, 
         },
         cleanupFailedPreparedRuntime: (value, error) => calls.push(['cleanup', value, error.message]),
         execSync: () => {
-            if (!routerRunning) throw new Error('Router is stopped');
+            if (!routerRunning || probeFails) throw new Error('Router is stopped');
             return Buffer.from('123');
         },
         issueDependencyRebuildRequest(name, options) {
@@ -184,6 +185,22 @@ test('reinstall after a routed manifest edit replaces the runtime instead of sta
         ['remove', 'workspace-example'], ['prepare', 'example'], ['readiness', 'replacement-example'], ['activate', 'replacement-example'],
     ]);
     assert.deepEqual(errors, []);
+});
+
+test('reinstall fails, rather than returning, when its source or manifest is gone', async () => {
+    for (const [options, expected] of [[{ missingSource: true }, /not found/], [{ unreadableManifest: true }, /EACCES/]]) {
+        const { run, calls, errors, rebuild } = fixture(options);
+        await assert.rejects(run('chosen-name'), expected);
+        assert.deepEqual(calls, []);
+        assert.deepEqual(rebuild, []);
+        assert.equal(errors.length, 1);
+    }
+});
+
+test('a reinstall asked for by the Router neither probes for nor starts a Router', async () => {
+    const { run, calls } = fixture({ probeFails: true });
+    await run('chosen-name', { routerRunning: true });
+    assert.deepEqual(calls.map(([step]) => step), ['prepare', 'readiness', 'activate']);
 });
 
 test('reinstall still recreates an already running agent', async () => {
