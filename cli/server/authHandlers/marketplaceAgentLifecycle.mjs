@@ -23,7 +23,7 @@ const NOT_ENABLED = Object.freeze({ code: 'agent_not_enabled', message: 'This ag
 const SOURCE_UNAVAILABLE = Object.freeze({ code: 'agent_source_unavailable', message: 'The agent source or its manifest cannot be read.' });
 const AMBIGUOUS = Object.freeze({ code: 'agent_instance_ambiguous', message: 'Several enabled records match this agent instance. Disable the extra one first.' });
 // After a restart that did not finish, its route stays drained: only a restart replaces that runtime.
-const DRAINING = Object.freeze({ code: 'agent_draining', message: 'The last restart of this agent did not finish, so its route is still drained. Use Restart to bring it back.' });
+const DRAINING = Object.freeze({ code: 'agent_draining', message: 'The last restart of this agent did not finish, so its route is still drained. Use Restart. If that reports a refused drain, accept it on the host with ploinky restart AGENT --accept-failed-drain CONTAINER_ID.' });
 const refuse = ({ code, message }) => lifecycleRefusal(code, message);
 
 export function normalizeLifecycleAlias(value) {
