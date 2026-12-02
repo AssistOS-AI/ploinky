@@ -28,6 +28,24 @@ function quiet(t) {
 
 const stats = () => edgeGeneration.__testables.activeGenerationCacheStats();
 
+test('selector ENOENT is observed privately while lease commits remain strict', (t) => {
+    quiet(t);
+    const world = makeWorld(t);
+    const lease = world.lease();
+    const read = fs.readFileSync;
+    let code = 'ENOENT';
+    t.mock.method(fs, 'readFileSync', (file, ...args) => {
+        if (file === world.paths.activeSelectorFile) throw Object.assign(new Error('injected'), { code });
+        return read(file, ...args);
+    });
+    assert.equal(edgeGeneration.isSelectorMissingObservation(lease.observeCurrent()), true);
+    assert.equal(lease.commit(), false);
+    assert.equal(lease.isCurrent(), false);
+    code = 'EACCES';
+    assert.equal(lease.observeCurrent(), false);
+    assert.equal(lease.commit(), false);
+});
+
 function generationPath(world, generation = world.selection().generation) {
     return generationDocumentFile(path.join(world.ploinkyDir, 'data', 'edge-routing'), generation);
 }

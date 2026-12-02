@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { isSelectorMissingObservation } from '../sandbox/edgeGeneration.js';
 import { requestHasCredential } from './cdn/cdnCachePolicy.js';
 import { httpAccessForEdgeRoutePlan, isReservedRouterSurface, resolveEdgeRoutePlan } from './edgeRoutePlan.js';
 import { hasInternalAgentSegment } from './internalAgentPath.js';
@@ -102,9 +103,19 @@ export async function serveOrdinaryRead({ req, res, requestedUrl, listener, init
         } catch (error) {
             if (!isReadLeaseRefusal(error)) throw error;
             const observed = error.observed;
-            if (observed && observed.id !== plan.lease.id && observed.activationId !== plan.lease.activationId) {
+            const missing = isSelectorMissingObservation(observed);
+            const successor = !missing && observed && observed.id !== plan.lease.id
+                && observed.activationId !== plan.lease.activationId;
+            if (missing || successor) {
                 const fresh = freshPlan();
-                if (fresh && fresh.lease.id === observed.id && fresh.lease.activationId === observed.activationId) {
+                const sameIdentity = fresh && fresh.lease.id === plan.lease.id
+                    && fresh.lease.activationId === plan.lease.activationId
+                    && fresh.lease.effective.revision === plan.lease.effective.revision;
+                const newIdentity = fresh && fresh.lease.id !== plan.lease.id
+                    && fresh.lease.activationId !== plan.lease.activationId;
+                const matches = missing ? sameIdentity || newIdentity
+                    : fresh && fresh.lease.id === observed.id && fresh.lease.activationId === observed.activationId;
+                if (matches) {
                     const authority = readAuthority(plan);
                     if (authority && isDeepStrictEqual(authority, readAuthority(fresh))) {
                         plan = fresh;

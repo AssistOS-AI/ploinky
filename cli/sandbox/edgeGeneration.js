@@ -1827,9 +1827,16 @@ export function withEdgeGenerationApplyLock(callback, options = {}) {
     return result;
 }
 
-function readSelector(paths) {
+function readSelector(paths, onMissing) {
+    let bytes;
     try {
-        return parseSealedEdgeSelector(fs.readFileSync(paths.activeSelectorFile, 'utf8'));
+        bytes = fs.readFileSync(paths.activeSelectorFile, 'utf8');
+    } catch (error) {
+        if (error?.code === 'ENOENT') onMissing?.();
+        return null;
+    }
+    try {
+        return parseSealedEdgeSelector(bytes);
     } catch (_) {
         return null;
     }
@@ -4373,9 +4380,9 @@ function loadVerifiedActiveGeneration(paths, selector) {
     return generation;
 }
 
-export function loadActiveEdgeRoutingGeneration(options = {}) {
+function loadActiveGeneration(options, onSelectorMissing) {
     const paths = resolveEdgeGenerationPaths(options);
-    const selector = readSelector(paths);
+    const selector = readSelector(paths, onSelectorMissing);
     if (!selector) {
         const error = edgeError('edge routing generation is inactive', 'EDGE_GENERATION_INACTIVE');
         error.selectorUnverified = true;
@@ -4407,6 +4414,10 @@ export function loadActiveEdgeRoutingGeneration(options = {}) {
     // The cached generation is already deeply frozen; only the per-call parts
     // are frozen here, because deepFreeze() has no already-frozen shortcut.
     return Object.freeze({ selector: deepFreeze(selector), generation, paths: deepFreeze(paths) });
+}
+
+export function loadActiveEdgeRoutingGeneration(options = {}) {
+    return loadActiveGeneration(options);
 }
 
 /**
@@ -4543,6 +4554,12 @@ function resolveLeaseEffective(generation, options = {}) {
     });
 }
 
+const selectorMissingObservation = Symbol('selector-missing');
+
+export function isSelectorMissingObservation(observed) {
+    return observed === selectorMissingObservation;
+}
+
 export function captureEdgeRoutingLease(options = {}) {
     const active = loadActiveEdgeRoutingGeneration(options);
     const generationId = active.selector.generation;
@@ -4555,15 +4572,16 @@ export function captureEdgeRoutingLease(options = {}) {
         : null;
     const effective = resolveLeaseEffective(active.generation, options);
     const observeCurrent = () => {
+        let selectorMissing = false;
         try {
-            const current = loadActiveEdgeRoutingGeneration(options);
+            const current = loadActiveGeneration(options, () => { selectorMissing = true; });
             if (current.selector.generation !== generationId) {
                 return { id: current.selector.generation, activationId: current.selector.activationId };
             }
             return current.selector.activationId === activationId
                 && resolveLeaseEffective(active.generation, options).revision === effective.revision;
         } catch (_) {
-            return false;
+            return selectorMissing ? selectorMissingObservation : false;
         }
     };
     const isCurrent = () => observeCurrent() === true;

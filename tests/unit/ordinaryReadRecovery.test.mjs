@@ -183,6 +183,103 @@ test('ordinary reads through the public Router during active publication', async
         assert.equal(captures(), 2);
     });
 
+    for (const [publish, method] of [[false, 'GET'], [true, 'GET'], [true, 'HEAD']]) await t.test(`selector ENOENT before TCP open ${publish ? 'with unrelated publication' : 'with unchanged identity'} ${method}`, async t => {
+        const { world, site, withdraw } = fixture(t);
+        const read = fs.readFileSync;
+        let armed = false;
+        let refused = false;
+        interceptMetadata(t, site, () => { armed = true; });
+        t.mock.method(fs, 'readFileSync', (file, ...args) => {
+            if (armed && !refused && file === world.paths.activeSelectorFile) {
+                refused = true;
+                if (publish) withdraw();
+                throw Object.assign(new Error('selector unavailable'), { code: 'ENOENT' });
+            }
+            return read(file, ...args);
+        });
+        const captures = afterCapture(t, () => {});
+        const calls = received.length;
+        const result = await request(server, { method });
+        assert.equal(refused, true);
+        assert.deepEqual([result.status, result.body], [200, method === 'HEAD' ? '' : 'peer response']);
+        assert.equal(captures(), 2);
+        assert.equal(received.length, calls + 1);
+    });
+
+    await t.test('selector ENOENT before authorization obtains a fresh protected plan', async t => {
+        const { world, withdraw } = fixture(t);
+        const read = fs.readFileSync;
+        let armed = false;
+        let refused = false;
+        afterCapture(t, n => { if (n === 1) armed = true; });
+        t.mock.method(fs, 'readFileSync', (file, ...args) => {
+            if (armed && !refused && file === world.paths.activeSelectorFile) {
+                refused = true;
+                withdraw();
+                throw Object.assign(new Error('selector unavailable'), { code: 'ENOENT' });
+            }
+            return read(file, ...args);
+        });
+        const calls = received.length;
+        const result = await request(server, { url: '/beta/account', headers: { cookie: 'ploinky_sso=fixture-session' } });
+        assert.equal(refused, true);
+        assert.equal(result.status, 200);
+        assert.equal(received.length, calls + 1);
+    });
+
+    for (const [name, change, errorCode] of [
+        ['EACCES', () => {}, 'EACCES'],
+        ['same digest reactivation', f => f.world.apply(), 'ENOENT'],
+        ['inactive selector', f => f.world.inactivate(), 'ENOENT'],
+        ['bad seal', f => fs.writeFileSync(f.world.paths.activeSelectorFile, '{}'), 'ENOENT'],
+        ['missing generation', f => fs.unlinkSync(generationDocumentFile(f.world.paths.edgeDir, f.world.selection().generation)), 'ENOENT'],
+        ['hardware revision', (f, slot) => f.world.writeWorker('alpha', slot, { kind: 'hardware' }), 'ENOENT'],
+    ]) await t.test(`selector observation cannot recover ${name}`, async t => {
+        const f = name === 'hardware revision' ? (() => {
+            const world = makeWorld(t);
+            return { world, site: world.readRouting().routes.beta.hostPath };
+        })() : fixture(t);
+        const slot = name === 'hardware revision' ? f.world.stageSlot('alpha') : undefined;
+        const read = fs.readFileSync;
+        let armed = false;
+        let refused = false;
+        interceptMetadata(t, f.site, () => { armed = true; });
+        t.mock.method(fs, 'readFileSync', (file, ...args) => {
+            if (armed && !refused && file === f.world.paths.activeSelectorFile) {
+                refused = true;
+                change(f, slot);
+                throw Object.assign(new Error('selector unavailable'), { code: errorCode });
+            }
+            return read(file, ...args);
+        });
+        const calls = received.length;
+        const result = await request(server);
+        assert.equal(refused, true);
+        assert.equal(result.status, 503);
+        assert.equal(received.length, calls);
+    });
+
+    await t.test('selector ENOENT cannot spend an already used replan', async t => {
+        const { world, site, withdraw } = fixture(t);
+        const read = fs.readFileSync;
+        let armed = false;
+        let refused = false;
+        afterCapture(t, n => { if (n === 1) withdraw(); });
+        interceptMetadata(t, site, () => { armed = true; });
+        t.mock.method(fs, 'readFileSync', (file, ...args) => {
+            if (armed && !refused && file === world.paths.activeSelectorFile) {
+                refused = true;
+                throw Object.assign(new Error('selector unavailable'), { code: 'ENOENT' });
+            }
+            return read(file, ...args);
+        });
+        const calls = received.length;
+        const result = await request(server);
+        assert.equal(refused, true);
+        assert.equal(result.status, 503);
+        assert.equal(received.length, calls);
+    });
+
     await t.test('a one-time unreadable selector is read afresh', async t => {
         const { world } = fixture(t);
         const read = fs.readFileSync;
