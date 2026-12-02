@@ -4,6 +4,7 @@ import { coordinateMpsLifecycle } from '../../cli/sandbox/hardwareLimits/mpsLife
 import { createMpsLaunch, readMpsLaunch, verifyMpsLaunch } from '../../cli/sandbox/hardwareLimits/mpsLaunch.mjs';
 import { reconcileExactHardwareInstance } from '../../cli/sandbox/hardwareLimits/reconcile.mjs';
 import { resolveMpsServerDefault } from '../../cli/sandbox/hardwareLimits/mpsTransition.mjs';
+import { TargetedLifecycleRefusal, findTargetedRefusal } from '../../cli/sandbox/targetedLifecycle.mjs';
 
 const imageId = 'a'.repeat(64);
 const share = { smPercent: 25, vramPercent: 25, vramMiB: 1024, memoryMiB: 1024, memoryBytes: 1024 ** 3, deviceUuid: 'GPU-fixture', driverVersion: '550.1', wiringFingerprint: 'wiring' };
@@ -684,6 +685,17 @@ for (const action of ['restart', 'reinstall']) {
         assert.deepEqual(own.events.filter((entry) => /^(drain|reconcile|stop-daemon|start-daemon|launch)/.test(entry)), ['drain:a', 'launch:a']);
         const single = fixture({ nextShare: { ...share, smPercent: 50 } }); await coordinateMpsLifecycle(targeted(single), single.dependencies);
         assert.ok(single.events.includes('start-daemon') && single.events.includes('launch:a'));
+    });
+    test(`MI.targeted ${action} reports a boundary its own launch meets: a refusal before the drain, a failure after it`, async () => {
+        const refusal = () => { throw new TargetedLifecycleRefusal('edge_targeted_publication_refused', 'The manifest of this agent changed while the action was starting. Retry.'); };
+        const reuse = fixture({ peer: true });
+        await assert.rejects(coordinateMpsLifecycle({ ...targeted(reuse), launchTarget: refusal }, reuse.dependencies), { code: 'edge_targeted_publication_refused' });
+        assert.equal(reuse.events.some((entry) => entry.startsWith('drain:')), false);
+        const own = fixture({ nextShare: { ...share, memoryMiB: 512, vramMiB: 512, memoryBytes: 512 * 1024 ** 2 }, peer: true });
+        await assert.rejects(coordinateMpsLifecycle({ ...targeted(own), launchTarget: refusal }, own.dependencies), (error) => {
+            assert.equal(findTargetedRefusal(error), null); assert.match(error.message, /route stays withdrawn/); return true;
+        });
+        assert.ok(own.events.includes('drain:a'));
     });
     test(`MI.targeted ${action} leaves a peer's leftover created candidate alone`, async () => {
         const f = fixture({ peer: true }); const removed = [];

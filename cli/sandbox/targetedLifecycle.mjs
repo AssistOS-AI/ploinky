@@ -31,7 +31,7 @@ export function findTargetedRefusal(error) {
  */
 export function withdrawnTargetFailure(error, containerName) {
     if (!findTargetedRefusal(error)) return error;
-    return Object.assign(new Error(`routing changed while ${containerName} was being replaced, so its successor was not published; its route stays withdrawn until it is restarted again`),
+    return Object.assign(new Error(`its manifest or other routing changed while ${containerName} was being replaced, so its successor was not published; its route stays withdrawn until it is restarted again`),
         { code: 'TARGETED_RESTART_PUBLICATION_FAILED' });
 }
 

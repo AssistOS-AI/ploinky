@@ -36,7 +36,7 @@ import { inspectPreparedMpsImage } from './mpsStatus.mjs';
 import { createMpsLaunch, readMpsLaunchForTracking, verifyMpsLaunch } from './mpsLaunch.mjs';
 import { verifyMpsRuntimeObservation } from './mpsRuntimeObservation.mjs';
 import { runMpsTransitionAsync, MpsPartialFailureError } from './mpsTransition.mjs';
-import { assertTargetOnlyMpsPlan, isTargetMpsClient } from '../targetedLifecycle.mjs';
+import { assertTargetOnlyMpsPlan, isTargetMpsClient, withdrawnTargetFailure } from '../targetedLifecycle.mjs';
 import { reconcileExactHardwareInstance, captureExactHardwareInstances, assertHardwareApplyInputs } from './reconcile.mjs';
 
 function loadClientPlan(ref, record = {}) {
@@ -192,6 +192,53 @@ async function coordinateMpsLifecycleImpl({ target, options = {}, launchTarget }
         }
         const selected = desiredClients.find((client) => client.key === target.key);
         if (selected?.share && !configuredPolicies.some((entry) => isDeepStrictEqual(entry.share, selected.share))) configuredPolicies.push({ share: selected.share });
+        const drainCohortClient = async (client) => {
+            check();
+            const record = loadRegistry()[client.key];
+            // A journaled client whose agent left the registry (disabled)
+            // is drained once its immutable container is proven absent,
+            // as graph preparation settles it; a present one is refused.
+            if (!record && inspectCandidate(client, null)?.state === 'absent') return;
+            if (!record || record.instanceId !== client.instanceId || record.enableGeneration !== client.enableGeneration || record.containerId !== client.containerId) throw new HardwareStoreError('MPS cohort registry identity changed before drain', { code: 'identity_changed', status: 409 });
+            const alias = resolveMpsClientAlias(client, record);
+            if (drainClient) return drainClient(client, record, capability);
+            const refused = peerRefusals.find((entry) => sameMpsTuple(entry.client, client));
+            if (refused && !plans.has(client.key)) {
+                // Never resolve its missing manifest: its recorded tuple,
+                // labels and network contract identity decide.
+                let observed;
+                try { observed = inspectRecorded(client, record); } catch (error) { observed = { state: 'unknown', reason: String(error?.message || error).slice(0, 256) }; }
+                if (observed.state === 'absent') return;
+                if (observed.state !== 'exact' || observed.id !== client.containerId) throw new MpsPeerNotRetirableError(client, refused.outcome, observed);
+                check();
+                await markUnavailable(refused.outcome, capability);
+                check();
+                try { stopRecorded(client, record); } catch (error) { throw new MpsPeerNotRetirableError(client, refused.outcome, { state: 'not-stopped', reason: String(error?.message || error).slice(0, 256) }); }
+                return;
+            }
+            // A drained client's plan is part of draining it: a failure here reports the step 'drain' (the transition's label).
+            const plan = plans.get(client.key) || loadPlan(client.ref, record);
+            const observation = inspectMpsClient(client, { runtime: plan.runtime, network: plan.profile.network, alias, ...(engineRun ? { createAdapter: (adapterOptions) => createNetworkLifecycleAdapter({ ...adapterOptions, run: engineRun }) } : {}) });
+            if (observation.state === 'absent') return;
+            if (observation.state !== 'exact' || observation.id !== client.containerId) throw new HardwareStoreError('MPS cohort runtime ownership changed before drain', { code: 'identity_changed', status: 409 });
+            if (observation.running === false) {
+                check();
+                retireExactAgentRuntimePredecessor({ containerName: client.key, containerId: client.containerId, registryRecord: record, runtimeNetwork: plan.profile.network }, { networkLifecycleCapability: capability });
+                return;
+            }
+            const transition = await prepareTargetedAgentRestart({ containerName: client.key, routeKey: record.alias || record.agentName, record, networkLifecycleCapability: capability, agentPath: plan.agentPath,
+                ...(options.targetedPublication && client.key === target.key ? { targetedPublication: options.targetedPublication } : {}) });
+            check();
+            drainTargetedContainer(client.key, { ...transition.targetedRestart, runtime: plan.runtime, timeoutMs: Math.min(30_000, Math.max(1, (options.deadline || Date.now() + 30_000) - Date.now())), retireControlSocket: retireRuntimeRelaySocket });
+            check();
+            retireExactAgentRuntimePredecessor({ containerName: client.key, containerId: client.containerId, registryRecord: record, runtimeNetwork: plan.profile.network }, { networkLifecycleCapability: capability });
+        };
+        // Once the target itself is drained, its launch can only fail, never be refused.
+        let targetDrained = false;
+        const launch = async (next) => {
+            try { return await launchTarget(next); }
+            catch (error) { throw targetDrained ? withdrawnTargetFailure(error, target.key) : error; }
+        };
         let targetResult;
         let targetOwner = null;
         const refusedResults = [];
@@ -202,45 +249,8 @@ async function coordinateMpsLifecycleImpl({ target, options = {}, launchTarget }
             preservedPending: inFlight, refusedClients: peerRefusals }, {
             store, backend, assertCapability, tools: context.gpu?.grant?.mps, check,
             drain: async (client) => {
-                check();
-                const record = loadRegistry()[client.key];
-                // A journaled client whose agent left the registry (disabled)
-                // is drained once its immutable container is proven absent,
-                // as graph preparation settles it; a present one is refused.
-                if (!record && inspectCandidate(client, null)?.state === 'absent') return;
-                if (!record || record.instanceId !== client.instanceId || record.enableGeneration !== client.enableGeneration || record.containerId !== client.containerId) throw new HardwareStoreError('MPS cohort registry identity changed before drain', { code: 'identity_changed', status: 409 });
-                const alias = resolveMpsClientAlias(client, record);
-                if (drainClient) return drainClient(client, record, capability);
-                const refused = peerRefusals.find((entry) => sameMpsTuple(entry.client, client));
-                if (refused && !plans.has(client.key)) {
-                    // Never resolve its missing manifest: its recorded tuple,
-                    // labels and network contract identity decide.
-                    let observed;
-                    try { observed = inspectRecorded(client, record); } catch (error) { observed = { state: 'unknown', reason: String(error?.message || error).slice(0, 256) }; }
-                    if (observed.state === 'absent') return;
-                    if (observed.state !== 'exact' || observed.id !== client.containerId) throw new MpsPeerNotRetirableError(client, refused.outcome, observed);
-                    check();
-                    await markUnavailable(refused.outcome, capability);
-                    check();
-                    try { stopRecorded(client, record); } catch (error) { throw new MpsPeerNotRetirableError(client, refused.outcome, { state: 'not-stopped', reason: String(error?.message || error).slice(0, 256) }); }
-                    return;
-                }
-                // A drained client's plan is part of draining it: a failure here reports the step 'drain' (the transition's label).
-                const plan = plans.get(client.key) || loadPlan(client.ref, record);
-                const observation = inspectMpsClient(client, { runtime: plan.runtime, network: plan.profile.network, alias, ...(engineRun ? { createAdapter: (adapterOptions) => createNetworkLifecycleAdapter({ ...adapterOptions, run: engineRun }) } : {}) });
-                if (observation.state === 'absent') return;
-                if (observation.state !== 'exact' || observation.id !== client.containerId) throw new HardwareStoreError('MPS cohort runtime ownership changed before drain', { code: 'identity_changed', status: 409 });
-                if (observation.running === false) {
-                    check();
-                    retireExactAgentRuntimePredecessor({ containerName: client.key, containerId: client.containerId, registryRecord: record, runtimeNetwork: plan.profile.network }, { networkLifecycleCapability: capability });
-                    return;
-                }
-                const transition = await prepareTargetedAgentRestart({ containerName: client.key, routeKey: record.alias || record.agentName, record, networkLifecycleCapability: capability, agentPath: plan.agentPath,
-                    ...(options.targetedPublication && client.key === target.key ? { targetedPublication: options.targetedPublication } : {}) });
-                check();
-                drainTargetedContainer(client.key, { ...transition.targetedRestart, runtime: plan.runtime, timeoutMs: Math.min(30_000, Math.max(1, (options.deadline || Date.now() + 30_000) - Date.now())), retireControlSocket: retireRuntimeRelaySocket });
-                check();
-                retireExactAgentRuntimePredecessor({ containerName: client.key, containerId: client.containerId, registryRecord: record, runtimeNetwork: plan.profile.network }, { networkLifecycleCapability: capability });
+                await drainCohortClient(client);
+                if (client.key === target.key) targetDrained = true;
             },
             recreate: async (client, state) => {
                 check();
@@ -249,7 +259,7 @@ async function coordinateMpsLifecycleImpl({ target, options = {}, launchTarget }
                 if (registry[client.key] && !isDeepStrictEqual(currentRecord, capturedRecord)) throw new HardwareStoreError('MPS exact client identity changed before recreate', { code: 'identity_changed', status: 409 });
                 const mpsLaunch = createMpsLaunch({ key: client.key, share: client.share, state, imageId: images.get(client.key) || null });
                 if (client.key === target.key) {
-                    targetResult = await inApplyStep('client-launch', () => launchTarget({ ...options, mpsLaunch, mpsTransitionAction: 'clients', networkLifecycleCapability: capability }));
+                    targetResult = await inApplyStep('client-launch', () => launch({ ...options, mpsLaunch, mpsTransitionAction: 'clients', networkLifecycleCapability: capability }));
                     if (targetResult?.state === 'applied') return targetResult;
                     if (targetResult?.mpsReady) return { key: client.key, observedKey: targetResult.containerName, state: 'applied', containerId: targetResult.containerId };
                     const launchedClient = { ...client, mpsGeneration: state ? `${state.daemonGeneration}:${state.configurationGeneration}` : '', key: targetResult.containerName, containerId: targetResult.containerId, instanceId: targetResult.registryRecord?.instanceId, enableGeneration: targetResult.registryRecord?.enableGeneration, alias: targetResult.registryRecord ? targetResult.registryRecord.alias || '' : client.alias };
@@ -316,7 +326,7 @@ async function coordinateMpsLifecycleImpl({ target, options = {}, launchTarget }
             // verifies admits the target like a ready generation.
             const launchState = result.state?.daemon && result.state.status !== 'ready' && backend.verify(result.state) ? { ...result.state, status: 'ready' } : result.state;
             const mpsLaunch = createMpsLaunch({ key: target.key, share: selected?.share || null, state: launchState, imageId: images.get(target.key) || null });
-            targetResult = await inApplyStep('client-launch', () => launchTarget({ ...options, mpsLaunch, networkLifecycleCapability: capability }));
+            targetResult = await inApplyStep('client-launch', () => launch({ ...options, mpsLaunch, networkLifecycleCapability: capability }));
         }
         // Peers that were not recreated are a partial result; the target's
         // own result travels with it.
