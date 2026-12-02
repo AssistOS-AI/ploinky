@@ -170,8 +170,27 @@ function currentRouterInventory(historical, readSource) {
     notes: 'Requires a loopback control host, an authenticated local CLI administrator and a current routing generation. Browser administrators and configured public control aliases are denied.',
     coverage: 'inventoried; live evidence required',
   });
-  assert.ok(current.every(existing => existing.id !== row.id), 'DUPLICATE_ROUTER_OBLIGATION');
-  return Object.freeze([...current, row]);
+  const lifecycle = marketplaceLifecycleRows(readSource);
+  assert.ok(current.every(existing => ![row, ...lifecycle].some(added => added.id === existing.id)), 'DUPLICATE_ROUTER_OBLIGATION');
+  return Object.freeze([...current, row, ...lifecycle]);
+}
+
+// Marketplace Restart and Reinstall, added after the reviewed prior inventories.
+function marketplaceLifecycleRows(readSource) {
+  const file = 'cli/server/authHandlers/marketplaceRoutes.js';
+  const bytes = readSource(file);
+  const sourceBlobSha256 = 'cc96132028f3d74e992ce015c12701bdec080b6e16cbe40eeb288be3381c3c73';
+  const line = 1312;
+  const anchor = '} else if (isMarketplaceLifecycleAction(action)) {';
+  assert.equal(createHash('sha256').update(bytes).digest('hex'), sourceBlobSha256, 'UNREVIEWED_MARKETPLACE_LIFECYCLE_SOURCE');
+  assert.equal(bytes.toString().split('\n')[line - 1]?.trim(), anchor, 'MARKETPLACE_LIFECYCLE_STATEMENT_MISMATCH');
+  return ['restart_agent', 'reinstall_agent'].map(action => Object.freeze({
+    id: `marketplace-${action}.post`, method: 'POST', path: '/api/marketplace/agents', body: { action },
+    source: `${file}:${line}`, sourceBlobSha256, anchor, expected: access.admin,
+    notes: `Body action=${action}, agentRef and, for an aliased instance, alias. Browser admin + Origin/CSRF. Verified agents are refused (403 agent_action_forbidden). Under the captured PROD the request is 403 disabled_in_production before the target is read. The target must be exactly one enabled non-canary instance with a readable manifest; nothing is enabled or installed.`,
+    coverage: 'inventoried; live evidence required',
+    gap: 'Lifecycle operations require a valid disposable fixture agent and positive control; never run against a business runtime.',
+  }));
 }
 
 // Keep source-independent checks loadable when either historical references or
@@ -199,7 +218,8 @@ export function routerSourceDrift({ readSource = readRouterSource } = {}) {
       currentRouterInventory(historical, readSource);
     } catch (error) {
       const reason = String(error?.message ?? error).split('\n')[0];
-      const surface = reason.includes('CANARY_STATUS') ? 'CANARY_STATUS' : 'LIVE_SESSIONS';
+      const surface = reason.includes('CANARY_STATUS') ? 'CANARY_STATUS'
+        : reason.includes('MARKETPLACE_LIFECYCLE') ? 'MARKETPLACE_LIFECYCLE' : 'LIVE_SESSIONS';
       drift.push(`${surface}_SOURCE_DRIFT: ${reason}`);
     }
   }
