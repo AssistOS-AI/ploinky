@@ -96,17 +96,6 @@ export function createSupervisedScreen({
         }
     }
 
-    function showExistingPair(state, sessions, live) {
-        const existing = sessions.find(session => session.folder === folderPath
-            && (findLiveRow(live, session.worker.terminalId) || findLiveRow(live, session.supervisor.terminalId)));
-        if (!existing) return false;
-        state.supervised = existing.id;
-        state.remembered.roles = 0;
-        state.level = 'pair';
-        state.status = 'A pair is still running here. Stop its running roles with k before creating another.';
-        return true;
-    }
-
     async function pairsScreen(state, { tabs, status }) {
         const header = { title: [`Supervised sessions — ${folder}`, 'Choose a session'], ...tabs };
         let items;
@@ -141,7 +130,6 @@ export function createSupervisedScreen({
             return {};
         }
         if (choice.action === 'new' || item?.kind !== 'pair') {
-            if (showExistingPair(state, read().sessions, live)) return {};
             state.draft = { supervisor: {}, worker: {} };
             state.level = nextLevel('supervisor', 'robot');
             return {};
@@ -209,8 +197,8 @@ export function createSupervisedScreen({
         let record;
         try {
             const live = await runningTerminals(client);
-            if (showExistingPair(state, read().sessions, live)) return {};
             mutate(store => ({ ...store, sessions: store.sessions.map(session => session.folder === folderPath
+                && !findLiveRow(live, session.supervisor.terminalId) && !findLiveRow(live, session.worker.terminalId)
                 ? { ...session, phase: 'ended' } : session) }));
             await sync();
             record = await menu.busy({ ...header, status: 'Starting both sessions…' }, () => createSupervisedPair({

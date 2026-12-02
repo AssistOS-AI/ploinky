@@ -143,3 +143,26 @@ test('a failed control claim leaves unattached terminals subject to orphan clean
     assert.equal(f.supervisor.backgroundAdmitted, undefined);
     assert.equal(f.worker.backgroundAdmitted, undefined);
 });
+
+test('independent pairs can run in one folder while terminal reuse remains forbidden', async t => {
+    const f = fixture(t);
+    await f.service.register(f.request, f.routePlan, f.body);
+    const first = f.service.pairs.get(f.body.id);
+    const supervisor = { ...f.supervisor, id: 'a'.repeat(32), profile: { ...f.supervisor.profile, id: 'second-supervisor' } };
+    const worker = { ...f.worker, id: 'b'.repeat(32), profile: { ...f.worker.profile, id: 'second-worker' } };
+    f.manager.sessions.set(supervisor.id, supervisor);
+    f.manager.sessions.set(worker.id, worker);
+    f.manager.homeProfiles.callControl = async () => ({ ok: true, requests: [] });
+    const body = { ...f.body, id: 'pair-2', supervisor: supervisor.id, worker: worker.id,
+        controlId: '22222222-2222-4222-8222-222222222222' };
+    await f.service.register(f.request, f.routePlan, body);
+    assert.equal(f.service.pairs.size, 2);
+    assert.equal(f.service.pairs.get(f.body.id), first);
+    for (const shared of [
+        { supervisor: f.supervisor.id }, { worker: f.worker.id },
+        { supervisor: f.worker.id }, { worker: f.supervisor.id },
+    ]) await assert.rejects(f.service.register(f.request, f.routePlan, { ...body, id: 'pair-3', ...shared }));
+    f.service.stop('pair-2');
+    assert.equal(f.service.pairs.size, 1);
+    assert.equal(first.active, true);
+});

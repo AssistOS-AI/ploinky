@@ -168,9 +168,6 @@ async function execute(manager, req, routePlan, body) {
         throw fail('Invalid internal terminal operation.');
     } };
     if (body.action === 'create-pair') {
-        if (pairs.some(pair => running.some(row => [pair.supervisor.terminalId, pair.worker.terminalId].includes(row.id)))) {
-            throw fail('A supervised pair is already running in this folder.', 'CODING_SESSIONS_CONFLICT');
-        }
         const record = await createSupervisedPair({ api, client, openTerminal, directory: dir, folder: directory.absolutePath,
             supervisor: body.supervisor, worker: body.worker });
         try { save(record); }

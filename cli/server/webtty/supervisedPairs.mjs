@@ -73,8 +73,7 @@ export class SupervisedPairs {
             && previous.routePlan.lease.isCurrent()) return { ok: true, status: previous.status };
         if (!previous && this.pairs.size >= 64) throw fail('WEBTTY_UNAVAILABLE');
         for (const pair of this.pairs.values()) {
-            if (pair.id !== id && (pair.supervisor === supervisor || pair.worker === worker
-                || (pair.folder === supervisor.target.directory.absolutePath && (this.live(pair.supervisor) || this.live(pair.worker))))) {
+            if (pair.id !== id && [pair.supervisor, pair.worker].some(terminal => terminal === supervisor || terminal === worker)) {
                 throw fail('WEBTTY_PROFILE_UNAVAILABLE');
             }
         }

@@ -1,6 +1,7 @@
 import '../helpers/isolatedWorkspaceRoot.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -26,7 +27,7 @@ function fixture(t) {
             if (operation === 'agents') return { ok: true, codingAgents: ['vibe', 'claude'] };
             if (operation === 'index') return { ok: true, sessions: [], refreshing: false, errors: [] };
             if (operation === 'history') return { ok: true, sessions: [], sessionBindingSupported: true };
-            if (operation === 'control-create') return { ok: true, id: '11111111-1111-4111-8111-111111111111' };
+            if (operation === 'control-create') return { ok: true, id: randomUUID() };
             if (operation === 'launch') return { ok: true, profile: `${body.robot}.default.${body.codingAgent}`, nativeSessionId: body.resume };
             return { ok: true };
         } },
@@ -84,8 +85,16 @@ test('browser pair starts both roles, persists CLI-compatible history and opens 
     assert.equal(JSON.stringify(listed).includes('controlId'), false);
     const attached = await f.call('open-role', { id: pair.id, role: 'worker' });
     assert.equal(attached.terminalId, pair.worker.terminalId);
-    await assert.rejects(f.call('create-pair', config), /already running/u);
-    assert.equal(f.sessions.size, 2);
+    const second = await f.call('create-pair', config);
+    assert.equal(f.sessions.size, 4);
+    assert.notEqual(second.terminalId, result.terminalId);
+    assert.notEqual(second.worker.terminalId, result.worker.terminalId);
+    const pairs = readStore(storePath(f.workspaceRoot)).sessions;
+    assert.equal(pairs.length, 2);
+    assert.equal(new Set(pairs.map(item => item.id)).size, 2);
+    assert.equal(new Set(pairs.map(item => item.supervisor.controlId)).size, 2);
+    assert.deepEqual(pairs.find(item => item.id === pair.id), pair);
+    assert.ok((await f.call('pairs')).pairs.every(item => item.roles.every(role => role.running)));
 });
 
 test('pair registration failure cleans up both processes and writes no history', async t => {

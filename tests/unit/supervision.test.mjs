@@ -463,7 +463,7 @@ test('only a supervised view silences mouse and focus reports; other views are u
     assert.equal(filter('\x1b[?1004l'), '\x1b[?1004l');
 });
 
-test('new pair conflicts and launch failures never restart the robot selection wizard', async t => {
+test('new pair selection allows existing live roles and launch failure preserves the draft', async t => {
     const folder = scratch(t);
     const file = path.join(folder, 'pairs.json');
     const existing = record({ folder });
@@ -490,18 +490,11 @@ test('new pair conflicts and launch failures never restart the robot selection w
     });
     t.after(() => screen.stop());
     await screen.screen(state);
-    assert.equal(state.level, 'pair');
-    assert.equal(state.supervised, existing.id);
-    assert.match(state.status, /still running/);
-    assert.deepEqual(requests, [], 'a detached existing process is detected before robot selection');
-
-    state.level = 'worker-agent';
+    assert.equal(state.level, 'supervisor-robot');
+    assert.equal(state.status, '');
+    assert.deepEqual(requests, []);
+    state.draft = draft;
     action = 'enter';
-    await screen.screen(state);
-    assert.equal(state.level, 'pair', 'a pair started during selection also opens the existing pair');
-    assert.equal(requests.includes('launch'), false);
-
-    live = [];
     state.level = 'worker-agent';
     state.status = '';
     failLaunch = true;
@@ -509,6 +502,7 @@ test('new pair conflicts and launch failures never restart the robot selection w
     assert.equal(state.level, 'worker-agent');
     assert.equal(state.draft, draft, 'the selected robots and agents survive a launch failure');
     assert.match(state.status, /Provider is not ready/);
+    assert.equal(readStore(file).sessions.find(session => session.id === existing.id).phase, existing.phase);
     action = 'quit';
     await screen.screen(state);
     assert.ok(views.at(-1).title.some(line => line.includes('Provider is not ready')));
