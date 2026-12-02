@@ -40,6 +40,8 @@ import {
     createMarketplaceLifecycleFlights,
     isMarketplaceLifecycleAction,
     lifecycleCatalogFields,
+    lifecycleRefusal,
+    listLifecycleInstances,
     normalizeLifecycleAlias,
 } from './marketplaceAgentLifecycle.mjs';
 import { formatApplyCause } from '../../sandbox/hardwareLimits/applyCause.mjs';
@@ -193,6 +195,8 @@ function sendMarketplaceError(res, status, code, message = '', details = {}) {
         ok: false,
         error: code,
         ...(message ? { message } : {}),
+        ...(details.hardwareOutcome ? { hardwareOutcome: details.hardwareOutcome } : {}),
+        ...(details.recoveryRequired ? { recoveryRequired: true } : {}),
         ...(details.cause ? { cause: details.cause } : {}),
         ...(details.dependencies ? { dependencies: details.dependencies } : {}),
     });
@@ -248,23 +252,55 @@ function activationFailure(error) {
         ...(dependencies.length ? { dependencies } : {}) };
 }
 
-// What a restart or reinstall receipt says about its failure. Receipts are read
+function errorChainHasCode(error, code) {
+    let current = error;
+    for (let depth = 0; current && depth < 6; depth += 1) {
+        if (current.code === code) return true;
+        current = current.cause;
+    }
+    return false;
+}
+
+// What a restart or reinstall failure says, and the HTTP status of the synchronous
+// answer. The receipt and that answer carry the same fields. Receipts are read
 // only by the administrator who asked, and the cause is bounded and secret-free.
+function lifecycleFailureDecision(label, error) {
+    const recoveryRequired = requiresWorkspaceRecovery(error);
+    const cause = safeLifecycleCause(error);
+    const extra = { ...(recoveryRequired ? { recoveryRequired } : {}), ...(cause ? { cause } : {}) };
+    const hardwareOutcome = findHardwareOutcome(error);
+    if (hardwareOutcome) {
+        return { status: hardwareOutcome.state === 'blocked' ? 424 : 422,
+            failure: { code: hardwareOutcome.code, message: withRecoveryInstruction(formatHardwareOutcome(hardwareOutcome), error), hardwareOutcome, ...extra } };
+    }
+    const code = String(error?.code || '');
+    if (error?.marketplaceRefusal === true) {
+        const status = Number.isInteger(error.status) && error.status >= 400 && error.status <= 599 ? error.status : 409;
+        return { status, failure: { code, message: String(error.message).slice(0, 512), ...extra } };
+    }
+    const contract = SAFE_LIFECYCLE_ERRORS.get(code);
+    const stopped = error?.lifecycleCause ? `${label} stopped at ${formatApplyCause(error.lifecycleCause)}` : `${label} failed.`;
+    if (contract) {
+        const message = code === 'PLOINKY_MARKETPLACE_ENABLE_TIMEOUT' ? `${label} timed out.` : contract.message;
+        return { status: contract.status, failure: { code, message: withRecoveryInstruction(message, error), ...extra } };
+    }
+    if (recoveryRequired) {
+        return { status: 503, failure: { code: code === 'PLOINKY_MARKETPLACE_ENABLE_WORKER_FAILED' ? code : 'marketplace_action_failed',
+            message: withRecoveryInstruction(stopped, error), ...extra } };
+    }
+    if (errorChainHasCode(error, 'PLOINKY_AGENT_DRAINING')) {
+        return { status: 409, failure: { code: 'PLOINKY_AGENT_DRAINING', ...extra,
+            message: `${label} is blocked: the route of this agent is still drained. Accept the drain on the host with ploinky restart AGENT --accept-failed-drain CONTAINER_ID.` } };
+    }
+    if (errorChainHasCode(error, 'PLOINKY_READINESS_FAILED')) {
+        return { status: 502, failure: { code: 'PLOINKY_READINESS_FAILED', ...extra,
+            message: error?.lifecycleCause ? stopped : `${label} failed: the agent did not become ready.` } };
+    }
+    return { status: 500, failure: { code: 'marketplace_action_failed', message: stopped, ...extra } };
+}
+
 function lifecycleFailure(label) {
-    return (error) => {
-        const hardwareOutcome = findHardwareOutcome(error);
-        if (hardwareOutcome) {
-            return { code: hardwareOutcome.code, message: formatHardwareOutcome(hardwareOutcome), hardwareOutcome };
-        }
-        const code = String(error?.code || '');
-        if (error?.marketplaceRefusal === true) return { code, message: String(error.message).slice(0, 512) };
-        const recoveryRequired = requiresWorkspaceRecovery(error);
-        const contract = SAFE_LIFECYCLE_ERRORS.get(code);
-        const message = code === 'PLOINKY_MARKETPLACE_ENABLE_TIMEOUT' ? `${label} timed out.`
-            : contract?.message || (error?.lifecycleCause ? `${label} stopped at ${formatApplyCause(error.lifecycleCause)}` : `${label} failed.`);
-        return { code: contract ? code : 'marketplace_action_failed', message: withRecoveryInstruction(message, error),
-            ...(recoveryRequired ? { recoveryRequired } : {}) };
-    };
+    return error => lifecycleFailureDecision(label, error).failure;
 }
 
 // The dependencies a failed enable had already enabled, as bounded entries.
@@ -756,6 +792,31 @@ function marketplaceInstanceState(containerName, record, { runtimeEntries, noWai
         status: lifecycle.status,
         ...(lifecycle.detail ? { statusDetail: lifecycle.detail } : {}),
         running: runtimeState?.running || false,
+        pid: entry?.state?.pid || null,
+    };
+}
+
+const MARKETPLACE_STATUS_PRECEDENCE = ['running', 'starting', 'failed', 'paused', 'stopped', 'unknown'];
+
+// The parent status of an active agent: the fields of one representative
+// instance, the first with the highest-precedence status.
+function summarizeMarketplaceInstances(instances) {
+    const rank = (instance) => {
+        const index = MARKETPLACE_STATUS_PRECEDENCE.indexOf(instance.running ? 'running' : instance.status);
+        return index === -1 ? MARKETPLACE_STATUS_PRECEDENCE.length : index;
+    };
+    const representative = instances.reduce((best, instance) => (rank(instance) < rank(best) ? instance : best));
+    const running = instances.filter(instance => instance.running).length;
+    const mixed = instances.some(instance => instance.status !== representative.status);
+    const statusDetail = mixed ? `${running} of ${instances.length} instances running` : representative.statusDetail;
+    return {
+        enableMode: representative.runMode,
+        runtime: representative.runtime,
+        status: representative.status,
+        ...(statusDetail ? { statusDetail } : {}),
+        running: running > 0,
+        pid: representative.pid,
+        containerName: representative.containerName,
     };
 }
 
@@ -764,7 +825,6 @@ function buildMarketplaceAgents(user = null, options = {}) {
     const enabledAgents = enabledMarketplaceAgents(agentsRegistry);
     const enabledKeys = new Set(enabledAgents.map(record => `${record.repoName}/${record.agentName}`));
     const enabledByContainer = new Map(enabledAgents.map(record => [record.containerName, record]));
-    const enabledByRef = new Map(enabledAgents.map(record => [`${record.repoName}/${record.agentName}`, record]));
     const runtimeEntries = Object.hasOwn(options, 'runtimeEntries')
         ? (options.runtimeEntries || [])
         : collectAgentRuntimeStates({ registry: agentsRegistry, ...(Object.hasOwn(options, 'liveContainers') ? { liveContainers: options.liveContainers } : {}) });
@@ -794,39 +854,48 @@ function buildMarketplaceAgents(user = null, options = {}) {
                 containerName: String(runtimeEntry?.containerName || '')
             } : null;
             const active = enabledKeys.has(ref);
-            const enabledRecord = enabledByRef.get(ref) || null;
-            const noWaitState = enabledRecord
-                ? (noWaitStates instanceof Map
-                    ? noWaitStates.get(enabledRecord.containerName)
-                    : noWaitStates[enabledRecord.containerName])
-                : null;
-            const lifecycle = normalizeMarketplaceAgentStatus({ active, runtimeState, noWaitState });
+            const described = new Map();
+            const catalog = lifecycleCatalogFields({
+                agentRef: ref,
+                active,
+                // A summary entry without a parsed manifest is checked again when the action is asked for.
+                sourceReadable: !Object.hasOwn(agent, 'manifest') || Boolean(agent.manifest),
+                registry: agentsRegistry,
+                describe: (containerName, record) => {
+                    const { pid, ...state } = marketplaceInstanceState(containerName, record, { runtimeEntries, noWaitStates });
+                    described.set(containerName, { ...state, pid, containerName });
+                    return state;
+                },
+                isDraining: containerName => agentRuntimeIsDraining(containerName, routing),
+                pendingAction: target => marketplaceLifecycleFlights.pendingAction(target),
+            });
             const enableModes = readMarketplaceEnableModes(agent);
+            const view = catalog.instances.length
+                ? summarizeMarketplaceInstances(catalog.instances.map(instance => described.get(instance.containerName)))
+                : {
+                    enableMode: enableModes.defaultMode,
+                    runtime: runtimeState?.backend || '',
+                    status: 'disabled',
+                    running: runtimeState?.running || false,
+                    pid: runtimeState?.pid || null,
+                    containerName: runtimeState?.containerName || '',
+                };
             agents.push({
                 ref,
                 repo: agent.repo,
                 name: agent.name,
                 about: agent.about === '-' ? '' : (agent.about || ''),
                 active,
-                enableMode: enabledRecord?.runMode || enableModes.defaultMode,
+                enableMode: view.enableMode,
                 enableModes: enableModes.modes,
-                runtime: runtimeState?.backend || enabledRecord?.runtime || '',
-                status: lifecycle.status,
-                ...(lifecycle.detail ? { statusDetail: lifecycle.detail } : {}),
-                running: runtimeState?.running || false,
-                pid: runtimeState?.pid || null,
-                containerName: runtimeState?.containerName || enabledRecord?.containerName || '',
+                runtime: view.runtime,
+                status: view.status,
+                ...(view.statusDetail ? { statusDetail: view.statusDetail } : {}),
+                running: view.running,
+                pid: view.pid,
+                containerName: view.containerName,
                 manifestPath: agent.manifestPath || '',
-                ...lifecycleCatalogFields({
-                    agentRef: ref,
-                    active,
-                    // A summary entry without a parsed manifest is checked again when the action is asked for.
-                    sourceReadable: !Object.hasOwn(agent, 'manifest') || Boolean(agent.manifest),
-                    registry: agentsRegistry,
-                    describe: (containerName, record) => marketplaceInstanceState(containerName, record, { runtimeEntries, noWaitStates }),
-                    isDraining: containerName => agentRuntimeIsDraining(containerName, routing),
-                    pendingAction: target => marketplaceLifecycleFlights.pendingAction(target),
-                }),
+                ...catalog,
                 ...(marketplaceDependencyStatus.has(ref) ? { dependencyStatus: { ...marketplaceDependencyStatus.get(ref) } } : {})
             });
         }
@@ -1032,6 +1101,7 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
     ensureAdmin = ensureMarketplaceAdmin,
     enableAgentAction = createMarketplaceEnableAction(routePlan?.lease),
     disableAgentAction = (ref) => agentsSvc.disableAgent(ref),
+    loadAgentRegistry = () => workspaceSvc.loadAgents(),
     lifecycleAction = createMarketplaceLifecycleAction(routePlan?.lease),
     admitLifecycle = (target) => admitLifecycleTarget(target, {
         loadRegistry: () => workspaceSvc.loadAgents(), readManifest: readMarketplaceManifest, isDraining: agentRuntimeIsDraining,
@@ -1302,13 +1372,26 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
                 ({ result, dependencies } = await enableAgentAction(body));
             } else if (action === 'disable_agent') {
                 const ref = normalizeMarketplaceAgentRef(body?.agentRef);
-                result = await disableAgentAction(ref);
+                const instance = body?.instance;
+                if (instance !== undefined && typeof instance !== 'string') {
+                    throw lifecycleRefusal('invalid_agent_instance', 'The agent instance is invalid.', 400);
+                }
+                // The exact record is disabled by its container name: the agent name or an alias could name another one.
+                const records = listLifecycleInstances(loadAgentRegistry(), ref);
+                if (instance !== undefined && !records.some(({ containerName }) => containerName === instance)) {
+                    throw lifecycleRefusal('agent_instance_not_found', 'This agent instance is not enabled. Refresh Marketplace and choose an enabled instance.');
+                }
+                if (instance === undefined && records.length > 1) {
+                    throw lifecycleRefusal('agent_instance_required', 'This agent has several enabled instances. Choose one.');
+                }
+                const target = records.length ? (instance ?? records[0].containerName) : ref;
+                result = await disableAgentAction(target);
                 if (result?.status && result.status !== 'removed' && result.status !== 'static-removed') {
                     sendMarketplaceError(res, 409, 'agent_disable_blocked', result.status);
                     return true;
                 }
                 // A disabled agent no longer owes a background dependency outcome: the next enable starts clean.
-                marketplaceDependencyStatus.delete(ref);
+                if (records.length <= 1) marketplaceDependencyStatus.delete(ref);
             } else if (isMarketplaceLifecycleAction(action)) {
                 const target = { action, agentRef: normalizeMarketplaceAgentRef(body?.agentRef), alias: normalizeLifecycleAlias(body?.alias) };
                 const { label } = MARKETPLACE_LIFECYCLE_ACTIONS[action];
@@ -1330,7 +1413,15 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
                 const running = prefersAsync ? marketplaceActivationOperations.pending({ scope, ...target }) : null;
                 if (running) return sendAccepted(running);
                 marketplaceLifecycleFlights.assertFree(target);
-                const admitted = await runPreparedRepositoryRead(res, () => admitLifecycle(target));
+                let admitted;
+                try {
+                    admitted = await runPreparedRepositoryRead(res, () => admitLifecycle(target));
+                } catch (error) {
+                    if (error?.marketplaceRefusal === true) throw error;
+                    const { status, failure } = lifecycleFailureDecision(label, error);
+                    sendMarketplaceError(res, status, failure.code, failure.message, failure);
+                    return true;
+                }
                 if (admitted === MARKETPLACE_REQUEST_CLOSED) return true;
                 // The same request may have started while this one was admitted. From
                 // here to `start` nothing awaits, so `start` cannot find it instead.
@@ -1350,10 +1441,8 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
                 try {
                     result = await job();
                 } catch (error) {
-                    const failure = lifecycleFailure(label)(error);
-                    sendMarketplaceError(res, error?.marketplaceRefusal === true ? error.status || 409
-                        : SAFE_LIFECYCLE_ERRORS.get(failure.code)?.status || (failure.hardwareOutcome ? (failure.hardwareOutcome.state === 'blocked' ? 424 : 422) : 400),
-                    failure.code, failure.message);
+                    const { status, failure } = lifecycleFailureDecision(label, error);
+                    sendMarketplaceError(res, status, failure.code, failure.message, failure);
                     return true;
                 }
             }

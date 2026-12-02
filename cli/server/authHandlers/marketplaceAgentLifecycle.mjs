@@ -50,6 +50,11 @@ export function resolveLifecycleInstance(registry, { agentRef, alias = '' }) {
     return { containerName: matches[0][0], record: matches[0][1] };
 }
 
+/** Every enabled record of this repository and agent, canaries excluded, in registry order. */
+export function listLifecycleInstances(registry, agentRef) {
+    return instancesOf(registry, agentRef).map(([containerName, record]) => ({ containerName, record }));
+}
+
 /** The target as admitted before any lifecycle work: its record and a readable manifest. */
 export function admitLifecycleTarget(target, { loadRegistry, readManifest, isDraining = () => false }) {
     const instance = resolveLifecycleInstance(loadRegistry(), target);

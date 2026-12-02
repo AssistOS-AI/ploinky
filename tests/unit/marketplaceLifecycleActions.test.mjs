@@ -23,9 +23,11 @@ const { projectMarketplaceAgent } = await import('../../cli/server/authHandlers/
 const { authService, SSO_AUTH_COOKIE_NAME } = await import('../../cli/server/authHandlers/shared.js');
 const { mintBrowserCsrfToken } = await import('../../cli/server/browserMutationSecurity.js');
 const { runMarketplaceReinstallWorker, runMarketplaceRestartWorker } = await import('../../cli/server/marketplaceEnableWorker.js');
-const { reinstallFromRouter, runMarketplaceLifecycleRequest } = await import('../../cli/server/marketplaceEnableWorkerThread.js');
+const { reinstallFromRouter, runMarketplaceLifecycleRequest, serializeLifecycleError } = await import('../../cli/server/marketplaceEnableWorkerThread.js');
+const { TargetedLifecycleRefusal } = await import('../../cli/sandbox/targetedLifecycle.mjs');
 const { dependencyRefreshOperation } = await import('../../cli/utils/dependencies/dependencyRefresh.mjs');
 const { classifyLeaseOperation } = await import('../../cli/sandbox/activationRecords.mjs');
+const { HardwareLimitsError, HARDWARE_UNENFORCEABLE, HARDWARE_DEPENDENCY_BLOCKED } = await import('../../cli/sandbox/hardwareLimits/errors.mjs');
 
 const sessions = {
     'admin-a': { sessionId: 'admin-a', user: { id: 'admin-a', roles: ['admin'] } },
@@ -67,7 +69,7 @@ function mockResponse() {
     return res;
 }
 
-async function send({ method = 'POST', body, session = 'admin-a', prod = false, csrf = true, bearer = false, wait = false, query = '', action = async () => ({}), readManifest = () => ({}), isDraining = () => false, admit = null, routePlan = plan() } = {}) {
+async function send({ method = 'POST', body, session = 'admin-a', prod = false, csrf = true, bearer = false, wait = false, query = '', action = async () => ({}), readManifest = () => ({}), isDraining = () => false, admit = null, routePlan = plan(), loadRegistry = registry, disable = null } = {}) {
     const req = Readable.from(method === 'GET' ? [] : [Buffer.from(JSON.stringify(body ?? {}))]);
     req.method = method;
     req.headers = { host: 'explorer.example.test', origin: 'https://explorer.example.test', ...(wait ? {} : { prefer: 'respond-async' }) };
@@ -83,14 +85,15 @@ async function send({ method = 'POST', body, session = 'admin-a', prod = false, 
     const calls = [];
     await handleMarketplaceRoutes(req, res, new URL(`https://explorer.example.test/api/marketplace/agents${query}`), {
         routePlan,
-        agentListOptions: { summaries: [], liveContainers: [], registry: registry() },
+        agentListOptions: { summaries: [], liveContainers: [], registry: loadRegistry() },
+        loadAgentRegistry: loadRegistry,
         collectContainers: async () => [],
         enableAgentAction: () => assert.fail('a lifecycle action must not enable'),
-        disableAgentAction: () => assert.fail('a lifecycle action must not disable'),
+        disableAgentAction: disable || (() => assert.fail('a lifecycle action must not disable')),
         lifecycleAction: (target) => { calls.push(target); return action(target); },
         admitLifecycle: async (target) => {
             await admit?.();
-            return lifecycle.admitLifecycleTarget(target, { loadRegistry: registry, readManifest, isDraining });
+            return lifecycle.admitLifecycleTarget(target, { loadRegistry, readManifest, isDraining });
         },
         readProd: () => prod,
     });
@@ -186,7 +189,7 @@ for (const action of ['restart_agent', 'reinstall_agent']) {
         assert.equal(operation.state, 'failed');
         assert.deepEqual(operation.error, { code: 'marketplace_action_failed', message: `${label} stopped at readiness: Error: not ready` });
         const sync = await send({ wait: true, body: { action, agentRef: 'repo/alpha' }, action: async () => { throw Object.assign(new Error('raw'), { lifecycleCause: cause }); } });
-        assert.equal(sync.res.status, 400);
+        assert.equal(sync.res.status, 500);
         assert.equal(sync.res.body.message, `${label} stopped at readiness: Error: not ready`);
         const again = await send({ wait: true, body: { action, agentRef: 'repo/alpha' } });
         assert.equal(again.res.status, 200);
@@ -370,13 +373,13 @@ test('the worker resolves the instance under its lease and hands the routine the
     const runs = [];
     const seams = {
         loadRegistry: registry,
-        loadRestart: async () => async (key) => runs.push(['restart', key]),
-        loadReinstall: async () => async (key) => runs.push(['reinstall', key]),
+        loadRestart: async () => async (key, options) => runs.push(['restart', key, options]),
+        loadReinstall: async () => async (key, options) => runs.push(['reinstall', key, options]),
     };
     assert.deepEqual(await runMarketplaceLifecycleRequest({ action: 'restart', agentRef: 'repo/beta', alias: 'blue' }, seams),
         { agentRef: 'repo/beta', alias: 'blue', containerName: 'c_beta_blue' });
     await runMarketplaceLifecycleRequest({ action: 'reinstall', agentRef: 'repo/beta', alias: '' }, seams);
-    assert.deepEqual(runs, [['restart', 'c_beta_blue'], ['reinstall', 'c_beta']]);
+    assert.deepEqual(runs, [['restart', 'c_beta_blue', { targetedOnly: true }], ['reinstall', 'c_beta', { targetedOnly: true }]]);
     for (const target of [{ agentRef: 'repo/gone' }, { agentRef: 'repo/twin' }, { agentRef: 'repo/canary' }]) {
         await assert.rejects(runMarketplaceLifecycleRequest({ action: 'restart', ...target }, seams), (error) => error.marketplaceRefusal === true);
     }
@@ -385,9 +388,17 @@ test('the worker resolves the instance under its lease and hands the routine the
 
 test('a Router reinstall runs in the dependency refresh scope and never starts a Router', async () => {
     const seen = [];
-    await reinstallFromRouter(async (key, options) => { seen.push([key, options, dependencyRefreshOperation() instanceof Map]); })('c_alpha');
-    assert.deepEqual(seen, [['c_alpha', { routerRunning: true }, true]]);
+    await reinstallFromRouter(async (key, options) => { seen.push([key, options, dependencyRefreshOperation() instanceof Map]); })('c_alpha', { targetedOnly: true });
+    assert.deepEqual(seen, [['c_alpha', { routerRunning: true, targetedOnly: true }, true]]);
     assert.equal(dependencyRefreshOperation(), undefined);
+});
+
+test('a refusal of the one-instance boundary reaches the caller as its own refusal', () => {
+    const refusal = new TargetedLifecycleRefusal('mps_peer_restart_required', 'This also restarts other agents.');
+    const wrapped = new Error('Failed to restart container c', { cause: new Error('MPS', { cause: refusal }) });
+    assert.deepEqual(serializeLifecycleError(wrapped),
+        { message: 'This also restarts other agents.', code: 'mps_peer_restart_required', status: 409, marketplaceRefusal: true });
+    assert.equal(serializeLifecycleError(new Error('crash')).marketplaceRefusal, undefined);
 });
 
 test('a failure cause names the innermost recorded step', () => {
@@ -395,4 +406,222 @@ test('a failure cause names the innermost recorded step', () => {
     const cause = lifecycle.lifecycleFailureCause(new Error('Failed to restart container', { cause: inner }), 'restart');
     assert.deepEqual([cause.step, cause.message], ['readiness', 'probe failed']);
     assert.equal(lifecycle.lifecycleFailureCause(new Error('plain'), 'reinstall').step, 'reinstall');
+});
+
+// Parent status of an agent with several enabled instances.
+const parentRegistry = () => ({
+    c_beta: record('beta', { runMode: 'isolated' }),
+    c_beta_blue: record('beta', { alias: 'blue', runMode: 'shared' }),
+    c_alpha: record('alpha', { runMode: 'isolated' }),
+});
+function parentOf(ref, { runtimeEntries = [], noWaitStates = new Map() } = {}) {
+    const [repo, name] = ref.split('/');
+    return __testables.buildMarketplaceState({ id: 'a', roles: ['admin'] }, {
+        registry: parentRegistry(), runtimeEntries, noWaitStates, routing: {},
+        summaries: [{ agents: [{ repo, name, about: '-', manifest: {} }] }],
+    }).agents[0];
+}
+const runtimeEntry = (containerName, running, extra = {}) => ({ containerName, runtime: extra.runtime || 'podman',
+    state: { status: running ? 'running' : 'exited', running, pid: running ? extra.pid : null } });
+
+test('the parent status of several instances comes from one representative instance', () => {
+    const stoppedFirst = parentOf('repo/beta', { runtimeEntries: [runtimeEntry('c_beta', false), runtimeEntry('c_beta_blue', true, { pid: 42, runtime: 'BWRAP' })] });
+    assert.deepEqual([stoppedFirst.status, stoppedFirst.running, stoppedFirst.pid, stoppedFirst.containerName, stoppedFirst.runtime, stoppedFirst.enableMode, stoppedFirst.statusDetail],
+        ['running', true, 42, 'c_beta_blue', 'bwrap', 'shared', '1 of 2 instances running']);
+    const runningFirst = parentOf('repo/beta', { runtimeEntries: [runtimeEntry('c_beta', true, { pid: 7 }), runtimeEntry('c_beta_blue', false)] });
+    assert.deepEqual([runningFirst.status, runningFirst.running, runningFirst.pid, runningFirst.containerName, runningFirst.runtime, runningFirst.enableMode, runningFirst.statusDetail],
+        ['running', true, 7, 'c_beta', 'podman', 'isolated', '1 of 2 instances running']);
+    for (const state of ['starting', 'failed']) {
+        const withRunning = parentOf('repo/beta', {
+            runtimeEntries: [runtimeEntry('c_beta', true, { pid: 7 })], noWaitStates: new Map([['c_beta_blue', { status: state, detail: 'x' }]]),
+        });
+        assert.deepEqual([withRunning.status, withRunning.containerName, withRunning.pid, withRunning.statusDetail], ['running', 'c_beta', 7, '1 of 2 instances running'], state);
+        const withStopped = parentOf('repo/beta', {
+            runtimeEntries: [runtimeEntry('c_beta', false)], noWaitStates: new Map([['c_beta_blue', { status: state, detail: 'x' }]]),
+        });
+        assert.deepEqual([withStopped.status, withStopped.running, withStopped.containerName, withStopped.enableMode, withStopped.statusDetail], [state, false, 'c_beta_blue', 'shared', '0 of 2 instances running'], state);
+    }
+    const alike = parentOf('repo/beta', { runtimeEntries: [runtimeEntry('c_beta', false), runtimeEntry('c_beta_blue', false)] });
+    assert.deepEqual([alike.status, alike.running, alike.containerName, alike.statusDetail], ['stopped', false, 'c_beta', undefined]);
+});
+
+test('the parent status of one instance is that instance', () => {
+    const running = parentOf('repo/alpha', { runtimeEntries: [runtimeEntry('c_alpha', true, { pid: 9 })] });
+    assert.deepEqual([running.status, running.running, running.pid, running.containerName, running.runtime, running.enableMode, running.statusDetail],
+        ['running', true, 9, 'c_alpha', 'podman', 'isolated', undefined]);
+    const failed = parentOf('repo/alpha', { noWaitStates: new Map([['c_alpha', { status: 'failed', detail: 'boom' }]]) });
+    assert.deepEqual([failed.status, failed.running, failed.pid, failed.containerName, failed.runtime, failed.statusDetail], ['failed', false, null, 'c_alpha', 'container', 'boom']);
+});
+
+// Restart and Reinstall failures: one decision for the receipt and the synchronous answer.
+const hardwareFields = { reasonCode: 'controller_unavailable', key: 'ploinky_demo_agent', ref: 'demo/agent', alias: null, inputFingerprint: 'a'.repeat(64),
+    reason: 'The memory controller is not delegated.', fix: 'Apply the delegation commands, then run ploinky restart.',
+    causalPath: ['ploinky_demo_agent'], omittedPathCount: 0, additionalCauseCount: 0 };
+const refusedOutcome = { ...hardwareFields, state: 'refused', code: HARDWARE_UNENFORCEABLE, blockedBy: null,
+    requested: [{ field: 'memory', value: '512m', source: 'manifest' }],
+    rootCause: { key: 'ploinky_demo_agent', ref: 'demo/agent', field: 'memory', reason: hardwareFields.reason, fix: hardwareFields.fix } };
+const blockedOutcome = { ...hardwareFields, state: 'blocked', code: HARDWARE_DEPENDENCY_BLOCKED, reasonCode: 'dependency_blocked',
+    blockedBy: { key: 'ploinky_dep_agent', ref: 'dep/agent' }, requested: [], causalPath: ['ploinky_demo_agent', 'ploinky_dep_agent'],
+    rootCause: { key: 'ploinky_dep_agent', ref: 'dep/agent', field: 'memory', reason: hardwareFields.reason, fix: hardwareFields.fix } };
+const recoverySentence = /Workspace recovery is required/;
+
+async function failureOf(action, error) {
+    const body = { action, agentRef: 'repo/alpha' };
+    const throwing = typeof error === 'function' ? error : async () => { throw error; };
+    const accepted = await send({ body, action: throwing });
+    await settle();
+    const { operation } = (await poll(accepted.res.body.operation)).res.body;
+    assert.equal(operation.state, 'failed');
+    const sync = await send({ wait: true, body, action: throwing });
+    const { ok, error: code, ...fields } = sync.res.body;
+    assert.equal(ok, false);
+    assert.deepEqual({ code, ...fields }, operation.error, 'the synchronous body carries what the receipt carries');
+    assert.doesNotMatch(JSON.stringify(sync.res.body), /SECRET|stack/);
+    return { status: sync.res.status, failure: operation.error };
+}
+
+for (const action of ['restart_agent', 'reinstall_agent']) {
+    test(`${action} failures carry their structured fields and a runtime failure status`, async () => {
+        const label = action === 'restart_agent' ? 'Restart' : 'Reinstall';
+        let result = await failureOf(action, new HardwareLimitsError(refusedOutcome));
+        assert.equal(result.status, 422);
+        assert.equal(result.failure.code, HARDWARE_UNENFORCEABLE);
+        assert.equal(result.failure.hardwareOutcome.reasonCode, 'controller_unavailable');
+        result = await failureOf(action, new Error('SECRET wrapper', { cause: new HardwareLimitsError(blockedOutcome) }));
+        assert.equal(result.status, 424);
+        assert.equal(result.failure.code, HARDWARE_DEPENDENCY_BLOCKED);
+        result = await failureOf(action, Object.assign(new HardwareLimitsError(refusedOutcome), { recoveryRequired: true }));
+        assert.equal(result.status, 422);
+        assert.equal(result.failure.recoveryRequired, true);
+        assert.match(result.failure.message, recoverySentence);
+        assert.equal(result.failure.hardwareOutcome.code, HARDWARE_UNENFORCEABLE);
+        result = await failureOf(action, Object.assign(new Error('Marketplace enable worker failed. SECRET'), { code: 'PLOINKY_MARKETPLACE_ENABLE_WORKER_FAILED', recoveryRequired: true }));
+        assert.equal(result.status, 503);
+        assert.equal(result.failure.code, 'PLOINKY_MARKETPLACE_ENABLE_WORKER_FAILED');
+        assert.equal(result.failure.recoveryRequired, true);
+        assert.match(result.failure.message, recoverySentence);
+        result = await failureOf(action, Object.assign(new Error('SECRET'), { code: 'PLOINKY_WORKSPACE_MUTATION_RECOVERY_REQUIRED', recoveryRequired: true }));
+        assert.deepEqual([result.status, result.failure.code, result.failure.recoveryRequired], [503, 'PLOINKY_WORKSPACE_MUTATION_RECOVERY_REQUIRED', true]);
+        const wrapped = new Error('routine failed SECRET', { cause: new Error('inner', { cause: Object.assign(new Error('probe SECRET'), { code: 'PLOINKY_READINESS_FAILED' }) }) });
+        result = await failureOf(action, wrapped);
+        assert.equal(result.status, 502);
+        assert.equal(result.failure.code, 'PLOINKY_READINESS_FAILED');
+        assert.match(result.failure.message, new RegExp(`^${label} `));
+        result = await failureOf(action, Object.assign(new Error('SECRET'), { code: 'PLOINKY_AGENT_DRAINING' }));
+        assert.deepEqual([result.status, result.failure.code], [409, 'PLOINKY_AGENT_DRAINING']);
+        result = await failureOf(action, Object.assign(new Error('SECRET'), { code: 'PLOINKY_MARKETPLACE_ENABLE_TIMEOUT', status: 504, recoveryRequired: true }));
+        assert.deepEqual([result.status, result.failure.code, result.failure.recoveryRequired], [504, 'PLOINKY_MARKETPLACE_ENABLE_TIMEOUT', true]);
+        assert.match(result.failure.message, new RegExp(`^${label} timed out\\.`));
+        result = await failureOf(action, Object.assign(new Error('SECRET'), { code: 'EDGE_GENERATION_CHANGED', cause: { code: 'PLOINKY_RUNTIME_INPUT_CHANGED' } }));
+        assert.deepEqual([result.status, result.failure.cause], [503, { code: 'PLOINKY_RUNTIME_INPUT_CHANGED' }]);
+        result = await failureOf(action, new Error('/private/path SECRET'));
+        assert.deepEqual([result.status, result.failure], [500, { code: 'marketplace_action_failed', message: `${label} failed.` }]);
+        result = await failureOf(action, lifecycle.lifecycleRefusal('agent_not_enabled', 'This agent is not enabled. Enable it first.'));
+        assert.deepEqual([result.status, result.failure.code], [409, 'agent_not_enabled']);
+        result = await failureOf(action, lifecycle.lifecycleRefusal('agent_draining', 'Use Restart.', 422));
+        assert.deepEqual([result.status, result.failure.code], [422, 'agent_draining']);
+        result = await failureOf(action, Object.assign(new Error('Gone.'), { marketplaceRefusal: true, code: 'agent_gone', status: 99999 }));
+        assert.equal(result.status, 409, 'a refusal status outside HTTP is not used');
+    });
+}
+
+// Disable with several enabled instances.
+async function disableSend(body, { reg = registry(), session } = {}) {
+    const disabled = [];
+    const result = await send({ wait: true, body: { action: 'disable_agent', ...body }, loadRegistry: () => reg, session,
+        disable: async (target) => { disabled.push(target); delete reg[target]; return { status: 'removed' }; } });
+    return { ...result, disabled, reg };
+}
+
+test('disable_agent of several instances needs the instance and disables exactly that record', async () => {
+    __testables.marketplaceDependencyStatus.set('repo/beta', { status: 'failed' });
+    const unnamed = await disableSend({ agentRef: 'repo/beta' });
+    assert.equal(unnamed.res.status, 409);
+    assert.deepEqual([unnamed.res.body.error, unnamed.res.body.message], ['agent_instance_required', 'This agent has several enabled instances. Choose one.']);
+    assert.deepEqual(unnamed.disabled, []);
+    assert.deepEqual(Object.keys(unnamed.reg).sort(), Object.keys(registry()).sort());
+    const named = await disableSend({ agentRef: 'repo/beta', instance: 'c_beta_blue' });
+    assert.equal(named.res.status, 200, JSON.stringify(named.res.body));
+    assert.deepEqual(named.disabled, ['c_beta_blue']);
+    assert.ok(named.reg.c_beta, 'the other instance record is untouched');
+    assert.ok(__testables.marketplaceDependencyStatus.has('repo/beta'), 'an instance remains');
+    const first = await disableSend({ agentRef: 'repo/beta', instance: 'c_beta' });
+    assert.deepEqual(first.disabled, ['c_beta']);
+    assert.ok(first.reg.c_beta_blue);
+    const last = await disableSend({ agentRef: 'repo/beta', instance: 'c_beta' }, { reg: { c_beta: record('beta') } });
+    assert.equal(last.res.status, 200);
+    assert.equal(__testables.marketplaceDependencyStatus.has('repo/beta'), false, 'the last instance clears the dependency outcome');
+});
+
+test('disable_agent refuses an instance that is not a record of that agent, or not a string', async () => {
+    for (const instance of [5, null, {}, ['c_beta']]) {
+        const { res, disabled } = await disableSend({ agentRef: 'repo/beta', instance });
+        assert.deepEqual([res.status, res.body.error, disabled], [400, 'invalid_agent_instance', []], JSON.stringify(instance));
+    }
+    for (const [agentRef, instance] of [['repo/beta', 'c_alpha'], ['repo/beta', 'repo/beta'], ['repo/beta', ''], ['repo/canary', 'c_canary'], ['repo/alpha', 'c_beta']]) {
+        const { res, disabled } = await disableSend({ agentRef, instance });
+        assert.deepEqual([res.status, res.body.error, disabled], [409, 'agent_instance_not_found', []], instance);
+        assert.match(res.body.message, /Refresh/);
+    }
+});
+
+test('disable_agent disables a single record by its container name, and a static or unknown agent by ref', async () => {
+    const single = await disableSend({ agentRef: 'repo/alpha' });
+    assert.equal(single.res.status, 200);
+    assert.deepEqual(single.disabled, ['c_alpha']);
+    const named = await disableSend({ agentRef: 'repo/alpha', instance: 'c_alpha' });
+    assert.deepEqual(named.disabled, ['c_alpha']);
+    const reg = { ...registry(), c_other: record('other', { alias: 'alpha' }) };
+    const alias = await disableSend({ agentRef: 'repo/alpha' }, { reg });
+    assert.deepEqual(alias.disabled, ['c_alpha'], 'an alias equal to the agent name of another record is never picked');
+    const none = await disableSend({ agentRef: 'repo/unknown' });
+    assert.deepEqual(none.disabled, ['repo/unknown']);
+});
+
+test('duplicate records of one alias are disabled individually, and still refused by Restart and Reinstall', async () => {
+    const unnamed = await disableSend({ agentRef: 'repo/twin' });
+    assert.deepEqual([unnamed.res.status, unnamed.res.body.error, unnamed.disabled], [409, 'agent_instance_required', []]);
+    const second = await disableSend({ agentRef: 'repo/twin', instance: 'c_twin_2' });
+    assert.deepEqual([second.res.status, second.disabled], [200, ['c_twin_2']]);
+    assert.ok(second.reg.c_twin_1);
+    const restart = await send({ wait: true, body: { action: 'restart_agent', agentRef: 'repo/twin' } });
+    assert.deepEqual([restart.res.status, restart.res.body.error, restart.calls], [409, 'agent_instance_ambiguous', []]);
+});
+
+// The same failures as the real worker wrapper delivers them.
+const workerFailing = (emit) => () => runMarketplaceRestartWorker({ agentRef: 'repo/alpha' }, {
+    retainLease: () => {},
+    WorkerClass: class extends EventEmitter {
+        constructor() { super(); queueMicrotask(() => emit(this)); }
+        terminate() { return Promise.resolve(1); }
+    },
+});
+
+test('failures delivered by the worker wrapper keep their code, status and typed outcome', async () => {
+    const reported = (error) => (worker) => worker.emit('message', { ok: false, error });
+    let result = await failureOf('restart_agent', workerFailing(worker => worker.emit('error', new Error('thread died SECRET'))));
+    assert.deepEqual([result.status, result.failure.code, result.failure.recoveryRequired], [503, 'PLOINKY_MARKETPLACE_ENABLE_WORKER_FAILED', true]);
+    result = await failureOf('restart_agent', workerFailing(worker => worker.emit('exit', 1)));
+    assert.deepEqual([result.status, result.failure.recoveryRequired], [503, true]);
+    result = await failureOf('restart_agent', workerFailing(reported({ message: 'refused', code: HARDWARE_UNENFORCEABLE, hardwareOutcome: refusedOutcome })));
+    assert.deepEqual([result.status, result.failure.code, result.failure.hardwareOutcome.reasonCode], [422, HARDWARE_UNENFORCEABLE, 'controller_unavailable']);
+    result = await failureOf('restart_agent', workerFailing(reported({ message: 'blocked', hardwareOutcome: blockedOutcome })));
+    assert.deepEqual([result.status, result.failure.code], [424, HARDWARE_DEPENDENCY_BLOCKED]);
+    result = await failureOf('restart_agent', workerFailing(reported({ message: 'Gone.', code: 'agent_gone', status: 422, marketplaceRefusal: true })));
+    assert.deepEqual([result.status, result.failure.code, result.failure.message], [422, 'agent_gone', 'Gone.']);
+    result = await failureOf('restart_agent', workerFailing(reported({
+        message: 'routine', cause: { message: 'wrapped', cause: { message: 'probe SECRET', code: 'PLOINKY_READINESS_FAILED' } },
+        lifecycleCause: { step: 'readiness', errorClass: 'Error', code: null, message: 'not ready' },
+    })));
+    assert.deepEqual([result.status, result.failure.code, result.failure.message], [502, 'PLOINKY_READINESS_FAILED', 'Restart stopped at readiness: Error: not ready']);
+    result = await failureOf('restart_agent', workerFailing(reported({ message: 'plain SECRET' })));
+    assert.deepEqual([result.status, result.failure.code], [500, 'marketplace_action_failed']);
+});
+
+test('a failure while the target is admitted is a bounded runtime failure, not a 400', async () => {
+    for (const wait of [true, false]) {
+        const { res, calls } = await send({ wait, body: { action: 'restart_agent', agentRef: 'repo/alpha' }, admit: () => { throw new Error('/private/path SECRET'); } });
+        assert.deepEqual([res.status, res.body], [500, { ok: false, error: 'marketplace_action_failed', message: 'Restart failed.' }]);
+        assert.deepEqual(calls, []);
+    }
 });
