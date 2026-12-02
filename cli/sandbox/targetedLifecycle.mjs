@@ -24,6 +24,17 @@ export function findTargetedRefusal(error) {
     return null;
 }
 
+/**
+ * A boundary met after the target was withdrawn is a failure of the operation,
+ * not a refusal of the request: it keeps no refusal in its causes, so nobody is
+ * told that nothing changed.
+ */
+export function withdrawnTargetFailure(error, containerName) {
+    if (!findTargetedRefusal(error)) return error;
+    return Object.assign(new Error(`routing changed while ${containerName} was being replaced, so its successor was not published; its route stays withdrawn until it is restarted again`),
+        { code: 'TARGETED_RESTART_PUBLICATION_FAILED' });
+}
+
 function agentLabel({ key, ref, alias }) {
     return ref ? `${ref}${alias ? ` as ${alias}` : ''}` : key;
 }

@@ -27,6 +27,7 @@ const { reconcileExactHardwareInstance } = await import('../../cli/sandbox/hardw
 const { HardwareLimitsError } = await import('../../cli/sandbox/hardwareLimits/errors.mjs');
 const { resolveEdgeRoutePlan } = await import('../../cli/server/edgeRoutePlan.js');
 const { refusalOutcome } = await import('./hardwareAvailabilityFixtures.mjs');
+const { TargetedLifecycleRefusal, findTargetedRefusal, withdrawnTargetFailure } = await import('../../cli/sandbox/targetedLifecycle.mjs');
 
 test.after(() => {
     for (const [name, value] of Object.entries(previous)) {
@@ -269,6 +270,59 @@ test('a hardware refusal of the target publishes only its own unavailability', a
         assert.deepEqual(retired, withdrawFails ? [] : ['retired'], 'a runtime is retired only once its routes are withdrawn');
         assert.equal(after.generation.sourceDigests.manifests.beta, before.generation.sourceDigests.manifests.beta);
     }
+});
+
+test('a boundary met after the drain is a failure that says the route is withdrawn, never a refusal', async () => {
+    seed(); synchronize();
+    const publication = capture();
+    const transition = await drain(publication);
+    // Meanwhile an unrelated workspace-wide apply publishes a later manifest of the target that reaches another agent.
+    edit('alpha', (value) => { value.enable = ['omega']; });
+    edge.applyEdgeRoutingGeneration({ ...options, reason: 'unrelated-apply' });
+    await assert.rejects(reopen(transition, { mergeRouting() { throw new Error('no workspace-wide fallback'); } }), (error) => {
+        assert.equal(error.code, 'TARGETED_RESTART_PUBLICATION_FAILED');
+        assert.match(error.message, /route stays withdrawn until it is restarted again/);
+        assert.equal(findTargetedRefusal(error), null);
+        return true;
+    });
+    assert.equal(active().generation.routing.routes.alpha.draining, true);
+    await reopen(await drain(capture()));
+    assert.equal(active().generation.routing.routes.alpha.draining, undefined, 'the next restart recovers it');
+    const failure = new Error('wrapped', { cause: new TargetedLifecycleRefusal('edge_targeted_publication_refused', 'x') });
+    assert.equal(findTargetedRefusal(withdrawnTargetFailure(failure, 'c')), null);
+    const other = new Error('other');
+    assert.equal(withdrawnTargetFailure(other, 'c'), other);
+});
+
+test('the preparations prove the target-only authority themselves', async () => {
+    const reaching = () => {
+        seed();
+        const publication = capture();
+        const value = readJson(manifestFile('alpha'));
+        value.enable = ['omega'];
+        return { ...publication, manifestBytes: { alpha: Buffer.from(JSON.stringify(value)) } };
+    };
+    const staged = reaching();
+    await refused(() => replace(staged), /declared agent dependencies/);
+    const fixed = reaching();
+    await assert.rejects(async () => replace(fixed, { portMappings: [{ containerPort: 7000, hostPort: 3002 }] }), { code: 'TARGETED_RESTART_PUBLICATION_FAILED' });
+    const restarted = reaching();
+    await assert.rejects(reopen(await drain(restarted)), { code: 'TARGETED_RESTART_PUBLICATION_FAILED' });
+});
+
+test('a staged reinstall whose other sources change after the decision is refused with nothing written', async () => {
+    seed(); synchronize();
+    const publication = capture();
+    const policy = path.join(ploinkyDir, 'data', 'router-security', 'policy-state.json');
+    writeJson(policy, { ...readJson(policy), httpRoutes: [{ path: '/alpha/x/*', access: 'public' }] });
+    await refused(() => replace(publication), /cannot be replaced without a routing change/);
+});
+
+test('a canary and a route under another name are refused', async () => {
+    seed({ routes: { other: { repo: 'fx', agent: 'alpha', container: container('alpha'), hostPath: agentDir('alpha'), hostPort: 41050 }, alpha: undefined } });
+    await refused(() => capture(), /exactly its own published route/);
+    const read = fs.readFileSync(new URL('../../cli/sandbox/edgeGeneration.js', import.meta.url), 'utf8');
+    assert.match(read, /if \(Object\.hasOwn\(route, 'canary'\)\) \{\n\s+throw targetedRefusal\(/);
 });
 
 test('the managed restart captures its publication first and hands it to the drain and the launch', async () => {

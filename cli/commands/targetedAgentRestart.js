@@ -15,7 +15,7 @@ import {
   withEdgeGenerationApplyLock,
 } from '../sandbox/edgeGeneration.js';
 import { retireRuntimeCandidate } from '../sandbox/runtimeCandidateStore.js';
-import { TargetedLifecycleRefusal, findTargetedRefusal } from '../sandbox/targetedLifecycle.mjs';
+import { TargetedLifecycleRefusal, findTargetedRefusal, withdrawnTargetFailure } from '../sandbox/targetedLifecycle.mjs';
 import {
   mergeRoutingConfig,
   mergeRuntimeRoute,
@@ -545,7 +545,8 @@ export async function commitTargetedAgentRestart({
       if (!REOPEN_RETRY_CODES.has(lastError?.code) || attempt >= REOPEN_RETRY_DELAYS_MS.length) break;
       await sleep(REOPEN_RETRY_DELAYS_MS[attempt]);
     }
-    if (edgeWithdrawalRefusalDisposition(lastError) === 'defer' || transition.targetedPublication) throw lastError;
+    if (edgeWithdrawalRefusalDisposition(lastError) === 'defer') throw lastError;
+    if (transition.targetedPublication) throw withdrawnTargetFailure(lastError, transition.containerName);
     return mergeRoutingDependency(mutator, options);
   };
 
