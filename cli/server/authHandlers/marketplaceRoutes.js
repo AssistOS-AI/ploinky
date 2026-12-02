@@ -1329,6 +1329,7 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
                 // A repeated request of the same caller observes the one that is running.
                 const running = prefersAsync ? marketplaceActivationOperations.pending({ scope, ...target }) : null;
                 if (running) return sendAccepted(running);
+                marketplaceLifecycleFlights.assertFree(target);
                 const admitted = await runPreparedRepositoryRead(res, () => admitLifecycle(target));
                 if (admitted === MARKETPLACE_REQUEST_CLOSED) return true;
                 // The same request may have started while this one was admitted. From

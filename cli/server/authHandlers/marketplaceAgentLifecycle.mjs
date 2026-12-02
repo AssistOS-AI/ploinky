@@ -107,13 +107,18 @@ export function createMarketplaceLifecycleFlights({ maxFlights = 16 } = {}) {
         pendingAction(target) {
             return flights.get(lifecycleTargetKey(target)) || '';
         },
-        reserve(target) {
-            const key = lifecycleTargetKey(target);
-            const pending = flights.get(key);
+        // Refuses a target whose operation is running, before its state is judged:
+        // a restart in progress drains the route, for example.
+        assertFree(target) {
+            const pending = flights.get(lifecycleTargetKey(target));
             if (pending) {
                 throw lifecycleRefusal('agent_operation_in_progress',
                     `A ${MARKETPLACE_LIFECYCLE_ACTIONS[pending].kind} of this agent is already in progress.`);
             }
+        },
+        reserve(target) {
+            this.assertFree(target);
+            const key = lifecycleTargetKey(target);
             if (flights.size >= maxFlights) {
                 throw lifecycleRefusal('marketplace_lifecycle_busy', 'Too many agent operations are in progress. Retry later.', 429);
             }

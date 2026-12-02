@@ -208,7 +208,7 @@ test('a repeated request observes the running operation and every other one of t
         { body: { ...body, action: 'reinstall_agent' } },
         { session: 'admin-b', body: { ...body, action: 'reinstall_agent' } },
     ]) {
-        const { res, calls } = await send(other);
+        const { res, calls } = await send({ ...other, isDraining: () => true });
         assert.equal(res.status, 409, JSON.stringify(res.body));
         assert.equal(res.body.error, 'agent_operation_in_progress');
         assert.deepEqual(calls, []);
