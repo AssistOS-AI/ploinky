@@ -8,8 +8,8 @@ const bytes = fs.readFileSync(new URL('../../../cli/server/handlers/webtty.js', 
 
 test('current Live Sessions inventory preserves historical checks and explicitly adds five administrator routes', () => {
     assert.equal(routerInventoryHistorical.length, 128);
-    assert.equal(routerInventory.length, 134);
-    const liveSessions = routerInventory.slice(0, -1);
+    assert.equal(routerInventory.length, 136);
+    const liveSessions = routerInventory.slice(0, -3);
     assert.equal(liveSessions.length, 133);
     assert.equal(assertLiveSessionsRouterInventory(liveSessions, routerInventoryHistorical, bytes), true);
     for (const id of ['webtty-live-sessions.get', 'webtty-attach-token.post', 'webtty-attachment.post',
@@ -32,7 +32,7 @@ test('current Live Sessions inventory preserves historical checks and explicitly
 });
 
 test('canary status admits only the local CLI administrator on the control host', () => {
-    const row = routerInventory.at(-1);
+    const row = routerInventory.at(-3);
     assert.equal(row.id, 'canary-status.get');
     assert.equal(row.method, 'GET');
     assert.equal(row.path, '/api/router/canary/status');
@@ -41,4 +41,18 @@ test('canary status admits only the local CLI administrator on the control host'
     assert.equal(file, 'cli/server/RoutingServer.js');
     const source = fs.readFileSync(new URL(`../../../${file}`, import.meta.url), 'utf8');
     assert.equal(source.split('\n')[Number(line) - 1].trim(), row.anchor);
+});
+
+test('Marketplace restart and reinstall are administrator rows pinned to the reviewed dispatch', () => {
+    const rows = routerInventory.slice(-2);
+    assert.deepEqual(rows.map(row => [row.id, row.method, row.path, row.body]), [
+        ['marketplace-restart_agent.post', 'POST', '/api/marketplace/agents', { action: 'restart_agent' }],
+        ['marketplace-reinstall_agent.post', 'POST', '/api/marketplace/agents', { action: 'reinstall_agent' }],
+    ]);
+    for (const row of rows) {
+        assert.deepEqual(row.expected, { anonymous: 'deny', selfRegistered: 'deny', user: 'deny', admin: 'allow' });
+        const [file, line] = row.source.split(':');
+        const source = fs.readFileSync(new URL(`../../../${file}`, import.meta.url), 'utf8');
+        assert.equal(source.split('\n')[Number(line) - 1].trim(), row.anchor);
+    }
 });

@@ -24,6 +24,7 @@ import { agentPortRelayDenial, normalizeAgentPortRelayPolicy } from '../server/a
 import { resolveAgentAuthPolicy } from '../utils/manifestAuth.js';
 import { deriveAgentPrincipalId } from '../utils/security/agentIdentity.js';
 import { compileHttpRoutePolicy } from '../server/policy/HttpRoutePolicyCompiler.js';
+import { TargetedLifecycleRefusal } from './targetedLifecycle.mjs';
 import { resolveManifestRuntimeProfile } from '../utils/runtime/profileService.js';
 import {
     capturePublicRouterHosts,
@@ -1601,7 +1602,7 @@ function collectCandidateSources(paths, {
     desired,
     agents,
     manifestBytes = {},
-} = {}) {
+} = {}, verifiedPredecessor = undefined) {
     const routingBytes = candidateSourceBytes(routing, paths.routingFile, 'routing.json');
     const policyBytes = candidateSourceBytes(policy, paths.policyFile, 'policy-state.json');
     const desiredBytes = candidateSourceBytes(desired, paths.desiredFile, 'edge desired state');
@@ -1631,13 +1632,6 @@ function collectCandidateSources(paths, {
         exactManifestBytes[routeKey] = bytes;
         manifests[routeKey] = parseJsonBytes(bytes, `manifest(${routeKey})`);
     }
-    const semantic = compileGeneration({
-        routing: parsedRouting,
-        policy: parsedPolicy,
-        desired: parsedDesired,
-        agents: parsedAgents,
-        manifests,
-    }, paths.root);
     const parts = [
         ['routing.json', routingBytes],
         ['policy-state.json', policyBytes],
@@ -1649,8 +1643,16 @@ function collectCandidateSources(paths, {
         ...Object.entries(exactManifestBytes).sort(([left], [right]) => left.localeCompare(right))
             .map(([routeKey, bytes]) => [`manifest:${routeKey}`, bytes]),
     ];
+    const generation = digestParts(parts);
+    const semantic = compileGeneration({
+        routing: parsedRouting,
+        policy: parsedPolicy,
+        desired: parsedDesired,
+        agents: parsedAgents,
+        manifests,
+    }, paths.root, { allowHistoricalThresholds: generation === verifiedPredecessor });
     return {
-        generation: digestParts(parts),
+        generation,
         parts,
         routing: parsedRouting,
         policy: parsedPolicy,
@@ -1673,6 +1675,14 @@ function collectCandidateSources(paths, {
             manifestBytes: exactManifestBytes,
         },
     };
+}
+
+// The mutable sources with every manifest taken from captured bytes instead of
+// the agent directories. A manifest synchronized after that capture is not read.
+function collectPinnedSources(paths, generationId, verifiedPredecessor = undefined) {
+    return collectCandidateSources(paths, {
+        manifestBytes: loadCapturedGeneration(paths, generationId).bytes.manifestBytes,
+    }, verifiedPredecessor);
 }
 
 function generationFile(paths, generation) {
@@ -2235,6 +2245,7 @@ function readPreparationLease(paths) {
             'selectorActivationId',
             'selectorDigest',
             'transactionId',
+            ...(Object.hasOwn(lease || {}, 'pinnedManifests') ? ['pinnedManifests'] : []),
         ].sort();
         if (before.dev !== after.dev || before.ino !== after.ino
             || !isPlainObject(lease)
@@ -2246,6 +2257,8 @@ function readPreparationLease(paths) {
             || !PREPARATION_LEASE_MODES.includes(String(lease.mode || ''))
             || (ACTIVE_BOUND_LEASE_MODES.has(lease.mode) && !/^sha256:[a-f0-9]{64}$/.test(String(lease.predecessorGeneration || '')))
             || (lease.mode === 'replacement' && String(lease.predecessorGeneration || '') !== '')
+            || (lease.pinnedManifests !== undefined
+                && (lease.pinnedManifests !== true || !ACTIVE_BOUND_LEASE_MODES.has(lease.mode)))
             || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(String(lease.selectorActivationId || ''))
             || !/^sha256:[a-f0-9]{64}$/.test(String(lease.selectorDigest || ''))
             || !Number.isSafeInteger(lease.pid) || lease.pid < 1
@@ -2284,7 +2297,10 @@ function normalizePreparationLease(value) {
     };
 }
 
-function createPreparationLease(paths, captured, reason, { mode = 'replacement', selector: suppliedSelector } = {}) {
+// `pinnedManifests` marks a targeted publication: its candidate carries the
+// manifests its holder loaded, and peers keep those of the active predecessor,
+// so its commit never reads the agent directories.
+function createPreparationLease(paths, captured, reason, { mode = 'replacement', selector: suppliedSelector, pinnedManifests = false } = {}) {
     if (readPreparationLease(paths)) {
         throw edgeError('another edge lifecycle preparation is already outstanding', 'EDGE_PREPARATION_BUSY');
     }
@@ -2312,6 +2328,7 @@ function createPreparationLease(paths, captured, reason, { mode = 'replacement',
         reason: String(reason || 'edge-generation-prepare-inactive'),
         pid: process.pid,
         createdAt: new Date().toISOString(),
+        ...(pinnedManifests ? { pinnedManifests: true } : {}),
     };
     installImmutableDurable(paths.preparationLeaseFile, Buffer.from(JSON.stringify(document, null, 2)), 0o600, {
         conflictMessage: 'another edge lifecycle preparation appeared concurrently',
@@ -3220,21 +3237,27 @@ export function prepareAdditiveEdgeRoutingGeneration(options = {}) {
         && active.selector.generation !== String(options.expectedActiveGeneration || '')) {
         throw edgeError('active predecessor changed before additive preparation', 'EDGE_GENERATION_RACE');
     }
-    const mutable = collectCapturedSources(paths, active.selector.generation);
+    const targeted = options.targetedPublication;
+    const mutable = targeted
+        ? collectPinnedSources(paths, active.selector.generation, active.selector.generation)
+        : collectCapturedSources(paths, active.selector.generation);
     if (mutable.generation !== active.selector.generation) {
         throw edgeError(
             'mutable edge sources no longer match the active predecessor',
             'EDGE_GENERATION_SOURCE_CHANGED',
         );
     }
-    const captured = collectCandidateSources(paths, options);
+    const captured = collectCandidateSources(paths, targeted
+        ? { ...options, manifestBytes: { ...mutable.bytes.manifestBytes, ...targeted.manifestBytes } }
+        : options);
+    if (targeted) assertTargetOnlyAuthority(active.generation, capturedGenerationSnapshot(captured, 'error'), targeted);
     persistCapturedGeneration(paths, captured, options);
     const generation = capturedGenerationSnapshot(captured, 'error');
     const preparationLease = createPreparationLease(
         paths,
         captured,
         options.reason || 'edge-generation-prepare-additive',
-        { mode: 'additive', selector: active.selector },
+        { mode: 'additive', selector: active.selector, pinnedManifests: Boolean(targeted) },
     );
     return {
         selector: active.selector,
@@ -3283,12 +3306,19 @@ export function assertAdditivePreparedRuntimeIdentity(preparationLease, options 
     return preparedRuntimeRegistryRecord(preparationLease, options, { requiredMode: 'additive' });
 }
 
+// The mutable sources as the holder of this lease reads them.
+function collectLeaseSources(paths, lease) {
+    return lease?.pinnedManifests
+        ? collectPinnedSources(paths, lease.preparedGeneration)
+        : collectCapturedSources(paths);
+}
+
 // The commit checks that run before any write: the sources must keep the
 // prepared lifecycle binding and live manifests, and supplied sources leave
 // the mutable sources at the active predecessor.
 function assertAdditiveCommitSources(paths, lease, options, fromMutableSources) {
     const prepared = loadCapturedGeneration(paths, lease.preparedGeneration);
-    const captured = fromMutableSources ? collectCapturedSources(paths) : collectCandidateSources(paths, {
+    const captured = fromMutableSources ? collectLeaseSources(paths, lease) : collectCandidateSources(paths, {
         routing: options.routing === undefined ? prepared.bytes.routingBytes : options.routing,
         policy: options.policy === undefined ? prepared.bytes.policyBytes : options.policy,
         desired: options.desired === undefined ? prepared.bytes.desiredBytes : options.desired,
@@ -3309,21 +3339,25 @@ function assertAdditiveCommitSources(paths, lease, options, fromMutableSources) 
             'EDGE_PREPARATION_SOURCE_CHANGED',
         );
     }
-    const liveManifestCandidate = collectCandidateSources(paths, {
-        routing: captured.routing,
-        policy: captured.policy,
-        desired: captured.desired,
-        agents: captured.agents,
-    });
-    if (stableStringify(sourceDigests(liveManifestCandidate).manifests)
-        !== stableStringify(sourceDigests(captured).manifests)) {
-        throw edgeError(
-            'captured manifest bytes changed before additive authorization commit',
-            'EDGE_PREPARATION_SOURCE_CHANGED',
-        );
+    if (!lease.pinnedManifests) {
+        const liveManifestCandidate = collectCandidateSources(paths, {
+            routing: captured.routing,
+            policy: captured.policy,
+            desired: captured.desired,
+            agents: captured.agents,
+        });
+        if (stableStringify(sourceDigests(liveManifestCandidate).manifests)
+            !== stableStringify(sourceDigests(captured).manifests)) {
+            throw edgeError(
+                'captured manifest bytes changed before additive authorization commit',
+                'EDGE_PREPARATION_SOURCE_CHANGED',
+            );
+        }
     }
     if (!fromMutableSources) {
-        const predecessorSources = collectCapturedSources(paths, lease.predecessorGeneration);
+        const predecessorSources = lease.pinnedManifests
+            ? collectPinnedSources(paths, lease.predecessorGeneration, lease.predecessorGeneration)
+            : collectCapturedSources(paths, lease.predecessorGeneration);
         if (predecessorSources.generation !== lease.predecessorGeneration) {
             throw edgeError(
                 'mutable edge sources changed while the additive predecessor remained active',
@@ -3339,7 +3373,11 @@ function assertAdditiveCommitSources(paths, lease, options, fromMutableSources) 
 // its commit; the lease denies every other apply meanwhile.
 function restoreWithdrawnPredecessorSources(paths, lease) {
     let current = null;
-    try { current = collectCapturedSources(paths).generation; } catch (_) {}
+    try {
+        current = (lease.pinnedManifests
+            ? collectPinnedSources(paths, lease.predecessorGeneration)
+            : collectCapturedSources(paths)).generation;
+    } catch (_) {}
     if (current !== lease.predecessorGeneration) {
         restoreMutableSourcesFromGeneration(paths, lease.predecessorGeneration);
     }
@@ -3404,7 +3442,7 @@ export function commitAdditiveEdgeRoutingGeneration(preparationLease, options = 
     try {
         persistCapturedGeneration(paths, captured, options);
         writeCapturedMutableSources(paths, captured);
-        const recaptured = collectCapturedSources(paths);
+        const recaptured = collectLeaseSources(paths, lease);
         if (recaptured.generation !== captured.generation) {
             throw edgeError('edge routing sources changed during additive commit', 'EDGE_GENERATION_RACE');
         }
@@ -3732,6 +3770,7 @@ function proveWithdrawalSubset(predecessor, candidate, withdrawals) {
 function publishActiveSuccessor(paths, captured, {
     predecessorSelector,
     publicationState,
+    recapture = () => collectCapturedSources(paths),
     options = {},
 }) {
     let selectorCommitted = false;
@@ -3750,7 +3789,7 @@ function publishActiveSuccessor(paths, captured, {
     try {
         persistCapturedGeneration(paths, captured, options);
         writeCapturedMutableSources(paths, captured);
-        const recaptured = collectCapturedSources(paths);
+        const recaptured = recapture();
         if (recaptured.generation !== captured.generation) {
             throw edgeError('edge routing sources changed during withdrawal commit', 'EDGE_GENERATION_RACE');
         }
@@ -3814,13 +3853,16 @@ function publishActiveSuccessor(paths, captured, {
  * exact active predecessor, whose mutable sources must still be current, and
  * no preparation lease may be outstanding. Nothing is written on refusal.
  * Returns the new active selector; an unchanged candidate returns the
- * predecessor with `unchanged: true`.
+ * predecessor with `unchanged: true`. With `pinManifests` (a targeted lifecycle
+ * operation) a manifest synchronized since the predecessor was captured does
+ * not refuse it: the withdrawal keeps the predecessor's captured manifests.
  */
 export function commitWithdrawalEdgeRoutingGeneration({
     withdraw,
     reason = 'edge-withdrawal',
     routing,
     agents,
+    pinManifests = false,
     ...options
 } = {}) {
     const paths = resolveEdgeGenerationPaths(options);
@@ -3835,7 +3877,9 @@ export function commitWithdrawalEdgeRoutingGeneration({
     }
     const withdrawals = normalizeWithdrawals(withdraw);
     const active = loadActiveEdgeRoutingGeneration(options);
-    const mutable = collectCapturedSources(paths);
+    const mutable = pinManifests
+        ? collectPinnedSources(paths, active.selector.generation)
+        : collectCapturedSources(paths);
     if (mutable.generation !== active.selector.generation) {
         throw edgeError(
             'mutable edge sources no longer match the active predecessor',
@@ -3863,6 +3907,7 @@ export function commitWithdrawalEdgeRoutingGeneration({
     return publishActiveSuccessor(paths, captured, {
         predecessorSelector: active.selector,
         publicationState: active.selector.publicationState,
+        ...(pinManifests ? { recapture: () => collectPinnedSources(paths, captured.generation) } : {}),
         options: { ...options, reason },
     });
 }
@@ -3876,6 +3921,166 @@ export function commitWithdrawalEdgeRoutingGeneration({
 export function edgeWithdrawalRefusalDisposition(error) {
     if (error?.code === 'EDGE_WITHDRAWAL_OPERATOR_DRAIN') return 'held';
     return ['EDGE_PREPARATION_BUSY', 'EDGE_GENERATION_BUSY'].includes(error?.code) ? 'defer' : 'global';
+}
+
+// The route keys one runtime owns, and the routes whose authentication other
+// agents inherit: the workspace static agent and each host's selected root.
+function ownedRouteKeys(generation, containerName) {
+    return Object.entries(generation.routing?.routes || {})
+        .filter(([, route]) => String(route?.container || '') === containerName)
+        .map(([routeKey]) => routeKey);
+}
+
+function inheritedAuthRouteKeys(generation) {
+    const keys = new Set();
+    const staticRoute = generation.routing?.static || {};
+    for (const [routeKey, route] of Object.entries(generation.routing?.routes || {})) {
+        if (routeKey === staticRoute.agent || (route?.agent && route.agent === staticRoute.agent)
+            || (route?.container && route.container === staticRoute.container)) keys.add(routeKey);
+    }
+    for (const host of Object.values(generation.compiled?.hosts || {})) {
+        keys.add(host.routeKey);
+        if (host.rootApplication?.routeKey) keys.add(host.rootApplication.routeKey);
+    }
+    return keys;
+}
+
+function inheritedAuthProjection(manifest) {
+    const { ploinky, guest, pwd, sso, routerAccess } = manifest || {};
+    return { ploinky, guest, pwd, sso, requiredCapability: routerAccess?.requiredCapability, capabilityDeniedRedirect: routerAccess?.capabilityDeniedRedirect };
+}
+
+// Which agent may call which other agent, as the Router decides it per request.
+function declaredDependencies(generation) {
+    const principals = [...new Set(Object.values(generation.routing?.routes || {})
+        .filter((route) => route && !route.disabled && route.repo && route.agent)
+        .map((route) => deriveAgentPrincipalId(route.repo, route.agent)))].sort();
+    return principals.flatMap((caller) => principals
+        .filter((target) => agentDeclaresDependency(generation, caller, target))
+        .map((target) => [caller, target]));
+}
+
+// Everything a generation grants outside one runtime's own routes, by name.
+function authorityOutside(generation, owned, inherited) {
+    const compiled = generation.compiled;
+    const foreign = (entry) => !owned.has(String(entry?.routeKey || ''));
+    const withoutOwned = (map) => Object.fromEntries(Object.entries(map || {}).filter(([routeKey]) => !owned.has(routeKey)));
+    const hosts = Object.keys(compiled.hosts || {}).sort();
+    return {
+        'host selection': compiled.hosts,
+        'host surfaces': compiled.surfaces,
+        publication: compiled.publication,
+        'hardware availability': withoutOwned(compiled.hardwareAvailability),
+        'agent dependencies': compiled.agentMcpRoutes,
+        'dependency routes': Object.fromEntries(hosts.map((host) => [host, (compiled.dependencyHttpRoutes?.[host] || []).filter(foreign)])),
+        'HTTP routes': (compiled.policy?.entries || []).filter(foreign),
+        'route defaults': withoutOwned(compiled.policy?.routeDefaults),
+        // A public-protocol namespace id counts the entries of every route before it, so an unrelated entry renumbers it.
+        'route policy': (compiled.policy?.namespaces || []).filter(foreign)
+            .map((namespace) => (namespace.kind === 'agent-port' ? { ...namespace, id: '' } : namespace)),
+        'workspace log access': (compiled.security?.workspaceLogConsumers || []).filter(foreign),
+        'TURN credentials': (compiled.security?.turnCredentialConsumers || []).filter(foreign),
+        'host networking': [(compiled.security?.hostNetworkCapabilities || []).filter(foreign),
+            (compiled.security?.hostNetworkCapabilities || []).some((entry) => !foreign(entry))],
+        'agent execution access': agentExecConsumersOf(generation).filter(foreign),
+        'host services': hosts.map((host) => {
+            const services = edgeHostServiceRoutes(generation, host);
+            return [services.agentMcpRoutes.filter((routeKey) => !owned.has(routeKey)), services.dependencyHttpRoutes.filter(foreign)];
+        }),
+        'WebChat targets': hosts.map((host) => edgeWebchatTargets(generation, host)),
+        'declared agent dependencies': declaredDependencies(generation),
+        'terminal providers': [...owned].sort().map((routeKey) => generation.manifests?.[routeKey]?.webtty ?? null),
+        'sign-in that other agents inherit': [...inherited].sort().map((routeKey) => [routeKey, inheritedAuthProjection(generation.manifests?.[routeKey])]),
+    };
+}
+
+function targetedRefusal(message, cause) {
+    return new TargetedLifecycleRefusal('edge_targeted_publication_refused', message, { cause });
+}
+
+// A targeted publication may change only what its own runtime's routes grant.
+function assertTargetOnlyAuthority(predecessor, candidate, { routeKeys }) {
+    const owned = new Set(routeKeys);
+    // A staged candidate runs under its own container name, so which routes other agents inherit from is the predecessor's.
+    const inherited = inheritedAuthRouteKeys(predecessor);
+    const before = authorityOutside(predecessor, owned, inherited);
+    const after = authorityOutside(candidate, owned, inherited);
+    const changed = Object.keys(before).filter((label) => stableStringify(before[label]) !== stableStringify(after[label]));
+    if (changed.length) {
+        throw targetedRefusal(`The updated manifest also changes the routing of other agents (${changed.join(', ')}), so it was not applied here. `
+            + 'Run ploinky restart for this agent on the host to apply it to the whole workspace.');
+    }
+}
+
+/** The publication names the manifest this operation loaded; refuse any other. */
+export function assertTargetedManifest(publication, manifest) {
+    for (const bytes of Object.values(publication.manifestBytes)) {
+        let parsed = null;
+        try { parsed = JSON.parse(bytes.toString('utf8')); } catch (_) {}
+        if (stableStringify(parsed) !== stableStringify(manifest)) {
+            throw targetedRefusal('The manifest of this agent changed while the action was starting. Retry.');
+        }
+    }
+    return publication;
+}
+
+/**
+ * Decide whether one runtime can be restarted or reinstalled without any
+ * workspace-wide routing change, before it is drained or removed. Nothing is
+ * written. The runtime must own exactly its one route: that is what the action
+ * withdraws, reopens and publishes. The returned publication names the exact
+ * manifest bytes the runtime starts with: its transactions publish those for
+ * its own route, keep the active predecessor's captured manifests for every
+ * other route, and never read a manifest another agent has pending on disk.
+ * `requireCurrentManifests` also refuses any such pending manifest, for a
+ * runtime whose automatic recovery would read it.
+ */
+export function captureTargetedPublication({ containerName, agentPath, manifest, requireCurrentManifests = false, ...options } = {}) {
+    const exactContainerName = String(containerName || '').trim();
+    let active;
+    try {
+        active = loadActiveEdgeRoutingGeneration(options);
+    } catch (error) {
+        if (error?.code !== 'EDGE_GENERATION_INACTIVE') throw error;
+        throw targetedRefusal('Workspace routing is not active, so one agent cannot be changed alone. Run ploinky restart on the host.', error);
+    }
+    const { paths } = active;
+    if (readPreparationLease(paths)) {
+        throw edgeError('another edge lifecycle preparation is outstanding; retry when it finishes', 'EDGE_PREPARATION_BUSY');
+    }
+    const activeId = active.selector.generation;
+    const mutable = collectPinnedSources(paths, activeId, activeId);
+    if (mutable.generation !== activeId) {
+        throw targetedRefusal('Workspace routing has other changes that are not published yet, so one agent cannot be changed alone. Run ploinky restart for this agent on the host.');
+    }
+    const routeKeys = ownedRouteKeys(active.generation, exactContainerName);
+    const route = routeKeys.length === 1 ? active.generation.routing.routes[routeKeys[0]] : null;
+    const record = active.generation.agents?.[exactContainerName];
+    if (!route || record?.type !== 'agent' || routeKeys[0] !== String(record.alias || record.agentName || '')
+        || route.repo !== record.repoName || route.agent !== record.agentName) {
+        throw targetedRefusal('This agent does not have exactly its own published route. Run ploinky restart for this agent on the host.');
+    }
+    if (Object.hasOwn(route, 'canary')) {
+        throw targetedRefusal('A canary of this agent is running, so it cannot be changed alone here.');
+    }
+    const hostPath = String(route.hostPath || '').trim();
+    if (!hostPath || path.resolve(hostPath) !== path.resolve(String(agentPath || ''))) {
+        throw targetedRefusal('The source of this agent moved since it was enabled. Run ploinky restart for this agent on the host.');
+    }
+    const manifestBytes = { [routeKeys[0]]: readExact(path.join(hostPath, 'manifest.json'), { label: `manifest(${routeKeys[0]})` }) };
+    const publication = Object.freeze({ containerName: exactContainerName, routeKeys: Object.freeze(routeKeys), manifestBytes: Object.freeze(manifestBytes) });
+    assertTargetedManifest(publication, manifest);
+    if (requireCurrentManifests && collectCapturedSources(paths, activeId).generation !== activeId) {
+        throw targetedRefusal('Agent manifests changed since they were published, and this agent runs in a native sandbox. Run ploinky restart for this agent on the host.');
+    }
+    let candidate;
+    try {
+        candidate = collectCandidateSources(paths, { manifestBytes: { ...mutable.bytes.manifestBytes, ...manifestBytes } }, activeId);
+    } catch (error) {
+        throw targetedRefusal(`The updated manifest cannot be published: ${String(error?.message || error).slice(0, 300)}`, error);
+    }
+    assertTargetOnlyAuthority(active.generation, capturedGenerationSnapshot(candidate, active.selector.publicationState), publication);
+    return publication;
 }
 
 const REPLACEMENT_IDENTITY_FIELDS = Object.freeze(['instanceId', 'enableGeneration']);
@@ -3892,6 +4097,7 @@ export function prepareWithdrawnReplacementEdgeRoutingGeneration({
     containerName,
     agents: suppliedAgents,
     reason,
+    targetedPublication = null,
     ...options
 } = {}) {
     const paths = resolveEdgeGenerationPaths(options);
@@ -3904,7 +4110,9 @@ export function prepareWithdrawnReplacementEdgeRoutingGeneration({
     assertPreparationLeaseForApply(paths, undefined, { preparing: true });
     const exactContainerName = String(containerName || '').trim();
     const active = loadActiveEdgeRoutingGeneration(options);
-    const mutable = collectCapturedSources(paths);
+    const mutable = targetedPublication
+        ? collectPinnedSources(paths, active.selector.generation)
+        : collectCapturedSources(paths);
     if (mutable.generation !== active.selector.generation) {
         throw edgeError(
             'mutable edge sources no longer match the active predecessor',
@@ -3952,7 +4160,7 @@ export function prepareWithdrawnReplacementEdgeRoutingGeneration({
         agents,
         policy: mutable.bytes.policyBytes,
         desired: mutable.bytes.desiredBytes,
-        manifestBytes: predecessorDocument.bytes.manifestBytes,
+        manifestBytes: { ...predecessorDocument.bytes.manifestBytes, ...targetedPublication?.manifestBytes },
     });
     // Reopening grants nothing beyond the predecessor except the rotated
     // identity: compiled authority is identical once that identity is mapped
@@ -3966,7 +4174,11 @@ export function prepareWithdrawnReplacementEdgeRoutingGeneration({
             ? { ...field, instanceId: String(previous.instanceId || ''), enableGeneration: String(previous.enableGeneration || '') }
             : field
     ));
-    if (stableStringify(restoreIdentity(captured.compiled)) !== stableStringify(active.generation.compiled)) {
+    if (targetedPublication) {
+        // A changed manifest of this runtime is published with it, and only its
+        // own authority may differ.
+        assertTargetOnlyAuthority(active.generation, capturedGenerationSnapshot(captured, 'error'), targetedPublication);
+    } else if (stableStringify(restoreIdentity(captured.compiled)) !== stableStringify(active.generation.compiled)) {
         throw edgeError(
             `withdrawn replacement of '${exactContainerName}' changes compiled authority`,
             'EDGE_WITHDRAWAL_NOT_SUBSET',
@@ -3978,7 +4190,7 @@ export function prepareWithdrawnReplacementEdgeRoutingGeneration({
         paths,
         captured,
         reason || `edge-generation-prepare-withdrawn:${exactContainerName}`,
-        { mode: 'withdrawn', selector: active.selector },
+        { mode: 'withdrawn', selector: active.selector, pinnedManifests: Boolean(targetedPublication) },
     );
     return { selector: active.selector, generation, paths, preparationLease };
 }
@@ -4164,7 +4376,12 @@ function loadVerifiedActiveGeneration(paths, selector) {
 export function loadActiveEdgeRoutingGeneration(options = {}) {
     const paths = resolveEdgeGenerationPaths(options);
     const selector = readSelector(paths);
-    if (!selector || selector.state !== 'active' || !selector.generation || !selector.activationId
+    if (!selector) {
+        const error = edgeError('edge routing generation is inactive', 'EDGE_GENERATION_INACTIVE');
+        error.selectorUnverified = true;
+        throw error;
+    }
+    if (selector.state !== 'active' || !selector.generation || !selector.activationId
         || !TOPOLOGY_STATES.has(selector.publicationState)) {
         throw edgeError('edge routing generation is inactive', 'EDGE_GENERATION_INACTIVE');
     }
@@ -4249,7 +4466,7 @@ export function captureEdgeRoutingCandidateGeneration(options = {}) {
             'EDGE_GENERATION_CAPABILITY_REQUIRED',
         );
     }
-    return collectCapturedSources(paths).generation;
+    return collectLeaseSources(paths, readPreparationLease(paths)).generation;
 }
 
 // The store paths a mutation is about to write must be exactly those of the
@@ -4337,21 +4554,25 @@ export function captureEdgeRoutingLease(options = {}) {
         })
         : null;
     const effective = resolveLeaseEffective(active.generation, options);
-    const isCurrent = () => {
+    const observeCurrent = () => {
         try {
             const current = loadActiveEdgeRoutingGeneration(options);
-            return current.selector.generation === generationId
-                && current.selector.activationId === activationId
+            if (current.selector.generation !== generationId) {
+                return { id: current.selector.generation, activationId: current.selector.activationId };
+            }
+            return current.selector.activationId === activationId
                 && resolveLeaseEffective(active.generation, options).revision === effective.revision;
         } catch (_) {
             return false;
         }
     };
+    const isCurrent = () => observeCurrent() === true;
     return Object.freeze({
         id: generationId,
         activationId,
         snapshot: active.generation,
         effective,
+        observeCurrent,
         ...(owner ? { owner } : {}),
         commit: isCurrent,
         isCurrent,
@@ -4503,7 +4724,7 @@ function preparedRouterAttestationSnapshot(paths, preparationLease, expectedOwne
             'EDGE_PREPARATION_SOURCE_CHANGED',
         );
     }
-    if (prepared) {
+    if (prepared && !current.pinnedManifests) {
         const liveManifests = collectCandidateSources(paths, {
             routing: prepared.bytes.routingBytes,
             policy: prepared.bytes.policyBytes,

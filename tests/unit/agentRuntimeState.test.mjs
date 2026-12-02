@@ -304,6 +304,12 @@ test('Marketplace reports an enabled bwrap agent as running from generic runtime
         pid: 5150,
         containerName: 'bwrapKey',
         manifestPath: '/repo/codexAgent/manifest.json',
+        instances: [{
+            alias: '', containerName: 'bwrapKey', runMode: 'global', runtime: 'bwrap', status: 'running', running: true,
+            restart: { available: true }, reinstall: { available: true },
+        }],
+        restart: { available: true },
+        reinstall: { available: true },
     });
     assert.equal(marketplace.enabledAgents[0].runtime, 'bwrap');
 });

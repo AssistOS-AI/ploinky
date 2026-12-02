@@ -87,13 +87,13 @@ const refused = (result, resource, action) => {
     assert.deepEqual(result.res.body, { ok: false, error: 'disabled_in_production', resource, ...(action !== undefined ? { action } : {}) });
 };
 
-test('the table lists exactly the four resources, with repository operations disabled and agent enable/disable allowed', () => {
+test('the table lists exactly the four resources, with repository operations, restart and reinstall disabled and agent enable/disable allowed', () => {
     assert.deepEqual(Object.keys(table.MARKETPLACE_MUTATIONS), ['repos', 'agents', 'cache', 'hardware-limits']);
     assert.equal(Object.isFrozen(table.MARKETPLACE_MUTATIONS), true);
     assert.equal(Object.isFrozen(table.MARKETPLACE_MUTATIONS.repos), true);
     assert.equal(Object.isFrozen(table.MARKETPLACE_MUTATIONS.agents), true);
     assert.deepEqual(table.marketplaceActions('repos'), ['install', 'remove', 'install_repo', 'uninstall_repo']);
-    assert.deepEqual(table.marketplaceActions('agents'), ['enable_agent', 'disable_agent']);
+    assert.deepEqual(table.marketplaceActions('agents'), ['enable_agent', 'disable_agent', 'restart_agent', 'reinstall_agent']);
     assert.deepEqual(table.marketplaceActions('cache'), []);
     for (const resource of ['repos', 'agents', 'cache', 'hardware-limits']) assert.equal(table.isProdAllowedResource(resource), true, resource);
     for (const resource of ['restart', 'list-repos', '', 'constructor', '__proto__', 'toString', undefined, null]) {
@@ -119,7 +119,7 @@ test('the handler action lists are the table keys, with and without PROD', async
             const result = await send({ resource, body: { action }, prod: false });
             assert.notEqual(result.res.body?.error, 'unknown_action', `${resource}/${action}`);
         }
-        for (const action of ['restart_agent', 'reinstall_agent', 'not_an_action']) {
+        for (const action of [...(resource === 'repos' ? ['restart_agent', 'reinstall_agent'] : []), 'not_an_action']) {
             const result = await send({ resource, body: { action }, prod: false });
             assert.equal(result.res.status, 400, `${resource}/${action}`);
             assert.equal(result.res.body.error, 'unknown_action');
@@ -187,7 +187,7 @@ test('under PROD enable_agent and disable_agent behave as today', async () => {
     const disable = await send({ resource: 'agents', body: { action: 'disable_agent', agentRef: 'repo/worker' }, prod: true });
     assert.equal(disable.res.status, 200, JSON.stringify(disable.res.body));
     assert.deepEqual(calls.enable, ['repo/worker']);
-    assert.deepEqual(calls.disable, ['repo/worker']);
+    assert.deepEqual(calls.disable, [{ agentRef: 'repo/worker', identity: null }]);
     // The response is the same shape as without PROD.
     const off = await send({ resource: 'agents', body: { action: 'enable_agent', agentRef: 'repo/worker', mode: 'global' }, prod: false });
     assert.equal(off.res.status, 200);

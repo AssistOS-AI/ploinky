@@ -15,6 +15,7 @@ import {
   withEdgeGenerationApplyLock,
 } from '../sandbox/edgeGeneration.js';
 import { retireRuntimeCandidate } from '../sandbox/runtimeCandidateStore.js';
+import { TargetedLifecycleRefusal, findTargetedRefusal, withdrawnTargetFailure } from '../sandbox/targetedLifecycle.mjs';
 import {
   mergeRoutingConfig,
   mergeRuntimeRoute,
@@ -100,6 +101,12 @@ const REOPEN_RETRY_CODES = new Set([
   'EDGE_GENERATION_SOURCE_CHANGED',
 ]);
 const TERMINAL_TRANSITION_CODES = new Set(['TARGETED_RESTART_OWNERSHIP_LOST', 'TARGETED_RESTART_SUPERSEDED']);
+
+function targetedWithdrawalRefusal(error) {
+  return findTargetedRefusal(error) || new TargetedLifecycleRefusal('edge_targeted_publication_refused',
+    'This agent cannot be drained without a routing change of the whole workspace, so nothing was changed. Run ploinky restart for this agent on the host.',
+    { cause: error });
+}
 
 function assertExactRouteOwner(route, {
   containerName,
@@ -211,7 +218,7 @@ function assertAcceptedFailedDrain({ acceptedFailedDrain, record, currentRecord,
 // Withdraw the route from the active generation by an operator drain (W8,
 // D3): the selector stays active and every other route stays served. Returns
 // the route as it was before the drain.
-function withdrawTargetedRoute({ containerName, routeKey, repoName, shortAgentName, identity, record, acceptedFailedDrain, agentPath }, {
+function withdrawTargetedRoute({ containerName, routeKey, repoName, shortAgentName, identity, record, acceptedFailedDrain, agentPath, targetedPublication }, {
   loadActive = loadActiveEdgeRoutingGeneration,
   loadAgents = workspaceSvc.loadAgents,
   withApplyLock = withEdgeGenerationApplyLock,
@@ -242,6 +249,7 @@ function withdrawTargetedRoute({ containerName, routeKey, repoName, shortAgentNa
       withdraw: [{ containerName, mode: 'drain' }],
       reason: `manual-targeted-restart-drain:${containerName}`,
       applyLockCapability,
+      ...(targetedPublication ? { pinManifests: true } : {}),
     });
     return predecessorRoute;
   });
@@ -275,6 +283,7 @@ function reopenTargetedRoute(transition, buildRoute, result, {
       agents,
       reason: `manual-targeted-restart-ready:${transition.containerName}`,
       applyLockCapability,
+      ...(transition.targetedPublication ? { targetedPublication: transition.targetedPublication } : {}),
     });
     routing.routes[transition.routeKey] = buildRoute();
     try {
@@ -330,6 +339,8 @@ export async function refreshRouteAgentPath({
  * Withdraw one agent's external selectors while retaining its exact runtime
  * identity and policy in the active generation. The predecessor can therefore
  * finish authenticated drain work, but the Router admits no new traffic to it.
+ * With a `targetedPublication` the withdrawal never falls back to a routing
+ * change of the whole workspace: it is refused with the route still served.
  */
 export async function prepareTargetedAgentRestart({
   containerName: containerNameInput,
@@ -340,6 +351,7 @@ export async function prepareTargetedAgentRestart({
   networkLifecycleCapability,
   acceptedFailedDrain: acceptedFailedDrainInput = null,
   agentPath: agentPathInput = '',
+  targetedPublication = null,
 } = {}, {
   mergeRouting = mergeRoutingConfig,
   loadActive = loadActiveEdgeRoutingGeneration,
@@ -364,15 +376,17 @@ export async function prepareTargetedAgentRestart({
   let predecessorRoute = null;
 
   try {
-    predecessorRoute = await withdrawRoute({ containerName, routeKey, repoName, shortAgentName, identity, record, acceptedFailedDrain, agentPath });
+    predecessorRoute = await withdrawRoute({ containerName, routeKey, repoName, shortAgentName, identity, record, acceptedFailedDrain, agentPath, targetedPublication });
   } catch (error) {
     // An invalid acceptance must never fall through to another mutation path.
     if (error?.code === 'TARGETED_DRAIN_INVALID') throw error;
     // Contention is the caller's to retry; a withdrawal that cannot be proven
     // takes the inactive drain below (D7).
     if (edgeWithdrawalRefusalDisposition(error) === 'defer') throw error;
+    if (targetedPublication) throw targetedWithdrawalRefusal(error);
     predecessorRoute = null;
   }
+  if (!predecessorRoute && targetedPublication) throw targetedWithdrawalRefusal();
 
   if (!predecessorRoute) await mergeRouting((routing) => {
     const currentRecord = loadAgents()?.[containerName];
@@ -413,6 +427,7 @@ export async function prepareTargetedAgentRestart({
       predecessorRecord: structuredClone(record),
       predecessorRoute,
       transactionToken,
+      ...(targetedPublication ? { targetedPublication } : {}),
       // Diagnostic only: unrelated commits may select newer generations.
       selector: Object.freeze({
         state: active.selector?.state,
@@ -531,6 +546,7 @@ export async function commitTargetedAgentRestart({
       await sleep(REOPEN_RETRY_DELAYS_MS[attempt]);
     }
     if (edgeWithdrawalRefusalDisposition(lastError) === 'defer') throw lastError;
+    if (transition.targetedPublication) throw withdrawnTargetFailure(lastError, transition.containerName);
     return mergeRoutingDependency(mutator, options);
   };
 

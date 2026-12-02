@@ -35,10 +35,40 @@ export function deserializeWorkerError(payload, depth = 0) {
     if (depth < 4 && payload?.cause && typeof payload.cause === 'object') {
         error.cause = deserializeWorkerError(payload.cause, depth + 1);
     }
+    if (depth === 0 && payload?.marketplaceRefusal === true) error.marketplaceRefusal = true;
+    if (depth === 0 && payload?.lifecycleCause && typeof payload.lifecycleCause === 'object') {
+        const { step, errorClass, code, message } = payload.lifecycleCause;
+        error.lifecycleCause = Object.freeze({
+            step: String(step || 'apply').slice(0, 32), errorClass: String(errorClass || 'Error').slice(0, 64),
+            code: code ? String(code).slice(0, 64) : null, message: String(message || '').slice(0, 400),
+        });
+    }
     return error;
 }
 
-export function runMarketplaceEnableWorker({ agentRef, mode, alias, profile, ifMissing }, {
+export function runMarketplaceEnableWorker({ agentRef, mode, alias, profile, ifMissing }, options = {}) {
+    const operationId = randomUUID();
+    return runLifecycleWorker({
+        action: 'enable', operationId, agentRef: String(agentRef || ''), mode: String(mode || ''),
+        alias: String(alias || ''), profile: String(profile || ''), ifMissing: ifMissing === true,
+    }, `marketplace-enable:${operationId}`, options);
+}
+
+// Restart or reinstall one enabled instance, in the same kind of worker.
+export function runMarketplaceRestartWorker({ agentRef, alias }, options = {}) {
+    const operationId = randomUUID();
+    return runLifecycleWorker({ action: 'restart', operationId, agentRef: String(agentRef || ''), alias: String(alias || '') },
+        `marketplace-restart:${operationId}`, options);
+}
+
+export function runMarketplaceReinstallWorker({ agentRef, alias }, options = {}) {
+    const operationId = randomUUID();
+    return runLifecycleWorker({ action: 'reinstall', operationId, agentRef: String(agentRef || ''), alias: String(alias || '') },
+        `marketplace-reinstall:${operationId}`, options);
+}
+
+// `operation` is the lease name the thread takes: its retention needs the same name.
+function runLifecycleWorker(data, operation, {
     WorkerClass = Worker,
     workerUrl = MARKETPLACE_ENABLE_WORKER_URL,
     timeoutMs = MARKETPLACE_ENABLE_TIMEOUT_MS,
@@ -52,8 +82,6 @@ export function runMarketplaceEnableWorker({ agentRef, mode, alias, profile, ifM
         let settled = false;
         let leaseToken = null;
         let abnormalEnd = false;
-        const operationId = randomUUID();
-        const operation = `marketplace-enable:${operationId}`;
         const retainWorkerLease = () => {
             try { retainLease({ token: leaseToken, operation }, 'Marketplace worker ended without descendant quiescence'); } catch (_) {}
         };
@@ -65,14 +93,7 @@ export function runMarketplaceEnableWorker({ agentRef, mode, alias, profile, ifM
             return error;
         };
         const worker = new WorkerClass(workerUrl, {
-            workerData: {
-                agentRef: String(agentRef || ''),
-                mode: String(mode || ''),
-                alias: String(alias || ''),
-                profile: String(profile || ''),
-                ifMissing: ifMissing === true,
-                operationId,
-            },
+            workerData: data,
             stdout: true,
             stderr: true,
         });

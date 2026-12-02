@@ -217,7 +217,7 @@ test('POST enable and disable return a marketplace whose agents array has the GE
             await request.done;
             assert.equal(request.res.status, 200, JSON.stringify(request.res.body));
             assert.equal(request.res.body.action, action);
-            assert.deepEqual(calls, action === 'disable_agent' ? ['repo/worker'] : []);
+            assert.deepEqual(calls, action === 'disable_agent' ? [{ agentRef: 'repo/worker', identity: null }] : []);
             assert.ok(Array.isArray(request.res.body.marketplace.agents), 'marketplace.agents must be an array');
             assert.deepEqual(request.res.body.marketplace, getRequest.res.body.marketplace);
         });
@@ -337,7 +337,7 @@ test('a background dependency failure shows in the agent listing until the agent
         method: 'POST',
         body: { action: 'disable_agent', agentRef: 'repo/worker' },
         agentListOptions: { summaries, liveContainers: [runningWorker] },
-        disableAgentAction: async () => ({ status: 'removed' }),
+        disableAgentAction: async () => ({ status: 'removed', remainingInstances: 0 }),
     });
     await disable.res.ended;
     await disable.done;

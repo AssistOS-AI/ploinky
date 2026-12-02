@@ -669,7 +669,7 @@ function surfaceForPath(
     return null;
 }
 
-function isReservedRouterSurface(pathname) {
+export function isReservedRouterSurface(pathname) {
     return isRouteMount(pathname, '/health')
         || isRouteMount(pathname, '/metrics')
         || isRouteMount(pathname, '/agent-card')
@@ -859,7 +859,8 @@ export function resolveEdgeRoutePlan({
             })
             : observedActiveLease(captureEdgeRoutingLease());
     } catch (error) {
-        return deny(503, error?.code || 'EDGE_GENERATION_INACTIVE');
+        return deny(503, error?.code || 'EDGE_GENERATION_INACTIVE',
+            error?.selectorUnverified === true ? { selectorUnverified: true } : {});
     }
     if (!authorityObservationGeneration) activeSnapshotObserver?.(lease.snapshot);
     return planForCapturedLease({ req, parsedUrl, listener, transport, lease });

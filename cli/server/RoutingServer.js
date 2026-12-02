@@ -99,6 +99,7 @@ import { setupProcessLifecycle } from './utils/processLifecycle.js';
 import { policy } from './policy/index.js';
 import { createManifestRouteProvider } from './policy/HttpRouteProviders.js';
 import { hasInternalAgentSegment } from './internalAgentPath.js';
+import { serveOrdinaryRead } from './ordinaryReadRecovery.mjs';
 import {
     USER_IDENTITY_KEY_PATH,
     handleUserIdentityKeyRoute,
@@ -456,7 +457,11 @@ async function processRequest(req, res) {
         routePlan,
         controlMiss,
     });
+    const serveRead = () => serveOrdinaryRead({
+        req, res, listener, requestedUrl, initial: routePlan, dispatch: dispatchPlannedRequest, deny: sendJsonResponse,
+    });
     if (!routePlan.ok && !controlMiss) {
+        if (routePlan.selectorUnverified && await serveRead()) return;
         const proofHeaders = routePlan.code === 'HOST_SELECTOR_INACTIVE' && routePlan.lease?.id
             ? { 'X-Ploinky-Edge-Generation': routePlan.lease.id }
             : {};
@@ -500,6 +505,11 @@ async function processRequest(req, res) {
         res.end();
         return;
     }
+    if (['agent-root', 'agent-port'].includes(routePlan.kind) && await serveRead()) return;
+    return dispatchPlannedRequest(req, res, requestedUrl, routePlan);
+}
+
+async function dispatchPlannedRequest(req, res, requestedUrl, routePlan, readGuard) {
     const parsedUrl = routePlan.ok && routePlan.parsedUrl ? routePlan.parsedUrl : requestedUrl;
     const pathname = routePlan.ok && routePlan.canonicalPath ? routePlan.canonicalPath : requestedUrl.pathname || '/';
     const routedAggregateAgentCard = pathname === '/agent-card' || pathname === '/agent-card/';
@@ -661,6 +671,7 @@ async function processRequest(req, res) {
         // token. Skip browser/session auth for this path-exact bypass only.
     } else if (httpRouteAccess) {
         // One authorization path for transparent agent routes and agent-port relays.
+        readGuard?.beforeAuthorization();
         const accessResult = await ensureHttpRouteAccess(req, res, parsedUrl, httpRouteAccess, { routePlan });
         if (!accessResult.ok) return;
         if (routePlan.route?.canary && httpRouteAccess.access === 'public') req.canaryPublicUserId = readPublicCanaryUserId(req);
@@ -826,6 +837,7 @@ async function processRequest(req, res) {
         const taskId = isDelegatedAgentTaskStatusRoute ? parsedUrl.searchParams.get('taskId') : undefined;
         return dispatchAgentRootHttp({
             req, res, plan: routePlan, taskId,
+            beforeOpen: readGuard?.beforeOpen,
             access: isDelegatedAgentTaskStatusRoute ? 'authenticated' : httpRouteAccess?.access,
             headersForSelection: selection => {
                 const headers = { ...buildIdentityHeaders(req), ...buildTrustedForwardingHeaders(routePlan) };

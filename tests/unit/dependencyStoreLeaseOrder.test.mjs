@@ -79,7 +79,7 @@ test('dependency store lease order: a nested lifecycle call reuses the held leas
 });
 
 test('dependency store lease order: restart, enable and reinstall take the workspace lease before any maintenance lock', () => {
-    const cli = fs.readFileSync(path.join(ROOT, 'cli/commands/cli.js'), 'utf8');
+    const cli = fs.readFileSync(path.join(ROOT, 'cli/commands/agentRestart.js'), 'utf8');
     assert.match(cli, /function withRestartLocks\(containerName, lockOptions, fn\) \{\s*return withHeldOrAcquiredWorkspaceMutationLease\([\s\S]*?\(\) => withMaintenanceLock\(containerName, lockOptions, fn\)/);
     // Two dispatch paths take the restart locks; the exact-instance restart of a container runtime takes the held-or-acquired workspace
     // lease around the hardware reconcile, which takes the maintenance lock only inside it.
@@ -91,5 +91,7 @@ test('dependency store lease order: restart, enable and reinstall take the works
     assert.match(enable, /^export async function enableAgent\([^)]*\) \{\s*(?:\/\/[^\n]*\n\s*)*return withHeldOrAcquiredWorkspaceMutationLease\(\{ operation: 'agent-enable' \}/);
     const workspace = fs.readFileSync(path.join(ROOT, 'cli/commands/workspaceUtil.js'), 'utf8');
     const reinstall = workspace.slice(workspace.indexOf('async function reinstallAgent('));
-    assert.ok(reinstall.indexOf("withWorkspaceMutationLease({ operation: 'reinstall' }") < reinstall.indexOf('withMaintenanceLock(containerName'));
+    const reinstallLease = reinstall.indexOf("withHeldOrAcquiredWorkspaceMutationLease({ operation: 'reinstall' }");
+    assert.ok(reinstallLease >= 0, 'reinstall reuses the lease its caller holds or acquires one');
+    assert.ok(reinstallLease < reinstall.indexOf('withMaintenanceLock(containerName'));
 });

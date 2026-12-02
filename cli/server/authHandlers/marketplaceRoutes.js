@@ -15,7 +15,7 @@ import * as agentsSvc from '../../utils/agents.js';
 import * as workspaceSvc from '../../utils/workspace.js';
 import { collectAgentRuntimeStates } from '../../sandbox/agentRuntimeState.js';
 import { collectLiveAgentContainersAsync } from '../../sandbox/docker/containerRegistry.js';
-import { debugLog } from '../../utils/utils.js';
+import { debugLog, findAgent } from '../../utils/utils.js';
 import { readAgentRegistrySnapshot } from '../../utils/agentRegistrySnapshot.js';
 import {
     createNoWaitRunBinding,
@@ -34,6 +34,16 @@ import { projectMarketplaceAgent, projectMarketplaceRepository, projectRepositor
 import { canonicalControlOrigin, verifyAdminMutationRequest } from '../adminControlSecurity.js';
 import { canonicalBrowserMutationOrigin, verifyBrowserMutationRequest } from '../browserMutationSecurity.js';
 import { createMarketplaceActivationOperations, isMarketplaceOperationId } from './marketplaceActivationOperations.mjs';
+import {
+    MARKETPLACE_LIFECYCLE_ACTIONS,
+    admitLifecycleTarget,
+    createMarketplaceLifecycleFlights,
+    isMarketplaceLifecycleAction,
+    lifecycleCatalogFields,
+    lifecycleRefusal,
+    normalizeLifecycleAlias,
+} from './marketplaceAgentLifecycle.mjs';
+import { formatApplyCause } from '../../sandbox/hardwareLimits/applyCause.mjs';
 import { resolveAuthContextForRouteKey } from './authContext.js';
 import {
     AUTHENTICATION_UNAVAILABLE_MESSAGE,
@@ -44,7 +54,12 @@ import { computeRchHttp, sha256RawBodyHash } from '../../../Agent/lib/requestHas
 import { verifyAgentAssertion } from '../mcp-proxy/invocationMinter.js';
 import { createTokenReplayCache } from '../security/tokens/JwsCodec.js';
 import { replayRefusalStatus } from '../../../Agent/lib/replayCache.mjs';
-import { MARKETPLACE_ENABLE_RECOVERY_INSTRUCTION, runMarketplaceEnableWorker } from '../marketplaceEnableWorker.js';
+import {
+    MARKETPLACE_ENABLE_RECOVERY_INSTRUCTION,
+    runMarketplaceEnableWorker,
+    runMarketplaceReinstallWorker,
+    runMarketplaceRestartWorker,
+} from '../marketplaceEnableWorker.js';
 import { repositoryWorkerEligible, runMarketplaceRepositoryWorker } from '../marketplaceRepositoryWorker.mjs';
 import { diagnosticIdentity } from '../marketplaceRepositoryDiagnostics.mjs';
 import { authService, LOCAL_AUTH_COOKIE_NAME, parseCookies, renewPersistentSsoCookie, sendJson, sessionTokenService, SSO_AUTH_COOKIE_NAME } from './shared.js';
@@ -55,6 +70,8 @@ import { handleCacheRoutes } from './cacheRoutes.mjs';
 import { isProdAllowedAction, isProdAllowedResource, marketplaceActions } from './marketplaceMutations.mjs';
 import { capturedProdOrClosed } from '../../utils/runtime/mcpProdGates.mjs';
 import { readEdgeRoutingSelection } from '../../sandbox/edgeGeneration.js';
+import { assertAgentServiceNotDraining } from '../../sandbox/docker/agentServiceManager.js';
+import { readRoutingConfig } from '../routingFile.js';
 import { planManifestDependencyEnables } from '../../utils/workspaceDependencyGraph.js';
 
 export const MARKETPLACE_PATH = '/api/marketplace';
@@ -63,6 +80,7 @@ export const MARKETPLACE_READ_TOOL = 'marketplace.read';
 export const MARKETPLACE_ENABLE_TOOL = 'marketplace.enable_agent';
 const marketplaceAssertionReplayCache = createTokenReplayCache();
 const marketplaceActivationOperations = createMarketplaceActivationOperations();
+const marketplaceLifecycleFlights = createMarketplaceLifecycleFlights();
 
 const SAFE_LIFECYCLE_ERRORS = new Map([
     ['PLOINKY_MARKETPLACE_REPOSITORY_RECOVERY_REQUIRED', { status: 503, message: 'Repository operation requires workspace recovery. Stop the exact Box from its host workspace, then start it again.' }],
@@ -176,6 +194,8 @@ function sendMarketplaceError(res, status, code, message = '', details = {}) {
         ok: false,
         error: code,
         ...(message ? { message } : {}),
+        ...(details.hardwareOutcome ? { hardwareOutcome: details.hardwareOutcome } : {}),
+        ...(details.recoveryRequired ? { recoveryRequired: true } : {}),
         ...(details.cause ? { cause: details.cause } : {}),
         ...(details.dependencies ? { dependencies: details.dependencies } : {}),
     });
@@ -229,6 +249,72 @@ function activationFailure(error) {
         ...(recoveryRequired ? { recoveryRequired } : {}),
         ...(safeLifecycleCause(error) ? { cause: safeLifecycleCause(error) } : {}),
         ...(dependencies.length ? { dependencies } : {}) };
+}
+
+// Established codes of the restart and reinstall routines, which wrap them. A
+// message of null is the bounded step and cause the operation stopped at: a
+// contention can be met before the target is drained or while it is reopened.
+const LIFECYCLE_RUNTIME_ERRORS = new Map([
+    ...['EDGE_PREPARATION_BUSY', 'EDGE_GENERATION_BUSY', 'hardware_limits_transition'].map(code => [code,
+        { status: 409, message: null }]),
+    ...['identity_changed', 'revision_conflict'].map(code => [code,
+        { status: 409, message: 'stopped because the agent or its hardware policy changed meanwhile. Refresh Marketplace and retry.' }]),
+    ['PLOINKY_AGENT_DRAINING', { status: 409, message: 'is blocked: the route of this agent is still drained. Accept the drain on the host with ploinky restart AGENT --accept-failed-drain CONTAINER_ID.' }],
+    ['TARGETED_DRAIN_FAILED', { status: 409, message: null }],
+    ['TARGETED_DRAIN_TIMEOUT', { status: 504, message: null }],
+    ['PLOINKY_READINESS_FAILED', { status: 502, message: null }],
+    ['TARGETED_RESTART_PUBLICATION_FAILED', { status: 503, message: null }],
+    ['PLOINKY_DEPS_REBUILD_RECOVERY_REQUIRED', { status: 503, message: 'activated the agent, but its dependency rebuild could not be recorded. Reinstall it again.' }],
+    ['apply_timeout', { status: 504, message: 'reached its deadline.' }],
+]);
+
+function lifecycleRuntimeError(error) {
+    let current = error;
+    for (let depth = 0; current && depth < 6; depth += 1) {
+        const contract = LIFECYCLE_RUNTIME_ERRORS.get(current.code);
+        if (contract) return { code: current.code, ...contract };
+        current = current.cause;
+    }
+    return null;
+}
+
+// What a restart or reinstall failure says, and the HTTP status of the synchronous
+// answer. The receipt and that answer carry the same fields. Receipts are read
+// only by the administrator who asked, and the cause is bounded and secret-free.
+function lifecycleFailureDecision(label, error) {
+    const recoveryRequired = requiresWorkspaceRecovery(error);
+    const cause = safeLifecycleCause(error);
+    const extra = { ...(recoveryRequired ? { recoveryRequired } : {}), ...(cause ? { cause } : {}) };
+    const hardwareOutcome = findHardwareOutcome(error);
+    if (hardwareOutcome) {
+        return { status: hardwareOutcome.state === 'blocked' ? 424 : 422,
+            failure: { code: hardwareOutcome.code, message: withRecoveryInstruction(formatHardwareOutcome(hardwareOutcome), error), hardwareOutcome, ...extra } };
+    }
+    const code = String(error?.code || '');
+    if (error?.marketplaceRefusal === true) {
+        const status = Number.isInteger(error.status) && error.status >= 400 && error.status <= 599 ? error.status : 409;
+        return { status, failure: { code, message: String(error.message).slice(0, 512), ...extra } };
+    }
+    const contract = SAFE_LIFECYCLE_ERRORS.get(code);
+    const stopped = error?.lifecycleCause ? `${label} stopped at ${formatApplyCause(error.lifecycleCause)}` : `${label} failed.`;
+    if (contract) {
+        const message = code === 'PLOINKY_MARKETPLACE_ENABLE_TIMEOUT' ? `${label} timed out.` : contract.message;
+        return { status: contract.status, failure: { code, message: withRecoveryInstruction(message, error), ...extra } };
+    }
+    if (recoveryRequired) {
+        return { status: 503, failure: { code: code === 'PLOINKY_MARKETPLACE_ENABLE_WORKER_FAILED' ? code : 'marketplace_action_failed',
+            message: withRecoveryInstruction(stopped, error), ...extra } };
+    }
+    const runtimeError = lifecycleRuntimeError(error);
+    if (runtimeError) {
+        return { status: runtimeError.status, failure: { code: runtimeError.code, ...extra,
+            message: runtimeError.message ? `${label} ${runtimeError.message}` : stopped } };
+    }
+    return { status: 500, failure: { code: 'marketplace_action_failed', message: stopped, ...extra } };
+}
+
+function lifecycleFailure(label) {
+    return error => lifecycleFailureDecision(label, error).failure;
 }
 
 // The dependencies a failed enable had already enabled, as bounded entries.
@@ -705,12 +791,54 @@ function buildMarketplaceRepositories({ registry, user = null, machine = false }
     return { repositories: mayViewLocalPaths({ user, machine }) ? repositories : repositories.map(projectMarketplaceRepository) };
 }
 
+// The runtime state of one enabled instance, read the same way as its agent's row.
+function marketplaceInstanceState(containerName, record, { runtimeEntries, noWaitStates }) {
+    const entry = runtimeEntries.find(candidate => String(candidate?.containerName || '') === containerName);
+    const runtimeState = entry ? {
+        status: String(entry?.state?.status || '').trim().toLowerCase() || 'unknown',
+        running: Boolean(entry?.state?.running),
+    } : null;
+    const noWaitState = noWaitStates instanceof Map ? noWaitStates.get(containerName) : noWaitStates[containerName];
+    const lifecycle = normalizeMarketplaceAgentStatus({ active: true, runtimeState, noWaitState });
+    return {
+        runMode: String(record.runMode || agentsSvc.DEFAULT_ENABLE_AGENT_MODE),
+        runtime: String(entry?.runtime || record.runtime || 'container').trim().toLowerCase(),
+        status: lifecycle.status,
+        ...(lifecycle.detail ? { statusDetail: lifecycle.detail } : {}),
+        running: runtimeState?.running || false,
+        pid: entry?.state?.pid || null,
+    };
+}
+
+const MARKETPLACE_STATUS_PRECEDENCE = ['running', 'starting', 'failed', 'paused', 'stopped', 'unknown'];
+
+// The parent status of an active agent: the fields of one representative
+// instance, the first with the highest-precedence status.
+function summarizeMarketplaceInstances(instances) {
+    const rank = (instance) => {
+        const index = MARKETPLACE_STATUS_PRECEDENCE.indexOf(instance.running ? 'running' : instance.status);
+        return index === -1 ? MARKETPLACE_STATUS_PRECEDENCE.length : index;
+    };
+    const representative = instances.reduce((best, instance) => (rank(instance) < rank(best) ? instance : best));
+    const running = instances.filter(instance => instance.running).length;
+    const mixed = instances.some(instance => instance.status !== representative.status);
+    const statusDetail = mixed ? `${running} of ${instances.length} instances running` : representative.statusDetail;
+    return {
+        enableMode: representative.runMode,
+        runtime: representative.runtime,
+        status: representative.status,
+        ...(statusDetail ? { statusDetail } : {}),
+        running: running > 0,
+        pid: representative.pid,
+        containerName: representative.containerName,
+    };
+}
+
 function buildMarketplaceAgents(user = null, options = {}) {
     const agentsRegistry = options.registry || workspaceSvc.loadAgents();
     const enabledAgents = enabledMarketplaceAgents(agentsRegistry);
     const enabledKeys = new Set(enabledAgents.map(record => `${record.repoName}/${record.agentName}`));
     const enabledByContainer = new Map(enabledAgents.map(record => [record.containerName, record]));
-    const enabledByRef = new Map(enabledAgents.map(record => [`${record.repoName}/${record.agentName}`, record]));
     const runtimeEntries = Object.hasOwn(options, 'runtimeEntries')
         ? (options.runtimeEntries || [])
         : collectAgentRuntimeStates({ registry: agentsRegistry, ...(Object.hasOwn(options, 'liveContainers') ? { liveContainers: options.liveContainers } : {}) });
@@ -721,6 +849,7 @@ function buildMarketplaceAgents(user = null, options = {}) {
         ? (options.summaries || [])
         : collectAgentsSummary({ includeInactive: true });
     const agents = [];
+    const routing = Object.hasOwn(options, 'routing') ? options.routing : readMarketplaceRouting();
     for (const repo of summaries) {
         for (const agent of repo.agents || []) {
             const ref = `${agent.repo}/${agent.name}`;
@@ -739,29 +868,48 @@ function buildMarketplaceAgents(user = null, options = {}) {
                 containerName: String(runtimeEntry?.containerName || '')
             } : null;
             const active = enabledKeys.has(ref);
-            const enabledRecord = enabledByRef.get(ref) || null;
-            const noWaitState = enabledRecord
-                ? (noWaitStates instanceof Map
-                    ? noWaitStates.get(enabledRecord.containerName)
-                    : noWaitStates[enabledRecord.containerName])
-                : null;
-            const lifecycle = normalizeMarketplaceAgentStatus({ active, runtimeState, noWaitState });
+            const described = new Map();
+            const catalog = lifecycleCatalogFields({
+                agentRef: ref,
+                active,
+                // A summary entry without a parsed manifest is checked again when the action is asked for.
+                sourceReadable: !Object.hasOwn(agent, 'manifest') || Boolean(agent.manifest),
+                registry: agentsRegistry,
+                describe: (containerName, record) => {
+                    const { pid, ...state } = marketplaceInstanceState(containerName, record, { runtimeEntries, noWaitStates });
+                    described.set(containerName, { ...state, pid, containerName });
+                    return state;
+                },
+                isDraining: containerName => agentRuntimeIsDraining(containerName, routing),
+                pendingAction: target => marketplaceLifecycleFlights.pendingAction(target),
+            });
             const enableModes = readMarketplaceEnableModes(agent);
+            const view = catalog.instances.length
+                ? summarizeMarketplaceInstances(catalog.instances.map(instance => described.get(instance.containerName)))
+                : {
+                    enableMode: enableModes.defaultMode,
+                    runtime: runtimeState?.backend || '',
+                    status: 'disabled',
+                    running: runtimeState?.running || false,
+                    pid: runtimeState?.pid || null,
+                    containerName: runtimeState?.containerName || '',
+                };
             agents.push({
                 ref,
                 repo: agent.repo,
                 name: agent.name,
                 about: agent.about === '-' ? '' : (agent.about || ''),
                 active,
-                enableMode: enabledRecord?.runMode || enableModes.defaultMode,
+                enableMode: view.enableMode,
                 enableModes: enableModes.modes,
-                runtime: runtimeState?.backend || enabledRecord?.runtime || '',
-                status: lifecycle.status,
-                ...(lifecycle.detail ? { statusDetail: lifecycle.detail } : {}),
-                running: runtimeState?.running || false,
-                pid: runtimeState?.pid || null,
-                containerName: runtimeState?.containerName || enabledRecord?.containerName || '',
+                runtime: view.runtime,
+                status: view.status,
+                ...(view.statusDetail ? { statusDetail: view.statusDetail } : {}),
+                running: view.running,
+                pid: view.pid,
+                containerName: view.containerName,
                 manifestPath: agent.manifestPath || '',
+                ...catalog,
                 ...(marketplaceDependencyStatus.has(ref) ? { dependencyStatus: { ...marketplaceDependencyStatus.get(ref) } } : {})
             });
         }
@@ -899,6 +1047,53 @@ function createMarketplaceEnableAction(lease) {
     });
 }
 
+// The admitted route lease is committed once more right before the worker
+// starts. The worker then waits for the workspace lease like any other
+// mutation, so it shares no queue with enables: a queued job ahead of it would
+// publish a generation and fail that commit.
+function createMarketplaceLifecycleAction(lease, {
+    restart = runMarketplaceRestartWorker,
+    reinstall = runMarketplaceReinstallWorker,
+} = {}) {
+    return async ({ action, agentRef, alias }) => {
+        if (lease?.commit && lease.commit() !== true) {
+            const error = new Error('The routing generation changed before the agent operation.');
+            error.code = 'EDGE_GENERATION_CHANGED';
+            throw error;
+        }
+        return action === 'restart_agent' ? restart({ agentRef, alias }) : reinstall({ agentRef, alias });
+    };
+}
+
+// Background work must not retain the request: see createMarketplaceEnableAction.
+function createMarketplaceLifecycleJob(lifecycleAction, target, release) {
+    return () => Promise.resolve().then(() => lifecycleAction(target)).finally(release);
+}
+
+// The rule reinstall itself applies before any removal (assertAgentServiceNotDraining).
+function agentRuntimeIsDraining(containerName, routing = readRoutingConfig()) {
+    try {
+        assertAgentServiceNotDraining(containerName, { loadRouting: () => routing });
+        return false;
+    } catch (error) {
+        if (error?.code !== 'PLOINKY_AGENT_DRAINING') throw error;
+        return true;
+    }
+}
+
+// The listing stays available without a readable routing document.
+function readMarketplaceRouting() {
+    try {
+        return readRoutingConfig() || {};
+    } catch (_) {
+        return {};
+    }
+}
+
+function readMarketplaceManifest(agentRef) {
+    return JSON.parse(fs.readFileSync(findAgent(agentRef).manifestPath, 'utf8'));
+}
+
 // The permission fields a Marketplace client reads. Restart and Reinstall are
 // production-gated: under the captured PROD they are off for everyone, and
 // `production` says why.
@@ -919,7 +1114,13 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
     routePlan = null,
     ensureAdmin = ensureMarketplaceAdmin,
     enableAgentAction = createMarketplaceEnableAction(routePlan?.lease),
-    disableAgentAction = (ref) => agentsSvc.disableAgent(ref),
+    disableAgentDependencies = {},
+    disableAgentAction = admission => agentsSvc.disableMarketplaceAgent(admission, disableAgentDependencies),
+    loadAgentRegistry = () => workspaceSvc.loadAgents(),
+    lifecycleAction = createMarketplaceLifecycleAction(routePlan?.lease),
+    admitLifecycle = (target) => admitLifecycleTarget(target, {
+        loadRegistry: () => workspaceSvc.loadAgents(), readManifest: readMarketplaceManifest, isDraining: agentRuntimeIsDraining,
+    }),
     agentListOptions = {}, // a test's listing observes its own live containers
     collectContainers = collectLiveAgentContainersAsync,
     uninstallRepositoryAction = (body) => uninstallMarketplaceRepository(body),
@@ -1056,7 +1257,7 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
             const scope = activationScope(req, routePlan);
             const operation = scope ? marketplaceActivationOperations.read(id, scope) : null;
             if (!operation) sendMarketplaceError(res, 404, 'operation_not_found');
-            else sendJson(res, 200, { ok: true, action: 'enable_agent', operation });
+            else sendJson(res, 200, { ok: true, action: operation.action, operation });
             return true;
         }
         if (!await authorizeRead()) return true;
@@ -1123,6 +1324,7 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
             })) return true;
         }
 
+        const prefersAsync = String(req.headers?.prefer || '').split(',').some(value => value.trim().toLowerCase() === 'respond-async');
         let mutationWatch;
         try {
             let result;
@@ -1161,7 +1363,6 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
                     ));
                 } else result = await uninstallRepositoryAction(body);
             } else if (action === 'enable_agent') {
-                const prefersAsync = String(req.headers?.prefer || '').split(',').some(value => value.trim().toLowerCase() === 'respond-async');
                 if (!agentRequest && prefersAsync) {
                     res.setHeader('Cache-Control', 'no-store');
                     const scope = activationScope(req, routePlan);
@@ -1186,13 +1387,78 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
                 ({ result, dependencies } = await enableAgentAction(body));
             } else if (action === 'disable_agent') {
                 const ref = normalizeMarketplaceAgentRef(body?.agentRef);
-                result = await disableAgentAction(ref);
-                if (result?.status && result.status !== 'removed' && result.status !== 'static-removed') {
-                    sendMarketplaceError(res, 409, 'agent_disable_blocked', result.status);
+                const instance = body?.instance;
+                if (instance !== undefined && typeof instance !== 'string') {
+                    throw lifecycleRefusal('invalid_agent_instance', 'The agent instance is invalid.', 400);
+                }
+                const admission = agentsSvc.admitMarketplaceDisable(loadAgentRegistry(), { agentRef: ref, instance });
+                const outcome = admission.status ? admission : await disableAgentAction(admission);
+                if (outcome.status === 'agent_instance_not_found') {
+                    throw lifecycleRefusal('agent_instance_not_found', 'This agent instance is not enabled. Refresh Marketplace and choose an enabled instance.');
+                }
+                if (outcome.status === 'agent_instance_required') {
+                    throw lifecycleRefusal('agent_instance_required', 'This agent has several enabled instances. Choose one.');
+                }
+                if (outcome.status !== 'removed' && outcome.status !== 'static-removed') {
+                    sendMarketplaceError(res, 409, 'agent_disable_blocked', outcome.status);
                     return true;
                 }
-                // A disabled agent no longer owes a background dependency outcome: the next enable starts clean.
-                marketplaceDependencyStatus.delete(ref);
+                const { remainingInstances, ...removed } = outcome;
+                result = removed;
+                if (remainingInstances === 0) marketplaceDependencyStatus.delete(ref);
+            } else if (isMarketplaceLifecycleAction(action)) {
+                const target = { action, agentRef: normalizeMarketplaceAgentRef(body?.agentRef), alias: normalizeLifecycleAlias(body?.alias) };
+                const { label } = MARKETPLACE_LIFECYCLE_ACTIONS[action];
+                const scope = prefersAsync ? activationScope(req, routePlan) : null;
+                if (prefersAsync) {
+                    res.setHeader('Cache-Control', 'no-store');
+                    if (!scope) {
+                        sendMarketplaceError(res, 403, 'stable_identity_required');
+                        return true;
+                    }
+                }
+                const sendAccepted = (operation) => {
+                    res.setHeader('Retry-After', '2');
+                    res.setHeader('Preference-Applied', 'respond-async');
+                    sendJson(res, 202, { ok: true, action, operation });
+                    return true;
+                };
+                // A repeated request of the same caller observes the one that is running.
+                const running = prefersAsync ? marketplaceActivationOperations.pending({ scope, ...target }) : null;
+                if (running) return sendAccepted(running);
+                marketplaceLifecycleFlights.assertFree(target);
+                let admitted;
+                try {
+                    admitted = await runPreparedRepositoryRead(res, () => admitLifecycle(target));
+                } catch (error) {
+                    if (error?.marketplaceRefusal === true) throw error;
+                    const { status, failure } = lifecycleFailureDecision(label, error);
+                    sendMarketplaceError(res, status, failure.code, failure.message, failure);
+                    return true;
+                }
+                if (admitted === MARKETPLACE_REQUEST_CLOSED) return true;
+                // The same request may have started while this one was admitted. From
+                // here to `start` nothing awaits, so `start` cannot find it instead.
+                const started = prefersAsync ? marketplaceActivationOperations.pending({ scope, ...target }) : null;
+                if (started) return sendAccepted(started);
+                const release = marketplaceLifecycleFlights.reserve(target);
+                const job = createMarketplaceLifecycleJob(lifecycleAction, target, release);
+                if (prefersAsync) {
+                    const operation = marketplaceActivationOperations.start({ scope, ...target, run: job, failure: lifecycleFailure(label) });
+                    if (!operation) {
+                        release();
+                        sendMarketplaceError(res, 429, 'marketplace_activation_busy', 'The agent operation queue is full. Retry later.');
+                        return true;
+                    }
+                    return sendAccepted(operation);
+                }
+                try {
+                    result = await job();
+                } catch (error) {
+                    const { status, failure } = lifecycleFailureDecision(label, error);
+                    sendMarketplaceError(res, status, failure.code, failure.message, failure);
+                    return true;
+                }
             }
             if (mutationWatch?.isClosed()) return true;
             const marketplace = await marketplacePayload();
@@ -1201,6 +1467,10 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
             return true;
         } catch (error) {
             if (mutationWatch?.isClosed()) return true;
+            if (error?.marketplaceRefusal === true) {
+                sendMarketplaceError(res, error.status, error.code, error.message);
+                return true;
+            }
             if (error?.code === 'marketplace_repository_busy') {
                 sendMarketplaceError(res, 429, 'marketplace_repository_busy', 'Repository operation queue is full. Retry later.');
                 return true;
@@ -1219,6 +1489,9 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
 }
 export const __testables = {
     createInventoryLimiter,
+    createMarketplaceLifecycleAction,
+    lifecycleFailure,
+    marketplaceLifecycleFlights,
     marketplaceDependencyStatus,
     // Resolves once every enable queued so far, including background dependencies, has finished.
     marketplaceEnableQueueIdle: async () => {

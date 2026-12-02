@@ -35,7 +35,7 @@ assert.ok(removalStart >= 0 && removalEnd > removalStart);
 // removal real. Replace only the engine calls along the removal path. The
 // subsequent installer/readiness boundaries record whether recovery unblocked
 // the retry without launching containers or a real server.
-function fixture({ strictLegacyRemoval = false, foreign = false, removeFails = false, absent = false, rotatedPredecessor = false } = {}) {
+function fixture({ strictLegacyRemoval = false, foreign = false, removeFails = false, absent = false, rotatedPredecessor = false, targeted = false, refusal = null } = {}) {
     const record = { type: 'agent', agentName: 'failed', repoName: 'Example', runtime: 'podman',
         instanceId: 'old-instance', enableGeneration: 'old-generation', alias: 'chosen-name',
         config: { binds: [] } };
@@ -107,6 +107,7 @@ function fixture({ strictLegacyRemoval = false, foreign = false, removeFails = f
         `(${manager.removeAgentContainerForRecreate.toString()})`, removalContext,
     );
     const result = { containerName: NAME, containerId: NEW_ID, hostPort: 0 };
+    const publication = {};
     const endpoint = { mode: 'bridge' };
     const context = {
         path, fs, resolveAgentRepositoryName,
@@ -118,7 +119,7 @@ function fixture({ strictLegacyRemoval = false, foreign = false, removeFails = f
         admitDirectAgentRuntimeManifest: () => ({ runtimeAdmission: 'admitted' }),
         getRuntimeForAgent: () => 'podman',
         isSandboxRuntime: () => false,
-        withWorkspaceMutationLease: async (options, callback) => {
+        withHeldOrAcquiredWorkspaceMutationLease: async (options, callback) => {
             assert.equal(options.operation, 'reinstall');
             mutationHeld = true;
             try { return await callback(workspaceMutationLease); } finally { mutationHeld = false; }
@@ -135,6 +136,13 @@ function fixture({ strictLegacyRemoval = false, foreign = false, removeFails = f
             networkHeld = true;
             try { return await callback(networkLifecycleCapability); } finally { networkHeld = false; }
         },
+        captureTargetedPublication(input) {
+            assert.equal(networkHeld, true);
+            assert.deepEqual([input.containerName, input.agentPath, input.requireCurrentManifests], [NAME, path.dirname(manifestPath), false]);
+            calls.push(['capture', NAME]);
+            if (refusal) throw Object.assign(new Error('refused'), { code: refusal });
+            return publication;
+        },
         readEdgeRoutingSelection: () => ({ selector: { state: 'inactive' } }),
         retireAbandonedAgentPreparation(name, options) {
             assert.equal(name, NAME);
@@ -146,6 +154,16 @@ function fixture({ strictLegacyRemoval = false, foreign = false, removeFails = f
             assertAgentServiceNotDraining: manager.assertAgentServiceNotDraining,
             removeAgentContainerForRecreate,
             async ensureAgentService(name, manifest, agentPath, options) {
+                if (targeted) {
+                    assert.equal(current.Id, ID, 'the predecessor stays until its replacement is active');
+                    assert.equal(options.stageAlongsidePredecessor, true);
+                    assert.equal(options.targetedOnly, true);
+                    assert.equal(options.targetedPublication, publication);
+                    assert.equal(options.readinessKind, 'reinstall');
+                    calls.push(['retry-install', name]);
+                    current = { Id: NEW_ID, State: { Running: true } };
+                    return result;
+                }
                 assert.equal(current, null, 'failed container must be gone before retrying installation');
                 assert.equal(readRuntimePredecessor(NAME, registeredRecord), null,
                     'spent predecessor proof must be retired before retrying installation');
@@ -202,6 +220,20 @@ test('actual reinstall removal recovers the failed exited runtime ID and reaches
     assert.equal(state.current.Id, NEW_ID);
     assert.deepEqual(state.errors, []);
 });
+
+for (const refusal of ['edge_targeted_publication_refused', null]) {
+    test(`a one-instance reinstall ${refusal ? 'is refused before its rebuild request and any removal' : 'never removes its runtime before the staged replacement'}`, async () => {
+        const state = fixture({ targeted: true, refusal });
+        if (refusal) {
+            await assert.rejects(state.run('chosen-name', { routerRunning: true, targetedOnly: true }), { code: refusal });
+            assert.deepEqual(state.calls.map(([step]) => step), ['capture', 'cleanup-failure']);
+            assert.equal(state.current.Id, ID);
+        } else {
+            await state.run('chosen-name', { routerRunning: true, targetedOnly: true });
+            assert.deepEqual(state.calls.map(([step]) => step), ['capture', 'rebuild-request', 'retry-install', 'readiness', 'activate', 'rebuild-admitted', 'collect']);
+        }
+    });
+}
 
 test('the same command fixture reproduces the reported failure with the old strict removal policy', async () => {
     const state = fixture({ strictLegacyRemoval: true });
