@@ -118,7 +118,7 @@ function fixture({ strictLegacyRemoval = false, foreign = false, removeFails = f
         admitDirectAgentRuntimeManifest: () => ({ runtimeAdmission: 'admitted' }),
         getRuntimeForAgent: () => 'podman',
         isSandboxRuntime: () => false,
-        withWorkspaceMutationLease: async (options, callback) => {
+        withHeldOrAcquiredWorkspaceMutationLease: async (options, callback) => {
             assert.equal(options.operation, 'reinstall');
             mutationHeld = true;
             try { return await callback(workspaceMutationLease); } finally { mutationHeld = false; }

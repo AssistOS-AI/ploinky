@@ -70,10 +70,12 @@ export function projectMarketplaceRepository(repository) {
     };
 }
 
-// One entry of the marketplace agents payload. statusDetail is free text from
-// the background-startup worker's error message and can embed local paths.
+// One entry of the marketplace agents payload, and each of its instances.
+// statusDetail is free text from the background-startup worker's error message
+// and can embed local paths.
 export function projectMarketplaceAgent(agent) {
     if (!agent || typeof agent !== 'object') return agent;
     const { manifestPath, statusDetail, ...rest } = agent; // eslint-disable-line no-unused-vars
-    return rest;
+    if (!Array.isArray(rest.instances)) return rest;
+    return { ...rest, instances: rest.instances.map(({ statusDetail: detail, ...instance }) => instance) }; // eslint-disable-line no-unused-vars
 }

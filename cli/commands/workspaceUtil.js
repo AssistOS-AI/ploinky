@@ -89,7 +89,6 @@ import {
   runWithWorkspaceMutationLease,
   withHeldOrAcquiredWorkspaceMutationLease,
   withMaintenanceLock,
-  withWorkspaceMutationLease,
 } from '../utils/runtime/maintenanceLocks.js';
 import {
   issueDependencyRebuildRequest,
@@ -4495,7 +4494,9 @@ async function runShell(agentName) {
   }
 }
 
-async function reinstallAgent(agentName) {
+// Marketplace calls this from the Router (`routerRunning`), which is the
+// process a reinstall would otherwise have to probe for and start.
+async function reinstallAgent(agentName, { routerRunning = false } = {}) {
     const routerPort = resolvePersistedRouterPort();
     if (!agentName) { throw new Error('Usage: reinstall <name> | reinstall agent <name>'); }
 
@@ -4521,7 +4522,7 @@ async function reinstallAgent(agentName) {
         resolved = utils.findAgent(lookup);
     } catch (err) {
         console.error(err?.message || `Agent '${agentName}' not found.`);
-        return;
+        throw err;
     }
 
     const containerName = registryRecord?.containerName || getAgentContainerName(resolved.shortAgentName, resolved.repo);
@@ -4532,7 +4533,7 @@ async function reinstallAgent(agentName) {
         manifest = JSON.parse(fs.readFileSync(resolved.manifestPath, 'utf8'));
     } catch (err) {
         console.error(`Failed to read manifest for '${agentName}': ${err?.message || err}`);
-        return;
+        throw err;
     }
     const routerEndpoint = resolveManifestRouterEndpoint(manifest, {
         explicitPort: routerPort,
@@ -4553,7 +4554,7 @@ async function reinstallAgent(agentName) {
     console.log(`Reinstalling (re-creating) agent '${agentName}'...`);
 
     try {
-        await withWorkspaceMutationLease({ operation: 'reinstall' }, async (workspaceMutationLease) => {
+        await withHeldOrAcquiredWorkspaceMutationLease({ operation: 'reinstall' }, async (workspaceMutationLease) => {
         await withMaintenanceLock(containerName, {
             operation: 'reinstall',
             metadata: {
@@ -4613,7 +4614,7 @@ async function reinstallAgent(agentName) {
                     return out.includes(`:${p}`) && out.includes('LISTEN');
                 } catch(_) { return false; }
             };
-            if (!isRouterUp(routerPort)) {
+            if (!routerRunning && !isRouterUp(routerPort)) {
                 const runningDir = RUNNING_DIR;
                 fs.mkdirSync(runningDir, { recursive: true });
                 const routerPath = path.resolve(__dirname, '../server/Watchdog.js');

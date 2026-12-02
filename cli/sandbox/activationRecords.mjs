@@ -563,6 +563,8 @@ export const ACTIVATION_BARRIER_DENY = Object.freeze([
     'agent-disable',
     'agent-disable-batch',
     'marketplace-enable:*',
+    'marketplace-restart:*',
+    'marketplace-reinstall:*',
     'marketplace-repository:*',
     'repositories-install',
     'repositories-prepare',

@@ -534,7 +534,7 @@ test('blocking none-mode launches pass explicit null without forwarding a raw ro
     assert.match(reinstall, /resolveManifestRouterEndpoint\(manifest, \{\s*explicitPort: routerPort,/);
     assert.match(reinstall, /routerEndpoint,/);
     assert.match(reinstall, /activatePreparedRuntimeAfterReadiness\(\{/);
-    assert.match(reinstall, /if \(!isRouterUp\(routerPort\)\)/);
+    assert.match(reinstall, /if \(!routerRunning && !isRouterUp\(routerPort\)\)/);
     assert.doesNotMatch(reinstall, /if \(routerEndpoint && !isRouterUp/);
 });
 

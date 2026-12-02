@@ -4,6 +4,9 @@ import { enableAgent } from '../utils/agents.js';
 import { findEnabledDirectiveRecord } from '../utils/runtime/bootstrapManifest.js';
 import { findHardwareOutcome } from '../sandbox/hardwareLimits/errors.mjs';
 import { withHeldOrAcquiredWorkspaceMutationLease } from '../utils/runtime/maintenanceLocks.js';
+import { withDependencyRefresh } from '../utils/dependencies/dependencyRefresh.mjs';
+import { readAgentRegistrySnapshot } from '../utils/agentRegistrySnapshot.js';
+import { lifecycleFailureCause, resolveLifecycleInstance } from './authHandlers/marketplaceAgentLifecycle.mjs';
 
 function boundedString(value, fallback = '') {
     const text = String(value || '').trim();
@@ -48,18 +51,62 @@ export async function runMarketplaceEnableRequest(data, {
     return enable(...args);
 }
 
+// The CLI runs a reinstall in this scope too: its dependency rebuild request is
+// only seen inside it. The Router that runs this worker is up.
+export function reinstallFromRouter(reinstall) {
+    return (key) => withDependencyRefresh('reinstall', () => reinstall(key, { routerRunning: true }));
+}
+
+// One restart or reinstall, under the workspace lease its caller holds. The
+// instance is resolved here, under that lease, so a change that finished while
+// this request waited is seen; the routine itself gets the exact registry key.
+export async function runMarketplaceLifecycleRequest(data, {
+    loadRegistry = readAgentRegistrySnapshot,
+    loadRestart = async () => (await import('../commands/agentRestart.js')).restartEnabledAgent,
+    loadReinstall = async () => {
+        const { reinstallAgent } = await import('../commands/workspaceUtil.js');
+        return reinstallFromRouter(reinstallAgent);
+    },
+} = {}) {
+    const target = { agentRef: boundedString(data?.agentRef), alias: boundedString(data?.alias) };
+    const { containerName } = resolveLifecycleInstance(loadRegistry(), target);
+    const run = data.action === 'restart' ? await loadRestart() : await loadReinstall();
+    await run(containerName);
+    return { ...target, containerName: resolveLifecycleInstance(loadRegistry(), target).containerName };
+}
+
+function runUnderLease(run) {
+    return (lease) => {
+        parentPort?.postMessage({ type: 'workspace-lease', token: lease.token });
+        return run();
+    };
+}
+
 if (parentPort) try {
     const operationId = boundedString(workerData?.operationId);
     if (!/^[0-9a-f-]{36}$/.test(operationId)) throw new Error('Marketplace worker operation identity is missing.');
     // An abnormal thread end cannot prove its subprocesses or installer
     // containers stopped. Such a lease survives owner death until Box recovery.
-    const result = await withHeldOrAcquiredWorkspaceMutationLease({
-        operation: `marketplace-enable:${operationId}`, requireQuiescenceOnOwnerDeath: true,
-    }, (lease) => {
-        parentPort?.postMessage({ type: 'workspace-lease', token: lease.token });
-        return runMarketplaceEnableRequest(workerData);
-    });
+    let result;
+    if (workerData.action === 'restart') {
+        result = await withHeldOrAcquiredWorkspaceMutationLease({
+            operation: `marketplace-restart:${operationId}`, requireQuiescenceOnOwnerDeath: true,
+        }, runUnderLease(() => runMarketplaceLifecycleRequest(workerData)));
+    } else if (workerData.action === 'reinstall') {
+        result = await withHeldOrAcquiredWorkspaceMutationLease({
+            operation: `marketplace-reinstall:${operationId}`, requireQuiescenceOnOwnerDeath: true,
+        }, runUnderLease(() => runMarketplaceLifecycleRequest(workerData)));
+    } else {
+        result = await withHeldOrAcquiredWorkspaceMutationLease({
+            operation: `marketplace-enable:${operationId}`, requireQuiescenceOnOwnerDeath: true,
+        }, runUnderLease(() => runMarketplaceEnableRequest(workerData)));
+    }
     parentPort?.postMessage({ ok: true, result });
 } catch (error) {
-    parentPort?.postMessage({ ok: false, error: serializeError(error) });
+    const kind = workerData?.action;
+    parentPort?.postMessage({ ok: false, error: {
+        ...serializeError(error),
+        ...(error?.marketplaceRefusal === true ? { marketplaceRefusal: true } : {}),
+        ...(kind === 'restart' || kind === 'reinstall' ? { lifecycleCause: lifecycleFailureCause(error, kind) } : {}),
+    } });
 }

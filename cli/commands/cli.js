@@ -1,8 +1,6 @@
-import fs from 'fs';
 import { withDependencyRefresh } from '../utils/dependencies/dependencyRefresh.mjs';
-import path from 'path';
 import { spawn } from 'child_process';
-import { debugLog, findAgent } from '../utils/utils.js';
+import { debugLog } from '../utils/utils.js';
 import { isKnownCommand } from './commandRegistry.js';
 import { showHelp } from './help.js';
 import { parseStatusOptions } from '../statusOptions.js';
@@ -24,39 +22,20 @@ import {
     runCli,
     runShell,
     reinstallAgent,
-    waitForManifestReadiness,
-    activatePreparedRuntimeAfterReadiness,
-    cleanupFailedPreparedRuntime,
-    admitDirectAgentRuntimeManifest,
 } from './workspaceUtil.js';
-import {
-    ACCEPT_FAILED_DRAIN_FLAG,
-    cleanupFailedTargetedAgentRestart,
-    commitTargetedAgentRestart,
-    parseTargetedRestartArguments,
-    prepareTargetedAgentRestart,
-    refreshRouteAgentPath,
-} from './targetedAgentRestart.js';
+import { restartEnabledAgent } from './agentRestart.js';
+import { parseTargetedRestartArguments } from './targetedAgentRestart.js';
 import {
     canaryStartMayBeInFlight,
     heldWorkspaceMutationLease,
     withHeldOrAcquiredWorkspaceMutationLease,
-    withMaintenanceLock,
 } from '../utils/runtime/maintenanceLocks.js';
-import { reconcileExactHardwareInstance } from '../sandbox/hardwareLimits/reconcile.mjs';
-import { wrapPreservingHardwareCause } from '../sandbox/hardwareLimits/errors.mjs';
 import { printComponentAccess } from '../server/utils/routerEnv.js';
 import {
-    getAgentContainerName,
     getRuntime,
-    containerExists,
-    isContainerRunning,
     stopConfiguredAgents,
     destroyWorkspaceContainers,
-    ensureAgentService
 } from '../sandbox/docker/index.js';
-import { getRuntimeForAgent, isSandboxRuntime } from '../sandbox/docker/common.js';
-import { isBwrapProcessRunning, registeredRuntimeTuple } from '../sandbox/bwrap/bwrapFleet.js';
 import * as workspaceSvc from '../utils/workspace.js';
 import { handleSystemCommand, handleInvalidCommand, resetLlmInvokerCache } from './llmSystemCommands.js';
 import * as inputState from './inputState.js';
@@ -106,26 +85,15 @@ import {
     getActiveProfile,
     getValidProfiles,
     isValidProfile,
-    resolveManifestRuntimeProfile,
     setActiveProfile,
 } from '../utils/runtime/profileService.js';
-import { resolvePersistedRouterPort, resolveRouterEndpoint } from '../sandbox/routerPort.js';
+import { resolvePersistedRouterPort } from '../sandbox/routerPort.js';
 import { runOuterRuntimeShell } from '../sandbox/runtimeShell.js';
-import { createNetworkLifecycleAdapter, withNetworkLifecycleLock } from '../sandbox/networkLifecycle.js';
+import { createNetworkLifecycleAdapter } from '../sandbox/networkLifecycle.js';
 import {
     inactivateEdgeRoutingGeneration,
     inactivateEdgeRoutingGenerationForStop,
 } from '../sandbox/edgeGeneration.js';
-
-// Restart acquires the workspace mutation lease before the per-runtime
-// maintenance lock (the same order as reinstall), so dependency preparation
-// reuses the held lease and no maintenance lock is held while waiting.
-function withRestartLocks(containerName, lockOptions, fn) {
-    return withHeldOrAcquiredWorkspaceMutationLease(
-        { operation: `${lockOptions?.operation || 'restart'}:${containerName}` },
-        () => withMaintenanceLock(containerName, lockOptions, fn),
-    );
-}
 
 async function withCanarySafePreparation(reason, mutate) {
     const workspaceRoot = PLOINKY_WORKSPACE_ROOT;
@@ -554,224 +522,7 @@ async function dispatchCommand(args, { agentLibBranchPolicy = null } = {}) {
             }
 
             if (target) {
-                const agentName = target;
-                let registryRecord = null;
-                try {
-                    registryRecord = agentsSvc.resolveEnabledAgentRecord(agentName, { forRestart: true });
-                } catch (err) {
-                    throw new Error(err?.message || String(err));
-                }
-                let resolved;
-                try {
-                    const lookup = registryRecord
-                        ? `${registryRecord.record.repoName}/${registryRecord.record.agentName}`
-                        : agentName;
-                    resolved = findAgent(lookup);
-                } catch (err) {
-                    throw new Error(err?.message || `Agent '${agentName}' not found.`);
-                }
-
-                // Read manifest and determine runtime
-                let manifest;
-                let manifestBytes;
-                try {
-                    manifestBytes = fs.readFileSync(resolved.manifestPath);
-                    manifest = JSON.parse(manifestBytes.toString('utf8'));
-                } catch (err) {
-                    throw new Error(`Failed to read manifest for '${agentName}': ${err?.message || err}`);
-                }
-
-                const profileResolution = resolveManifestRuntimeProfile(manifest, {
-                    agentName: `${registryRecord?.record?.repoName || resolved.repo}/${resolved.shortAgentName}`,
-                    profileName: registryRecord?.record?.profile || undefined,
-                    path: `manifest(${registryRecord?.record?.repoName || resolved.repo}/${resolved.shortAgentName})`,
-                });
-                const directAdmission = admitDirectAgentRuntimeManifest(manifest, {
-                    manifestPath: resolved.manifestPath,
-                    manifestBytes,
-                    agentId: `${registryRecord?.record?.repoName || resolved.repo}/${resolved.shortAgentName}`,
-                    profileName: profileResolution.resolvedProfileName,
-                    instanceKey: registryRecord?.containerName,
-                    alias: registryRecord?.record?.alias || '',
-                });
-                const routerEndpoint = resolveRouterEndpoint(profileResolution.network.mode);
-
-                const agentRuntime = getRuntimeForAgent(manifest);
-                const containerName = registryRecord?.containerName || getAgentContainerName(resolved.shortAgentName, resolved.repo);
-
-                if (acceptedFailedDrain && isSandboxRuntime(agentRuntime)) {
-                    throw new Error(`${ACCEPT_FAILED_DRAIN_FLAG} applies only to a managed container; ${agentRuntime} runtimes have no targeted drain.`);
-                }
-                if (isSandboxRuntime(agentRuntime)) {
-                    // Sandbox restart: stop process, then re-create via ensureAgentService
-                    const bwrapRunning = Boolean(
-                        registryRecord?.record?.instanceId
-                        && registryRecord?.record?.enableGeneration,
-                    ) && isBwrapProcessRunning(containerName, {
-                        instanceId: registryRecord.record.instanceId,
-                        enableGeneration: registryRecord.record.enableGeneration,
-                    });
-                    const containerAlsoRunning = isContainerRunning(containerName);
-                    const containerPresent = containerAlsoRunning || containerExists(containerName) || Boolean(registryRecord?.containerName);
-                    if (!bwrapRunning && !containerPresent) {
-                        throw new Error(`Agent '${agentName}' has no existing container. Run 'ploinky reinstall ${agentName}'.`);
-                    }
-
-                    if (!bwrapRunning && !containerAlsoRunning && containerPresent) {
-                        console.log(`Starting (${agentRuntime}) agent '${agentName}'...`);
-                        try {
-                            await withRestartLocks(containerName, {
-                                operation: 'start',
-                                metadata: {
-                                    agent: resolved.shortAgentName,
-                                    repo: resolved.repo,
-                                },
-                            }, async () => withNetworkLifecycleLock(async (networkLifecycleCapability) => {
-                                await refreshRouteAgentPath({
-                                    routeKey: registryRecord?.record?.alias || resolved.shortAgentName,
-                                    containerName,
-                                    agentPath: path.dirname(resolved.manifestPath),
-                                    networkLifecycleCapability,
-                                });
-                                const result = await ensureAgentService(resolved.shortAgentName, manifest, path.dirname(resolved.manifestPath), {
-                                    containerName,
-                                    alias: registryRecord?.record?.alias,
-                                    profileName: profileResolution.resolvedProfileName,
-                                    profileResolution,
-                                    routerEndpoint,
-                                    runtimeAdmission: directAdmission.runtimeAdmission,
-                                    networkLifecycleCapability,
-                                    expectedPredecessor: registeredRuntimeTuple(registryRecord?.record),
-                                });
-                                try {
-                                    await waitForManifestReadiness({
-                                        key: `start:${resolved.shortAgentName}`,
-                                        label: resolved.shortAgentName,
-                                        kind: 'reinstall',
-                                        manifest,
-                                        route: {
-                                            container: result?.containerName || containerName,
-                                            hostPort: result?.hostPort || 0,
-                                        },
-                                    });
-                                    await activatePreparedRuntimeAfterReadiness({
-                                        result,
-                                        routeKey: registryRecord?.record?.alias || resolved.shortAgentName,
-                                        repoName: registryRecord?.record?.repoName || resolved.repo,
-                                        shortAgentName: resolved.shortAgentName,
-                                        agentPath: path.dirname(resolved.manifestPath),
-                                        alias: registryRecord?.record?.alias || '',
-                                        networkLifecycleCapability,
-                                    });
-                                } catch (error) {
-                                    cleanupFailedPreparedRuntime(result, error, 'manual-start-readiness-failed');
-                                    throw error;
-                                }
-                            }));
-                            console.log('✓ Agent started.');
-                        } catch (e) {
-                            throw new Error(`Failed to start container ${containerName}: ${e.message}`, { cause: e });
-                        }
-                        return;
-                    }
-
-                    console.log(`Restarting (${agentRuntime}) agent '${agentName}'...`);
-
-                    try {
-                        await withRestartLocks(containerName, {
-                            operation: 'restart',
-                            metadata: {
-                                agent: resolved.shortAgentName,
-                                repo: resolved.repo,
-                            },
-                        }, async () => withNetworkLifecycleLock(async (networkLifecycleCapability) => {
-                            const agentPath = path.dirname(resolved.manifestPath);
-                            await refreshRouteAgentPath({
-                                routeKey: registryRecord?.record?.alias || resolved.shortAgentName,
-                                containerName,
-                                agentPath,
-                                networkLifecycleCapability,
-                            });
-                            const restartResult = await ensureAgentService(resolved.shortAgentName, manifest, agentPath, {
-                                containerName,
-                                alias: registryRecord?.record?.alias,
-                                forceRecreate: true,
-                                forceRecreateReason: 'restart command',
-                                profileName: profileResolution.resolvedProfileName,
-                                profileResolution,
-                                routerEndpoint,
-                                runtimeAdmission: directAdmission.runtimeAdmission,
-                                networkLifecycleCapability,
-                                expectedPredecessor: registeredRuntimeTuple(registryRecord?.record),
-                            });
-                            const {
-                                containerName: newContainerName,
-                                hostPort,
-                            } = restartResult;
-                            try {
-                                await waitForManifestReadiness({
-                                    key: `restart:${resolved.shortAgentName}`,
-                                    label: resolved.shortAgentName,
-                                    kind: 'reinstall',
-                                    manifest,
-                                    route: {
-                                        container: newContainerName,
-                                        hostPort: hostPort || 0,
-                                    },
-                                });
-
-                                await activatePreparedRuntimeAfterReadiness({
-                                    result: restartResult,
-                                    routeKey: registryRecord?.record?.alias || resolved.shortAgentName,
-                                    repoName: registryRecord?.record?.repoName || resolved.repo,
-                                    shortAgentName: resolved.shortAgentName,
-                                    agentPath,
-                                    alias: registryRecord?.record?.alias || '',
-                                    networkLifecycleCapability,
-                                });
-                            } catch (error) {
-                                cleanupFailedPreparedRuntime(restartResult, error, 'manual-restart-readiness-failed');
-                                throw error;
-                            }
-                        }));
-
-                        console.log(`✓ Agent restarted (${agentRuntime}).`);
-                    } catch (e) {
-                        throw wrapPreservingHardwareCause(
-                            `Failed to restart agent '${agentName}' via ${agentRuntime}: ${e.message}`,
-                            e,
-                        );
-                    }
-                } else {
-                    // Restart is the feature's exact-instance reconcile (it recreates through the managed transaction with the
-                    // hardware guard), under the workspace lease this operation already holds or acquires (before any maintenance lock).
-                    const containerRunning = isContainerRunning(containerName);
-                    const containerPresent = containerRunning || containerExists(containerName) || Boolean(registryRecord?.containerName);
-                    if (!containerPresent) {
-                        throw new Error(`Agent '${agentName}' has no existing container. Run 'ploinky reinstall ${agentName}'.`);
-                    }
-                    if (!registryRecord) throw new Error('Restart requires one exact registered agent.');
-                    // Acceptance answers an earlier refusal of a stopped predecessor;
-                    // it never stops, signals, or replaces a running runtime.
-                    if (acceptedFailedDrain && containerRunning) {
-                        throw new Error(`Agent '${agentName}' is running; ${ACCEPT_FAILED_DRAIN_FLAG} applies only to an already-stopped predecessor whose targeted drain was refused.`);
-                    }
-
-                    const runtimeAction = 'restart';
-                    console.log(`Restarting (${getRuntime()}) agent '${agentName}'...`);
-                    try {
-                        await withHeldOrAcquiredWorkspaceMutationLease({ operation: 'exact-agent-restart' }, () => reconcileExactHardwareInstance({
-                            key: registryRecord.containerName,
-                            record: structuredClone(registryRecord.record),
-                        }, { origin: 'cli', ...(acceptedFailedDrain ? { acceptedFailedDrain } : {}) }));
-                        console.log('✓ Agent restarted.');
-                    } catch (e) {
-                        throw wrapPreservingHardwareCause(
-                            `Failed to ${runtimeAction} container ${containerName}: ${e.message}`,
-                            e,
-                        );
-                    }
-                }
+                await restartEnabledAgent(target, { acceptedFailedDrain });
             } else {
                 const cfg = workspaceSvc.getConfig();
                 if (!cfg || !cfg.static || !cfg.static.agent || !cfg.static.port) {

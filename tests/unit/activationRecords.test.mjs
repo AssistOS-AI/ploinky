@@ -553,8 +553,8 @@ function scanLeaseOperations({ root = repoRoot, roots = SCAN_ROOTS } = {}) {
                         resolved = [...new Set([...cliSource.matchAll(/(?:withReconciledWorkspace|withCanarySafePreparation)\('([a-z]+)'/g)]
                             .map((reason) => `workspace-${reason[1]}`))];
                     } else if (value === "`${lockOptions?.operation || 'restart'}:${containerName}`") {
-                        // withRestartLocks: its callers' operation literals, and its default.
-                        const body = cliSource.match(/withRestartLocks\([\s\S]*?\{\s*operation:\s*'([a-z-]+)'/g) || [];
+                        // withRestartLocks: the operation literals of its callers in the same file, and its default.
+                        const body = source.match(/withRestartLocks\([\s\S]*?\{\s*operation:\s*'([a-z-]+)'/g) || [];
                         resolved = [...new Set(['restart', ...body.map((text) => /operation:\s*'([a-z-]+)'/.exec(text)[1])])]
                             .map((name) => `${name}:*`);
                     } else {

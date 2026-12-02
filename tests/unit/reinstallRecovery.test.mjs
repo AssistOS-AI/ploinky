@@ -103,7 +103,7 @@ function fixture({ runtime = 'docker', running = false, active = true, failure, 
                 return result;
             },
         },
-        withWorkspaceMutationLease: async (options, callback) => {
+        withHeldOrAcquiredWorkspaceMutationLease: async (options, callback) => {
             assert.equal(options.operation, 'reinstall');
             return callback('workspace-lease');
         },

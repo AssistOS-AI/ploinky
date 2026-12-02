@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
 const cliSource = fs.readFileSync(new URL('../../cli/commands/cli.js', import.meta.url), 'utf8');
+const restartSource = fs.readFileSync(new URL('../../cli/commands/agentRestart.js', import.meta.url), 'utf8');
 const workspaceSource = fs.readFileSync(new URL('../../cli/commands/workspaceUtil.js', import.meta.url), 'utf8');
 const reconcileSource = fs.readFileSync(new URL('../../cli/sandbox/hardwareLimits/reconcile.mjs', import.meta.url), 'utf8');
 
@@ -118,9 +119,10 @@ test('start admits prepared repositories before persisting the fixed Router port
 
 test('single restart and reinstall delegate physical replacement to the shared runtime manager', () => {
     assert.doesNotMatch(cliSource, /stopBwrapProcess/);
+    assert.doesNotMatch(restartSource, /stopBwrapProcess/);
     assert.doesNotMatch(workspaceSource, /stopBwrapProcess/);
 
-    const reinstallStart = workspaceSource.indexOf('async function reinstallAgent(agentName)');
+    const reinstallStart = workspaceSource.indexOf('async function reinstallAgent(agentName, ');
     const reinstallEnd = workspaceSource.indexOf('\nexport {', reinstallStart);
     const reinstall = workspaceSource.slice(reinstallStart, reinstallEnd);
     const ensureIndex = reinstall.indexOf('await ensureAgentService(');
@@ -136,7 +138,8 @@ test('single restart and reinstall delegate physical replacement to the shared r
 });
 
 test('managed single-agent restart drains before replacement and publishes only after readiness', () => {
-    assert.match(cliSource, /withHeldOrAcquiredWorkspaceMutationLease\(\{ operation: 'exact-agent-restart' \}, \(\) => reconcileExactHardwareInstance\(/);
+    assert.match(cliSource, /await restartEnabledAgent\(target, \{ acceptedFailedDrain \}\);/);
+    assert.match(restartSource, /withHeldOrAcquiredWorkspaceMutationLease\(\{ operation: 'exact-agent-restart' \}, \(\) => reconcileExactHardwareInstance\(/);
     assertOrdered(reconcileSource, [
         'transition = await prepare({',
         'targetedRestart: transition.targetedRestart',
@@ -147,9 +150,9 @@ test('managed single-agent restart drains before replacement and publishes only 
 });
 
 test('sandbox ownership checks use exact runtime keys rather than short agent names', () => {
-    assert.match(cliSource, /isBwrapProcessRunning\(containerName, \{/);
+    assert.match(restartSource, /isBwrapProcessRunning\(containerName, \{/);
     assert.match(workspaceSource, /isSandboxRunningImpl\(existing\.key, \{/);
-    for (const source of [cliSource, workspaceSource]) {
+    for (const source of [restartSource, workspaceSource]) {
         assert.match(source, /instanceId:/);
         assert.match(source, /enableGeneration:/);
     }
