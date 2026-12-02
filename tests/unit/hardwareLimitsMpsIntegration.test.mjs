@@ -693,9 +693,15 @@ for (const action of ['restart', 'reinstall']) {
         assert.equal(reuse.events.some((entry) => entry.startsWith('drain:')), false);
         const own = fixture({ nextShare: { ...share, memoryMiB: 512, vramMiB: 512, memoryBytes: 512 * 1024 ** 2 }, peer: true });
         await assert.rejects(coordinateMpsLifecycle({ ...targeted(own), launchTarget: refusal }, own.dependencies), (error) => {
-            assert.equal(findTargetedRefusal(error), null); assert.match(error.message, /route stays withdrawn/); return true;
+            assert.equal(findTargetedRefusal(error), null); assert.match(error.message, /out of service/); return true;
         });
         assert.ok(own.events.includes('drain:a'));
+        // An earlier attempt drained the target and stopped there: this one only restarts the daemon before its launch.
+        const resumed = fixture({ nextShare: { ...share, smPercent: 50 } });
+        const client = { key: 'a', ref: 'demo/a', alias: '', instanceId: 'i-a', enableGeneration: 'g-a', containerId: 'a'.repeat(64), share, mpsGeneration: 'old:config' };
+        resumed.dependencies.store.write({ ...resumed.state(), status: 'transitioning', oldClients: [client], drainedClients: ['a\0i-a\0g-a\0' + 'a'.repeat(64)] }); resumed.events.length = 0;
+        await assert.rejects(coordinateMpsLifecycle({ ...targeted(resumed), launchTarget: refusal }, resumed.dependencies), (error) => findTargetedRefusal(error) === null && /out of service/.test(error.message));
+        assert.equal(resumed.events.includes('drain:a'), false); assert.ok(resumed.events.includes('start-daemon'));
     });
     test(`MI.targeted ${action} leaves a peer's leftover created candidate alone`, async () => {
         const f = fixture({ peer: true }); const removed = [];

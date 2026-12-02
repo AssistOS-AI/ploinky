@@ -28,18 +28,18 @@ The scoped acceptance policy (`acceptance/policy.json`) and its enumerated files
 
 ## Parent status, lifecycle failures and Disable of one instance
 
-`authHandlers/marketplaceRoutes.js` moves again, from `cc961320` to `3da844a0`. Every registered row keeps its statement and anchor; only its line moves. The prior blob entries stay as reviewed.
+`authHandlers/marketplaceRoutes.js` moves again, from `cc961320` to `0c693516`. Every registered row keeps its statement and anchor; only its line moves. The prior blob entries stay as reviewed.
 
 | Row | From | To |
 | --- | --- | --- |
-| marketplace-repos-read.get | 1161 | 1245 |
-| marketplace-agents-read.get | 1130 | 1214 |
-| marketplace-install_repo.post, marketplace-uninstall_repo.post | 1254 | 1338 |
-| marketplace-enable_agent.post | 1280 | 1364 |
-| marketplace-disable_agent.post | 1303 | 1387 |
-| marketplace-restart_agent.post, marketplace-reinstall_agent.post | 1312 | 1409 |
+| marketplace-repos-read.get | 1161 | 1246 |
+| marketplace-agents-read.get | 1130 | 1215 |
+| marketplace-install_repo.post, marketplace-uninstall_repo.post | 1254 | 1339 |
+| marketplace-enable_agent.post | 1280 | 1365 |
+| marketplace-disable_agent.post | 1303 | 1388 |
+| marketplace-restart_agent.post, marketplace-reinstall_agent.post | 1312 | 1410 |
 
-`router-inventory.mjs` pins the two lifecycle rows to the new blob and line 1409.
+`router-inventory.mjs` pins the two lifecycle rows to the new blob and line 1410.
 
 What changed in the source, and why none of it grants authority:
 

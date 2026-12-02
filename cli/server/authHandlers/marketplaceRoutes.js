@@ -264,6 +264,7 @@ const LIFECYCLE_RUNTIME_ERRORS = new Map([
     ['TARGETED_DRAIN_FAILED', { status: 409, message: null }],
     ['TARGETED_DRAIN_TIMEOUT', { status: 504, message: null }],
     ['PLOINKY_READINESS_FAILED', { status: 502, message: null }],
+    ['TARGETED_RESTART_PUBLICATION_FAILED', { status: 503, message: null }],
     ['PLOINKY_DEPS_REBUILD_RECOVERY_REQUIRED', { status: 503, message: 'activated the agent, but its dependency rebuild could not be recorded. Reinstall it again.' }],
     ['apply_timeout', { status: 504, message: 'reached its deadline.' }],
 ]);

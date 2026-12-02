@@ -272,7 +272,7 @@ test('a hardware refusal of the target publishes only its own unavailability', a
     }
 });
 
-test('a boundary met after the drain is a failure that says the route is withdrawn, never a refusal', async () => {
+test('a boundary met after the drain is a failure that says the agent is out of service, never a refusal', async () => {
     seed(); synchronize();
     const publication = capture();
     const transition = await drain(publication);
@@ -281,7 +281,7 @@ test('a boundary met after the drain is a failure that says the route is withdra
     edge.applyEdgeRoutingGeneration({ ...options, reason: 'unrelated-apply' });
     await assert.rejects(reopen(transition, { mergeRouting() { throw new Error('no workspace-wide fallback'); } }), (error) => {
         assert.equal(error.code, 'TARGETED_RESTART_PUBLICATION_FAILED');
-        assert.match(error.message, /route stays withdrawn until it is restarted again/);
+        assert.match(error.message, /out of service until it is restarted again/);
         assert.equal(findTargetedRefusal(error), null);
         return true;
     });
@@ -316,9 +316,14 @@ test('a staged reinstall whose other sources change after the decision is refuse
     const policy = path.join(ploinkyDir, 'data', 'router-security', 'policy-state.json');
     writeJson(policy, { ...readJson(policy), httpRoutes: [{ path: '/alpha/x/*', access: 'public' }] });
     await refused(() => replace(publication), /cannot be replaced without a routing change/);
+    assert.throws(() => replace(null), { code: 'EDGE_GENERATION_SOURCE_CHANGED' }, 'without the boundary the error stays the edge one');
 });
 
-test('a canary and a route under another name are refused', async () => {
+test('a canary, and a route under another name or owner, are refused', async () => {
+    for (const changed of [{ repo: 'other' }, { agent: 'other' }]) {
+        seed({ routes: { alpha: { repo: 'fx', agent: 'alpha', container: container('alpha'), hostPath: agentDir('alpha'), hostPort: 41001, ...changed } } });
+        await refused(() => capture(), /exactly its own published route/);
+    }
     seed({ routes: { other: { repo: 'fx', agent: 'alpha', container: container('alpha'), hostPath: agentDir('alpha'), hostPort: 41050 }, alpha: undefined } });
     await refused(() => capture(), /exactly its own published route/);
     const read = fs.readFileSync(new URL('../../cli/sandbox/edgeGeneration.js', import.meta.url), 'utf8');
