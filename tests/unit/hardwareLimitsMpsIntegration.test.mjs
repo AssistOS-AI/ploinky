@@ -658,10 +658,20 @@ for (const action of ['restart', 'reinstall']) {
         const f = fixture({ nextShare: { ...share, smPercent: 50 }, peer: true }); await refused(f);
     });
     test(`MI.targeted ${action} refuses a plan that only expands to a missing peer`, async () => {
-        const f = fixture({ peer: true }); const applied = f.dependencies.readApplied;
-        f.dependencies.readApplied = (key) => applied(key);
-        f.dependencies.store.write({ ...f.state(), pendingClients: [{ key: 'b', ref: 'demo/b', alias: '', instanceId: 'i-b', enableGeneration: 'g-b', containerId: null, share, phase: 'pending' }] });
-        f.events.length = 0; await refused(f);
+        // The daemon is healthy and nothing is drained: a peer an earlier launch failed to recreate would be recreated beside the target.
+        const f = fixture({ peer: true }); const drainedPeer = ['b', 'i-b', 'g-b', 'b'.repeat(64)].join('\0'); let seen;
+        f.dependencies.store.write({ ...f.state(), status: 'pending', lastProblem: { code: 'mps_client_failed', message: 'b failed' }, drainedClients: [drainedPeer], pendingClients: [{ key: 'b', ref: 'demo/b', alias: '', instanceId: 'i-b', enableGeneration: 'g-b', containerId: null, share, phase: 'pending' }] });
+        f.dependencies.beforePlan = (plan) => { seen = plan; }; f.events.length = 0;
+        await refused(f); assert.equal(seen, undefined, 'the boundary is checked first');
+        await coordinateMpsLifecycle({ ...f.input, launchTarget: launchers[action](f) }, f.dependencies);
+        assert.deepEqual([seen.action, seen.drain, seen.expandedKeys, seen.stopDaemon], ['clients', [], ['b'], false], 'the CLI expands to it, as before');
+    });
+    test(`MI.targeted ${action} refuses to restart the daemon under another launch`, async () => {
+        const f = fixture({ nextShare: { ...share, smPercent: 50 } });
+        const starting = { key: 'b--candidate', ref: 'demo/b', alias: '', instanceId: 'i-c', enableGeneration: 'g-c', containerId: 'd'.repeat(64), share, mpsGeneration: 'old:config', phase: 'readiness' };
+        f.dependencies.store.write({ ...f.state(), pendingClients: [starting] }); f.events.length = 0;
+        f.dependencies.inspectCandidate = () => ({ state: 'exact', id: starting.containerId, running: true }); f.dependencies.ownerState = () => 'live';
+        await refused(f);
     });
     test(`MI.targeted ${action} refuses an unhealthy daemon shared with a peer`, async () => {
         const f = fixture({ peer: true }); f.dependencies.backend.verify = () => false; await refused(f);

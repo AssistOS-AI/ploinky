@@ -271,6 +271,95 @@ test('a hardware refusal of the target publishes only its own unavailability', a
     }
 });
 
+test('the managed restart captures its publication first and hands it to the drain and the launch', async () => {
+    for (const refuse of [false, true]) {
+        seed(); synchronize();
+        const captured = { key: container('alpha'), record: active().generation.agents[container('alpha')] };
+        const steps = [];
+        const manifest = readJson(manifestFile('alpha'));
+        const run = (extra = {}) => reconcileExactHardwareInstance(captured, { targetedOnly: true, readinessKind: 'restart', ...extra }, {
+            loadRegistry: () => ({ [container('alpha')]: captured.record }), policyCheck() {}, readPolicy: () => ({ token: { epoch: 'e'.repeat(32), revision: 1 } }),
+            loadPlan: () => ({ runtime: 'podman', manifest, agentPath: agentDir('alpha'), runtimeAdmission: { descriptor: {} }, profileResolution: { network: { mode: 'default' }, resolvedProfileName: 'default' }, routerEndpoint: null }),
+            loadRouting: () => readJson(path.join(ploinkyDir, 'routing.json')),
+            maintenance: async (_key, _options, callback) => callback(), network: async (callback) => callback({}),
+            capturePublication(input) { steps.push('capture'); if (refuse) throw Object.assign(new Error('refused'), { code: 'edge_targeted_publication_refused' }); return edge.captureTargetedPublication({ ...options, ...input }); },
+            prepare: async (input) => { steps.push(['prepare', input.targetedPublication?.routeKeys]); return { identity: { instanceId: 'alpha-instance', enableGeneration: 'alpha-generation' }, targetedRestart: {} }; },
+            ensure: async (_name, _manifest, _path, input) => { steps.push(['ensure', input.targetedOnly, input.targetedPublication?.routeKeys]); return { containerName: container('alpha'), containerId: 'd'.repeat(64), registryRecord: captured.record }; },
+            readiness: async ({ kind }) => { steps.push(['readiness', kind]); }, commit: async () => { steps.push('commit'); },
+        });
+        if (refuse) {
+            await assert.rejects(run(), { code: 'edge_targeted_publication_refused' });
+            assert.deepEqual(steps, ['capture']);
+            continue;
+        }
+        await run();
+        assert.deepEqual(steps, ['capture', ['prepare', ['alpha']], ['ensure', true, ['alpha']], ['readiness', 'restart'], 'commit']);
+        // A GPU coordination re-enters with the publication it was given, and only for the manifest it names.
+        steps.length = 0;
+        const publication = capture();
+        await run({ targetedPublication: publication });
+        assert.equal(steps[0][0], 'prepare');
+        edit('alpha', addRoute('/later/*'));
+        await assert.rejects(reconcileExactHardwareInstance(captured, { targetedOnly: true, targetedPublication: publication }, {
+            loadRegistry: () => ({ [container('alpha')]: captured.record }), policyCheck() {}, readPolicy: () => ({ token: { epoch: 'e'.repeat(32), revision: 1 } }),
+            loadPlan: () => ({ runtime: 'podman', manifest: readJson(manifestFile('alpha')), agentPath: agentDir('alpha'), runtimeAdmission: { descriptor: {} }, profileResolution: {} }),
+            maintenance: async (_key, _options, callback) => callback(), network: async (callback) => callback({}),
+            prepare: async () => { throw new Error('a manifest other than the published one was launched'); },
+        }), { code: 'edge_targeted_publication_refused' });
+        steps.length = 0;
+        await reconcileExactHardwareInstance(captured, {}, {
+            loadRegistry: () => ({ [container('alpha')]: captured.record }), policyCheck() {}, readPolicy: () => ({ token: { epoch: 'e'.repeat(32), revision: 1 } }),
+            loadPlan: () => ({ runtime: 'podman', manifest, agentPath: agentDir('alpha'), runtimeAdmission: { descriptor: {} }, profileResolution: { network: { mode: 'default' }, resolvedProfileName: 'default' }, routerEndpoint: null }),
+            loadRouting: () => readJson(path.join(ploinkyDir, 'routing.json')), maintenance: async (_key, _options, callback) => callback(), network: async (callback) => callback({}),
+            capturePublication() { throw new Error('the CLI restart captures nothing'); },
+            prepare: async (input) => { steps.push(Object.hasOwn(input, 'targetedPublication')); return { identity: {}, targetedRestart: {} }; },
+            ensure: async (_name, _manifest, _path, input) => { steps.push(Object.hasOwn(input, 'targetedPublication')); return { containerName: container('alpha'), containerId: 'd'.repeat(64), registryRecord: captured.record }; },
+            readiness: async () => {}, commit: async () => {},
+        });
+        assert.deepEqual(steps, [false, false]);
+    }
+});
+
+test('the restart command and both runtime launches carry the boundary', () => {
+    const read = (file) => fs.readFileSync(new URL(`../../${file}`, import.meta.url), 'utf8');
+    const restart = read('cli/commands/agentRestart.js');
+    assert.match(restart, /\{ origin: 'cli', readinessKind: 'restart',[^\n]*\.\.\.\(targetedOnly \? \{ targetedOnly \} : \{\}\) \}/);
+    assert.equal(restart.match(/\.\.\.targeted,\n/g)?.length, 2, 'a native start and a native restart');
+    assert.match(restart, /requireCurrentManifests: isSandboxRuntime\(agentRuntime\)/);
+    const manager = read('cli/sandbox/docker/agentServiceManager.js');
+    assert.match(manager, /targetedPublication: options\.targetedPublication \|\| null,\n\s+sandboxRuntime: true,\n\s+\}, \{ preparationLease: options\.preparationLease \}\);/, 'the native launch');
+    assert.match(manager, /const replacementPolicy = \{[\s\S]{0,900}?targetedPublication: options\.targetedPublication \|\| null,\n\s+\};/, 'the container launch and its adoption retry');
+    assert.equal(manager.match(/\.\.\.replacementPolicy,/g)?.length, 2);
+    assert.match(read('cli/sandbox/hardwareLimits/mpsLifecycle.mjs'), /options\.targetedPublication && client\.key === target\.key \? \{ targetedPublication: options\.targetedPublication \}/, 'the drain of the GPU target itself');
+});
+
+test('a native sandbox keeps the owner of its drain', async () => {
+    seed();
+    const publication = capture({ requireCurrentManifests: true });
+    const rotated = await locked((networkLifecycleCapability) => coordinateReplacementRuntimeIdentity({
+        containerName: container('alpha'), existingRecord: active().generation.agents[container('alpha')], reason: 'restart command',
+        networkLifecycleCapability, targetedPublication: publication, sandboxRuntime: true,
+    }));
+    assert.equal(active().generation.routing.routes.alpha.drainOwner.reason, 'replacement');
+    edge.abortEdgeRoutingPreparation(rotated.preparationLease, options);
+});
+
+test('reinstall of a qualified static agent without public hosts keeps the sign-in others inherit', async () => {
+    seed({ hosts: false });
+    const routingPath = path.join(ploinkyDir, 'routing.json');
+    const routing = readJson(routingPath);
+    routing.static.agent = 'fx/root';
+    writeJson(routingPath, routing);
+    edge.applyEdgeRoutingGeneration({ ...options, reason: 'targeted-fixture', publicationState: 'ready' });
+    const publication = capture({ containerName: container('root'), agentPath: agentDir('root'), manifest: readJson(manifestFile('root')) });
+    const rotated = await locked((networkLifecycleCapability) => coordinateReplacementRuntimeIdentity({
+        containerName: container('root'), existingRecord: active().generation.agents[container('root')], reason: 'reinstall command',
+        networkLifecycleCapability, stageAlongsidePredecessor: true, targetedPublication: publication,
+    }));
+    assert.equal(rotated.preparationLease.mode, 'additive');
+    edge.abortEdgeRoutingPreparation(rotated.preparationLease, options);
+});
+
 test('supported changes of the target are its own', () => {
     for (const change of [
         addRoute('/other/*'),

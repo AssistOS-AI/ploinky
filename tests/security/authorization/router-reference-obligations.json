@@ -4852,34 +4852,34 @@
             "statement": "} else if (action === 'disable_agent') {"
           }
         },
-        "d8a095e1215b292dc1b5b5ac6b3daf8255aa0e08ac226c01af67413b33827e23": {
+        "90d7e016043e04a38ffc06c79c280252b1123e6db8b345dc06379b364acbef1f": {
           "marketplace-repos-read.get": {
-            "line": 1231,
+            "line": 1244,
             "anchor": "const marketplacePayload = async () =>",
             "statement": "const marketplacePayload = async () => runPreparedRepositoryRead(res, () => (isRepos ? buildMarketplaceRepositories({ user: req.user, machine: verifiedAgentCaller(req) }) : agentsMarketplace()), { catalog: isRepos });"
           },
           "marketplace-agents-read.get": {
-            "line": 1200,
+            "line": 1213,
             "anchor": "...buildMarketplaceAgents(req.user, options),",
             "statement": "...buildMarketplaceAgents(req.user, options),"
           },
           "marketplace-install_repo.post": {
-            "line": 1324,
+            "line": 1337,
             "anchor": "action === 'install_repo'",
             "statement": "} else if (action === 'install_repo' || action === 'uninstall_repo') {"
           },
           "marketplace-uninstall_repo.post": {
-            "line": 1324,
+            "line": 1337,
             "anchor": "action === 'uninstall_repo'",
             "statement": "} else if (action === 'install_repo' || action === 'uninstall_repo') {"
           },
           "marketplace-enable_agent.post": {
-            "line": 1350,
+            "line": 1363,
             "anchor": "action === 'enable_agent'",
             "statement": "} else if (action === 'enable_agent') {"
           },
           "marketplace-disable_agent.post": {
-            "line": 1373,
+            "line": 1386,
             "anchor": "action === 'disable_agent'",
             "statement": "} else if (action === 'disable_agent') {"
           }

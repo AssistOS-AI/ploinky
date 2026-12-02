@@ -179,8 +179,8 @@ function currentRouterInventory(historical, readSource) {
 function marketplaceLifecycleRows(readSource) {
   const file = 'cli/server/authHandlers/marketplaceRoutes.js';
   const bytes = readSource(file);
-  const sourceBlobSha256 = 'd8a095e1215b292dc1b5b5ac6b3daf8255aa0e08ac226c01af67413b33827e23';
-  const line = 1395;
+  const sourceBlobSha256 = '90d7e016043e04a38ffc06c79c280252b1123e6db8b345dc06379b364acbef1f';
+  const line = 1408;
   const anchor = '} else if (isMarketplaceLifecycleAction(action)) {';
   assert.equal(createHash('sha256').update(bytes).digest('hex'), sourceBlobSha256, 'UNREVIEWED_MARKETPLACE_LIFECYCLE_SOURCE');
   assert.equal(bytes.toString().split('\n')[line - 1]?.trim(), anchor, 'MARKETPLACE_LIFECYCLE_STATEMENT_MISMATCH');

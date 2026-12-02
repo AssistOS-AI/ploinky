@@ -252,13 +252,29 @@ function activationFailure(error) {
         ...(dependencies.length ? { dependencies } : {}) };
 }
 
-function errorChainHasCode(error, code) {
+// Established codes of the restart and reinstall routines, which wrap them. A
+// contention or an identity change is the caller's to retry; a message of null
+// is the bounded step and cause the operation stopped at.
+const LIFECYCLE_RUNTIME_ERRORS = new Map([
+    ...['EDGE_PREPARATION_BUSY', 'EDGE_GENERATION_BUSY', 'hardware_limits_transition'].map(code => [code,
+        { status: 409, message: 'was not started because another routing or GPU change is in progress. Retry when it finishes.' }]),
+    ...['identity_changed', 'revision_conflict'].map(code => [code,
+        { status: 409, message: 'stopped because the agent or its hardware policy changed meanwhile. Refresh Marketplace and retry.' }]),
+    ['PLOINKY_AGENT_DRAINING', { status: 409, message: 'is blocked: the route of this agent is still drained. Accept the drain on the host with ploinky restart AGENT --accept-failed-drain CONTAINER_ID.' }],
+    ['TARGETED_DRAIN_FAILED', { status: 409, message: null }],
+    ['PLOINKY_READINESS_FAILED', { status: 502, message: null }],
+    ['PLOINKY_DEPS_REBUILD_RECOVERY_REQUIRED', { status: 503, message: 'activated the agent, but its dependency rebuild could not be recorded. Reinstall it again.' }],
+    ['apply_timeout', { status: 504, message: 'reached its deadline.' }],
+]);
+
+function lifecycleRuntimeError(error) {
     let current = error;
     for (let depth = 0; current && depth < 6; depth += 1) {
-        if (current.code === code) return true;
+        const contract = LIFECYCLE_RUNTIME_ERRORS.get(current.code);
+        if (contract) return { code: current.code, ...contract };
         current = current.cause;
     }
-    return false;
+    return null;
 }
 
 // What a restart or reinstall failure says, and the HTTP status of the synchronous
@@ -288,13 +304,10 @@ function lifecycleFailureDecision(label, error) {
         return { status: 503, failure: { code: code === 'PLOINKY_MARKETPLACE_ENABLE_WORKER_FAILED' ? code : 'marketplace_action_failed',
             message: withRecoveryInstruction(stopped, error), ...extra } };
     }
-    if (errorChainHasCode(error, 'PLOINKY_AGENT_DRAINING')) {
-        return { status: 409, failure: { code: 'PLOINKY_AGENT_DRAINING', ...extra,
-            message: `${label} is blocked: the route of this agent is still drained. Accept the drain on the host with ploinky restart AGENT --accept-failed-drain CONTAINER_ID.` } };
-    }
-    if (errorChainHasCode(error, 'PLOINKY_READINESS_FAILED')) {
-        return { status: 502, failure: { code: 'PLOINKY_READINESS_FAILED', ...extra,
-            message: error?.lifecycleCause ? stopped : `${label} failed: the agent did not become ready.` } };
+    const runtimeError = lifecycleRuntimeError(error);
+    if (runtimeError) {
+        return { status: runtimeError.status, failure: { code: runtimeError.code, ...extra,
+            message: runtimeError.message ? `${label} ${runtimeError.message}` : stopped } };
     }
     return { status: 500, failure: { code: 'marketplace_action_failed', message: stopped, ...extra } };
 }

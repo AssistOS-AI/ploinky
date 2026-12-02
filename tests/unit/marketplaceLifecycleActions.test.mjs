@@ -507,6 +507,12 @@ for (const action of ['restart_agent', 'reinstall_agent']) {
         assert.equal(result.status, 502);
         assert.equal(result.failure.code, 'PLOINKY_READINESS_FAILED');
         assert.match(result.failure.message, new RegExp(`^${label} `));
+        for (const [code, status] of [['EDGE_PREPARATION_BUSY', 409], ['EDGE_GENERATION_BUSY', 409], ['hardware_limits_transition', 409], ['identity_changed', 409],
+            ['revision_conflict', 409], ['TARGETED_DRAIN_FAILED', 409], ['apply_timeout', 504], ['PLOINKY_DEPS_REBUILD_RECOVERY_REQUIRED', 503]]) {
+            result = await failureOf(action, new Error('wrapped SECRET', { cause: Object.assign(new Error('inner SECRET'), { code }) }));
+            assert.deepEqual([result.status, result.failure.code], [status, code]);
+            assert.ok(!JSON.stringify(result.failure).includes('SECRET'), code);
+        }
         result = await failureOf(action, Object.assign(new Error('SECRET'), { code: 'PLOINKY_AGENT_DRAINING' }));
         assert.deepEqual([result.status, result.failure.code], [409, 'PLOINKY_AGENT_DRAINING']);
         result = await failureOf(action, Object.assign(new Error('SECRET'), { code: 'PLOINKY_MARKETPLACE_ENABLE_TIMEOUT', status: 504, recoveryRequired: true }));

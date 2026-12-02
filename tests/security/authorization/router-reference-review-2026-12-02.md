@@ -28,24 +28,24 @@ The scoped acceptance policy (`acceptance/policy.json`) and its enumerated files
 
 ## Parent status, lifecycle failures and Disable of one instance
 
-`authHandlers/marketplaceRoutes.js` moves again, from `cc961320` to `d8a095e1`. Every registered row keeps its statement and anchor; only its line moves. The prior blob entries stay as reviewed.
+`authHandlers/marketplaceRoutes.js` moves again, from `cc961320` to `90d7e016`. Every registered row keeps its statement and anchor; only its line moves. The prior blob entries stay as reviewed.
 
 | Row | From | To |
 | --- | --- | --- |
-| marketplace-repos-read.get | 1161 | 1231 |
-| marketplace-agents-read.get | 1130 | 1200 |
-| marketplace-install_repo.post, marketplace-uninstall_repo.post | 1254 | 1324 |
-| marketplace-enable_agent.post | 1280 | 1350 |
-| marketplace-disable_agent.post | 1303 | 1373 |
-| marketplace-restart_agent.post, marketplace-reinstall_agent.post | 1312 | 1395 |
+| marketplace-repos-read.get | 1161 | 1244 |
+| marketplace-agents-read.get | 1130 | 1213 |
+| marketplace-install_repo.post, marketplace-uninstall_repo.post | 1254 | 1337 |
+| marketplace-enable_agent.post | 1280 | 1363 |
+| marketplace-disable_agent.post | 1303 | 1386 |
+| marketplace-restart_agent.post, marketplace-reinstall_agent.post | 1312 | 1408 |
 
-`router-inventory.mjs` pins the two lifecycle rows to the new blob and line 1395.
+`router-inventory.mjs` pins the two lifecycle rows to the new blob and line 1408.
 
 What changed in the source, and why none of it grants authority:
 
 | Change | Authority |
 | --- | --- |
-| The parent status of an active agent is derived from its per-instance records, and the lifecycle failure answer carries one decision of status and fields for the receipt and the synchronous body | None. The same administrator-only dispatch, Origin and mutation proof, PROD refusal and route lease run before either; only the content and HTTP status of an answer change |
+| The parent status of an active agent is derived from its per-instance records, and the lifecycle failure answer carries one decision of status, established code and fields for the receipt and the synchronous body | None. The same administrator-only dispatch, Origin and mutation proof, PROD refusal and route lease run before either; only the content and HTTP status of an answer change |
 | `disable_agent` takes an optional `instance`, the container name of one enabled record of the agent | None. The caller is still the administrator, with the same proof and PROD rules. The instance must be a record of the requested agent: an unknown one is refused (409) before any mutation, and several records without an instance are refused (409). The exact record is then passed to the same `disableAgent` |
 
 The scoped acceptance policy (`acceptance/policy.json`) and its enumerated files are unchanged, and a live run of the restart, reinstall and multi-instance disable rows is pending.

@@ -3961,12 +3961,11 @@ function declaredDependencies(generation) {
 }
 
 // Everything a generation grants outside one runtime's own routes, by name.
-function authorityOutside(generation, owned) {
+function authorityOutside(generation, owned, inherited) {
     const compiled = generation.compiled;
     const foreign = (entry) => !owned.has(String(entry?.routeKey || ''));
     const withoutOwned = (map) => Object.fromEntries(Object.entries(map || {}).filter(([routeKey]) => !owned.has(routeKey)));
     const hosts = Object.keys(compiled.hosts || {}).sort();
-    const inherited = inheritedAuthRouteKeys(generation);
     return {
         'host selection': compiled.hosts,
         'host surfaces': compiled.surfaces,
@@ -4002,8 +4001,10 @@ function targetedRefusal(message, cause) {
 // A targeted publication may change only what its own runtime's routes grant.
 function assertTargetOnlyAuthority(predecessor, candidate, { routeKeys }) {
     const owned = new Set(routeKeys);
-    const before = authorityOutside(predecessor, owned);
-    const after = authorityOutside(candidate, owned);
+    // A staged candidate runs under its own container name, so which routes other agents inherit from is the predecessor's.
+    const inherited = inheritedAuthRouteKeys(predecessor);
+    const before = authorityOutside(predecessor, owned, inherited);
+    const after = authorityOutside(candidate, owned, inherited);
     const changed = Object.keys(before).filter((label) => stableStringify(before[label]) !== stableStringify(after[label]));
     if (changed.length) {
         throw targetedRefusal(`The updated manifest also changes the routing of other agents (${changed.join(', ')}), so it was not applied here. `
