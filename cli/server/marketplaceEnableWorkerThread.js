@@ -8,6 +8,9 @@ import { withHeldOrAcquiredWorkspaceMutationLease } from '../utils/runtime/maint
 import { withDependencyRefresh } from '../utils/dependencies/dependencyRefresh.mjs';
 import { readAgentRegistrySnapshot } from '../utils/agentRegistrySnapshot.js';
 import { lifecycleFailureCause, resolveLifecycleInstance } from './authHandlers/marketplaceAgentLifecycle.mjs';
+import { delegatedTargetAgentDir, normalizeDelegatedLifecycleOption, recheckDelegatedSources } from '../sandbox/delegatedLifecycle.mjs';
+import { loadActiveEdgeRoutingGeneration } from '../sandbox/edgeGeneration.js';
+import { PLOINKY_WORKSPACE_ROOT } from '../utils/config.js';
 
 function boundedString(value, fallback = '') {
     const text = String(value || '').trim();
@@ -66,9 +69,17 @@ export function serializeLifecycleError(error) {
     return { ...serializeError(refusal), marketplaceRefusal: true };
 }
 
+// The current verified generation, or null when none is active.
+function activeGenerationSnapshot() {
+    try { return loadActiveEdgeRoutingGeneration().generation; } catch (_) { return null; }
+}
+
 // One restart or reinstall, under the workspace lease its caller holds. The
 // instance is resolved here, under that lease, so a change that finished while
 // this request waited is seen; the routine itself gets the exact registry key.
+// A delegated request (an agent acting for a working folder) is checked again
+// here: the scope rule on the current generation's route of that instance, with
+// sources identical to the ones admitted when the request arrived.
 export async function runMarketplaceLifecycleRequest(data, {
     loadRegistry = readAgentRegistrySnapshot,
     loadRestart = async () => (await import('../commands/agentRestart.js')).restartEnabledAgent,
@@ -76,11 +87,22 @@ export async function runMarketplaceLifecycleRequest(data, {
         const { reinstallAgent } = await import('../commands/workspaceUtil.js');
         return reinstallFromRouter(reinstallAgent);
     },
+    loadSnapshot = activeGenerationSnapshot,
+    workspaceRoot = PLOINKY_WORKSPACE_ROOT,
 } = {}) {
+    const delegatedLifecycle = data?.delegatedLifecycle === undefined ? null : normalizeDelegatedLifecycleOption(data.delegatedLifecycle);
     const target = { agentRef: boundedString(data?.agentRef), alias: boundedString(data?.alias) };
-    const { containerName } = resolveLifecycleInstance(loadRegistry(), target);
+    const { containerName, record } = resolveLifecycleInstance(loadRegistry(), target);
+    if (delegatedLifecycle) {
+        recheckDelegatedSources({
+            workingFolder: delegatedLifecycle.workingFolder, workspaceRoot,
+            agentDir: delegatedTargetAgentDir(loadSnapshot(), containerName),
+            agentRef: `${record.repoName}/${record.agentName}`,
+            callerPrincipal: delegatedLifecycle.callerPrincipal, admitted: delegatedLifecycle.admitted,
+        });
+    }
     const run = data.action === 'restart' ? await loadRestart() : await loadReinstall();
-    await run(containerName, { targetedOnly: true });
+    await run(containerName, delegatedLifecycle ? { targetedOnly: true, delegatedLifecycle } : { targetedOnly: true });
     return { ...target, containerName: resolveLifecycleInstance(loadRegistry(), target).containerName };
 }
 

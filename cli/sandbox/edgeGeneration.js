@@ -673,6 +673,14 @@ export function agentExecConsumersOf(generation) {
     return collectRouterAccessConsumers(generation?.routing || {}, generation?.manifests || {}, generation?.agents || {}, 'agentExec');
 }
 
+// Agents whose manifest sets routerAccess.agentLifecycle may ask for the Restart or Reinstall of an
+// agent whose sources are inside a working folder they supply. Like agentExec, the holders are derived
+// from the verified generation when a request arrives and are not stored in compiled.security; the
+// caller rule also requires each holder's source to be a managed repository checkout.
+export function agentLifecycleConsumersOf(generation) {
+    return collectRouterAccessConsumers(generation?.routing || {}, generation?.manifests || {}, generation?.agents || {}, 'agentLifecycle');
+}
+
 function collectRouterAccessConsumers(routing, manifests, agents, field) {
     const consumers = [];
     for (const [routeKey, route] of Object.entries(routing.routes || {})) {
@@ -1383,6 +1391,8 @@ function compileGeneration({ routing, policy, desired, agents, manifests }, work
     const normalizedDesired = normalizeDesired(desired);
     const hostNetworkCapabilities = collectManifestHostNetworkCapabilities(routing, manifests, agents);
     const workspaceLogConsumers = collectWorkspaceLogConsumers(routing, manifests, agents);
+    // Validated like workspaceLogs; the holders are derived per request, so nothing is stored.
+    collectRouterAccessConsumers(routing, manifests, agents, 'agentLifecycle');
     const turnCredentialConsumers = (normalizedDesired.turn?.credentialConsumers || []).flatMap((agentRef) => (
         resolvePrivateRouteMembers(resolveAgentRoute(agentRef, routing), agents)
     ));
@@ -3990,6 +4000,10 @@ function authorityOutside(generation, owned, inherited) {
         'host networking': [(compiled.security?.hostNetworkCapabilities || []).filter(foreign),
             (compiled.security?.hostNetworkCapabilities || []).some((entry) => !foreign(entry))],
         'agent execution access': agentExecConsumersOf(generation).filter(foreign),
+        // Not filtered to other routes: a targeted action may not give its own route this capability
+        // either. Only whether the own route holds it is compared, so its rotated identity is not a change.
+        'agent lifecycle access': [agentLifecycleConsumersOf(generation).filter(foreign),
+            agentLifecycleConsumersOf(generation).some((entry) => !foreign(entry))],
         'host services': hosts.map((host) => {
             const services = edgeHostServiceRoutes(generation, host);
             return [services.agentMcpRoutes.filter((routeKey) => !owned.has(routeKey)), services.dependencyHttpRoutes.filter(foreign)];

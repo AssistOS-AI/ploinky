@@ -14,6 +14,19 @@ import {
     createAgentWorkDir
 } from '../workspaceStructure.js';
 import { PLOINKY_WORKSPACE_ROOT } from '../config.js';
+import { TargetedLifecycleRefusal } from '../../sandbox/targetedLifecycle.mjs';
+
+// A delegated restart or reinstall passes `hostHooks: 'refuse'`: no host hook
+// runs. Each function checks the profile configuration it read itself,
+// immediately before the hook would run, and throws the refusal so it reaches
+// the caller with its own code instead of becoming an error string.
+export const HOST_HOOK_REFUSED_MESSAGE = 'This agent declares a command that runs on the host, so it must be restarted by a person from the Marketplace.';
+
+function refuseDeclaredHostHook(hostHooks, value) {
+    if (hostHooks === undefined) return;
+    if (hostHooks !== 'refuse') throw new TypeError(`unsupported hostHooks option '${hostHooks}'`);
+    if (value !== undefined && value !== null) throw new TargetedLifecycleRefusal('host_hook_refused', HOST_HOOK_REFUSED_MESSAGE);
+}
 
 const HOST_AGENT_LIB_DIR = path.resolve(import.meta.dirname, '../../../Agent');
 
@@ -318,7 +331,8 @@ export function runProfileLifecycle(agentName, profileName, options = {}) {
         manifest,
         skipContainer = false,
         skipInstallHooks = false,  // Skip steps 6-10 if install already ran in temp container
-        verbose = false
+        verbose = false,
+        hostHooks,
     } = options;
 
     const steps = [];
@@ -387,6 +401,7 @@ export function runProfileLifecycle(agentName, profileName, options = {}) {
     }
 
     // Step 5: hosthook_aftercreation [HOST]
+    refuseDeclaredHostHook(hostHooks, profileConfig.hosthook_aftercreation);
     if (profileConfig.hosthook_aftercreation) {
         log('[lifecycle] Step 5: Running hosthook_aftercreation...');
         const hookPath = path.join(agentPath || '', profileConfig.hosthook_aftercreation);
@@ -450,6 +465,7 @@ export function runProfileLifecycle(agentName, profileName, options = {}) {
     }
 
     // Step 11: hosthook_postinstall [HOST]
+    refuseDeclaredHostHook(hostHooks, profileConfig.hosthook_postinstall);
     if (profileConfig.hosthook_postinstall) {
         console.log(`[hosthook_postinstall] Running for profile '${profileName}'...`);
         const hookPath = path.join(agentPath || '', profileConfig.hosthook_postinstall);
@@ -490,7 +506,8 @@ export function runProfileLifecycle(agentName, profileName, options = {}) {
  * @param {string} profileName - The profile name (optional, defaults to active profile)
  * @returns {{ success: boolean, errors: string[] }}
  */
-export function runPreContainerLifecycle(agentName, repoName, agentPath, profileName) {
+export function runPreContainerLifecycle(agentName, repoName, agentPath, profileName, { hostHooks } = {}) {
+    refuseDeclaredHostHook(hostHooks, undefined);
     const errors = [];
 
     try {
@@ -512,6 +529,7 @@ export function runPreContainerLifecycle(agentName, repoName, agentPath, profile
     // files, such as WebMeet's LiveKit configs.
     try {
         const profileConfig = getProfileConfig(`${repoName}/${agentName}`, profileName) || {};
+        refuseDeclaredHostHook(hostHooks, profileConfig.preinstall);
         if (profileConfig.preinstall) {
             if (hasPreinstallRunInProcess(agentName, repoName, profileName)) {
                 debugLog(`[lifecycle] Skipping preinstall [HOST] for ${agentName} (already run)`);
@@ -540,6 +558,7 @@ export function runPreContainerLifecycle(agentName, repoName, agentPath, profile
             }
         }
     } catch (err) {
+        if (err instanceof TargetedLifecycleRefusal) throw err;
         errors.push(`preinstall hook error: ${err.message}`);
     }
 
@@ -562,7 +581,7 @@ export function runPreContainerLifecycle(agentName, repoName, agentPath, profile
  * @returns {{ success: boolean, errors: string[] }}
  */
 export function runPostStartLifecycle(containerName, agentName, profileName, options = {}) {
-    const { repoName, agentPath, verbose = false } = options;
+    const { repoName, agentPath, verbose = false, hostHooks } = options;
     const errors = [];
     const log = verbose ? console.log : debugLog;
 
@@ -602,6 +621,7 @@ export function runPostStartLifecycle(containerName, agentName, profileName, opt
     }
 
     // Host postinstall hook
+    refuseDeclaredHostHook(hostHooks, profileConfig.hosthook_postinstall);
     if (profileConfig.hosthook_postinstall && agentPath) {
         log('[lifecycle] Running hosthook_postinstall...');
         const hookPath = path.join(agentPath, profileConfig.hosthook_postinstall);

@@ -132,6 +132,8 @@ import {
   retireAbandonedWorkspaceStartPreparation,
   withEdgeGenerationApplyLock,
 } from '../sandbox/edgeGeneration.js';
+import { DELEGATED_CONTAINER_RUNTIMES, assertDelegatedAtUse, delegatedLifecycleRefusal, normalizeDelegatedLifecycleOption } from '../sandbox/delegatedLifecycle.mjs';
+import { readAppliedObservation } from '../sandbox/hardwareLimits/runtimeState.mjs';
 import { applyEdgeRoutingGeneration } from '../sandbox/coordinatedEdgeApply.js';
 import { readRuntimeCandidate, retireRuntimeCandidate } from '../sandbox/runtimeCandidateStore.js';
 import {
@@ -4500,7 +4502,11 @@ async function runShell(agentName) {
 // process a reinstall would otherwise have to probe for and start, and for one
 // instance only (`targetedOnly`): it is refused rather than removing the runtime
 // first or changing any other agent.
-async function reinstallAgent(agentName, { routerRunning = false, targetedOnly = false } = {}) {
+// `delegatedLifecycle` (an agent acting for a working folder) also requires the
+// admitted sources and refuses host hooks, host sandboxes, privileges and GPUs.
+async function reinstallAgent(agentName, { routerRunning = false, targetedOnly = false, delegatedLifecycle: delegatedInput } = {}) {
+    const delegatedLifecycle = delegatedInput === undefined ? null : normalizeDelegatedLifecycleOption(delegatedInput);
+    if (delegatedLifecycle && !targetedOnly) throw new Error('A delegated reinstall must be targeted.');
     const routerPort = resolvePersistedRouterPort();
     if (!agentName) { throw new Error('Usage: reinstall <name> | reinstall agent <name>'); }
 
@@ -4551,6 +4557,8 @@ async function reinstallAgent(agentName, { routerRunning = false, targetedOnly =
     });
 
     const agentRuntime = getRuntimeForAgent(manifest);
+    // A host sandbox is spawned directly, so a delegated reinstall refuses it before any lock.
+    if (delegatedLifecycle && !DELEGATED_CONTAINER_RUNTIMES.includes(agentRuntime)) throw delegatedLifecycleRefusal('runtime_unsupported');
 
     // Failed installations may have no runtime. The shared runtime manager
     // validates ownership and recreates missing, stopped, or running agents.
@@ -4586,6 +4594,21 @@ async function reinstallAgent(agentName, { routerRunning = false, targetedOnly =
                 containerName, agentPath: path.dirname(resolved.manifestPath), manifest, requireCurrentManifests: isSandboxRuntime(agentRuntime),
               })
               : null;
+            // Under the lease and both locks, on the manifest and admission read
+            // before them (the objects this reinstall launches with), before any
+            // request or replacement: the sources are still the admitted ones and
+            // the agent declares no host hook, privilege or GPU.
+            if (delegatedLifecycle) {
+              assertDelegatedAtUse({
+                delegatedLifecycle, workspaceRoot: PLOINKY_WORKSPACE_ROOT, agentDir: path.dirname(resolved.manifestPath),
+                agentRef: `${registryRecord.record.repoName}/${registryRecord.record.agentName}`,
+                profileConfig: directAdmission.profileResolution.profileConfig, runtime: agentRuntime,
+                descriptor: directAdmission.runtimeAdmission.descriptor,
+                mpsGeneration: registryRecord.record.containerId
+                  ? readAppliedObservation(containerName, registryRecord.record.containerId)?.mpsGeneration || null
+                  : null,
+              });
+            }
             // One exact logical registration gets a persistent desired rebuild
             // request (reused while it is still pending or failed). Its runtime
             // then builds from empty npm state, bypassing seeds.
@@ -4655,6 +4678,7 @@ async function reinstallAgent(agentName, { routerRunning = false, targetedOnly =
                 networkLifecycleCapability,
                 stageAlongsidePredecessor,
                 ...(targetedOnly ? { targetedOnly, targetedPublication, readinessKind: 'reinstall' } : {}),
+                ...(delegatedLifecycle ? { delegatedLifecycle } : {}),
                 // The registration read before the call (and re-verified under
                 // the locks above) is the runtime a reinstall replaces.
                 expectedPredecessor: registryRecord?.record?.instanceId && registryRecord?.record?.enableGeneration

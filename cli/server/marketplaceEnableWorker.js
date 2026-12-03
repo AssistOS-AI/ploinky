@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { resolveNoWaitBarrierTimeouts } from '../commands/noWaitProtocol.js';
 import { validateHardwareOutcome } from '../sandbox/hardwareLimits/errors.mjs';
 import { retainWorkspaceMutationLeaseForRecovery } from '../utils/runtime/maintenanceLocks.js';
+import { normalizeDelegatedLifecycleOption } from '../sandbox/delegatedLifecycle.mjs';
 
 const MARKETPLACE_ENABLE_WORKER_URL = new URL('./marketplaceEnableWorkerThread.js', import.meta.url);
 export const MARKETPLACE_ENABLE_RECOVERY_INSTRUCTION = 'Workspace recovery is required: child processes or installer runtimes may still run. '
@@ -54,16 +55,32 @@ export function runMarketplaceEnableWorker({ agentRef, mode, alias, profile, ifM
     }, `marketplace-enable:${operationId}`, options);
 }
 
+// The delegated option travels to the thread as validated plain data, and only
+// when it is given: without it the worker data is exactly as before. Only an
+// absent option means none; null or any other value must be a valid option.
+function delegatedWorkerData(delegatedLifecycle) {
+    if (delegatedLifecycle === undefined) return {};
+    const { workingFolder, callerPrincipal, admitted } = normalizeDelegatedLifecycleOption(delegatedLifecycle);
+    const identity = (value) => (value ? { path: value.path, dev: value.dev, ino: value.ino } : null);
+    return { delegatedLifecycle: { workingFolder, callerPrincipal, admitted: {
+        agentDir: identity(admitted.agentDir), codePath: identity(admitted.codePath), skillsPath: identity(admitted.skillsPath),
+    } } };
+}
+
 // Restart or reinstall one enabled instance, in the same kind of worker.
-export function runMarketplaceRestartWorker({ agentRef, alias }, options = {}) {
+export function runMarketplaceRestartWorker({ agentRef, alias, delegatedLifecycle }, options = {}) {
+    let delegated;
+    try { delegated = delegatedWorkerData(delegatedLifecycle); } catch (error) { return Promise.reject(error); }
     const operationId = randomUUID();
-    return runLifecycleWorker({ action: 'restart', operationId, agentRef: String(agentRef || ''), alias: String(alias || '') },
+    return runLifecycleWorker({ action: 'restart', operationId, agentRef: String(agentRef || ''), alias: String(alias || ''), ...delegated },
         `marketplace-restart:${operationId}`, options);
 }
 
-export function runMarketplaceReinstallWorker({ agentRef, alias }, options = {}) {
+export function runMarketplaceReinstallWorker({ agentRef, alias, delegatedLifecycle }, options = {}) {
+    let delegated;
+    try { delegated = delegatedWorkerData(delegatedLifecycle); } catch (error) { return Promise.reject(error); }
     const operationId = randomUUID();
-    return runLifecycleWorker({ action: 'reinstall', operationId, agentRef: String(agentRef || ''), alias: String(alias || '') },
+    return runLifecycleWorker({ action: 'reinstall', operationId, agentRef: String(agentRef || ''), alias: String(alias || ''), ...delegated },
         `marketplace-reinstall:${operationId}`, options);
 }
 

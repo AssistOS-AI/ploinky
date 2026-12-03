@@ -37,6 +37,8 @@ import { createMpsStateStore } from './mps.mjs';
 import { verifyMpsRuntimeObservation } from './mpsRuntimeObservation.mjs';
 import { resolveManifestImage } from '../../utils/security/secretVars.js';
 import { inApplyStep, markApplyStep, describeApplyCause, formatApplyCause } from './applyCause.mjs';
+import { assertDelegatedAtUse, delegatedLifecycleRefusal, normalizeDelegatedLifecycleOption } from '../delegatedLifecycle.mjs';
+import { PLOINKY_WORKSPACE_ROOT } from '../../utils/config.js';
 
 const APPLY_FAILED_FIX = 'This exact instance was not applied. Reload its state and retry.';
 function failure(code, message, status = 409) { return new HardwareStoreError(message, { code, status }); }
@@ -227,6 +229,7 @@ export async function reconcileExactHardwareInstance(captured, {
     authorize = () => true, isCancelled = () => false, mpsLaunch = null, onMpsPlan = () => {}, onMpsResult = () => {},
     acceptedFailedDrain: acceptedFailedDrainInput = null,
     targetedOnly = false, targetedPublication = null, readinessKind = 'reinstall',
+    delegatedLifecycle: delegatedLifecycleInput,
 } = {}, {
     loadRegistry = readAgentRegistrySnapshot, loadPlan = readPlan, readPolicy = defaultPolicy,
     policyCheck = assertHardwareApplyInputs, maintenance = withMaintenanceLock, network = withNetworkLifecycleLock,
@@ -237,11 +240,18 @@ export async function reconcileExactHardwareInstance(captured, {
     loadRouting = readRoutingConfig, publishUnavailable = mergeRoutingConfig,
     withdrawUnavailable = withdrawUnavailableRuntime,
     retireUnavailable = retireExactAgentRuntimePredecessor,
+    atUseCheck = assertDelegatedAtUse, workspaceRoot = PLOINKY_WORKSPACE_ROOT,
 } = {}) {
     // Only an operator's CLI restart may accept a refused drain; Apply and the
     // GPU/MPS cohort never carry that acceptance.
     const acceptedFailedDrain = normalizeAcceptedFailedDrain(acceptedFailedDrainInput);
     if (acceptedFailedDrain && origin !== 'cli') throw acceptanceRefused('Only the CLI restart of one agent may accept a refused targeted drain.');
+    // A delegated restart (an agent acting for a working folder) is one-instance only and never accepts a refused drain.
+    // Only an absent option means none; anything else must be a valid option.
+    const delegatedLifecycle = delegatedLifecycleInput === undefined ? null : normalizeDelegatedLifecycleOption(delegatedLifecycleInput);
+    if (delegatedLifecycle && (!targetedOnly || acceptedFailedDrain || hasMpsLaunch(mpsLaunch))) {
+        throw new Error('A delegated restart must be targeted, without an accepted drain or an MPS launch.');
+    }
     let capturedToken = expectedToken;
     const checkPolicy = () => {
         if (isCancelled() || Date.now() >= deadline) throw failure('apply_timeout', `The deadline for ${captured.key} expired.`, 504);
@@ -275,7 +285,19 @@ export async function reconcileExactHardwareInstance(captured, {
                     : capturePublication({ containerName: captured.key, agentPath: plan.agentPath, manifest: plan.manifest }))
                 : null;
             const priorMps = readAppliedObservation(captured.key, captured.record.containerId);
+            // Under the lease and both locks, on the plan, profile and descriptor this restart uses, before anything is
+            // drained: the target's sources are still the admitted ones and it declares no host hook, privilege or GPU.
+            if (delegatedLifecycle) {
+                atUseCheck({
+                    delegatedLifecycle, workspaceRoot, agentDir: plan.agentPath,
+                    agentRef: `${captured.record.repoName}/${captured.record.agentName}`,
+                    profileConfig: plan.profileResolution?.profileConfig, runtime: plan.runtime,
+                    descriptor: plan.runtimeAdmission?.descriptor, mpsGeneration: priorMps?.mpsGeneration || null,
+                });
+            }
             if (!hasMpsLaunch(mpsLaunch) && (plan.runtimeAdmission?.descriptor?.hardwareGpu || priorMps?.mpsGeneration)) {
+                // The MPS cohort path never carries the option: it is refused, not dropped.
+                if (delegatedLifecycle) throw delegatedLifecycleRefusal('runtime_privilege_refused');
                 if (acceptedFailedDrain) throw acceptanceRefused(`A refused targeted drain of GPU/MPS client ${captured.key} cannot be accepted by restart.`);
                 phase = 'mps-coordination';
                 return await coordinate({ target: captured, options: { origin, expectedToken: capturedToken, deadline, authorize, isCancelled, onMpsPlan, onMpsResult, networkLifecycleCapability: capability, readinessKind,
@@ -313,6 +335,7 @@ export async function reconcileExactHardwareInstance(captured, {
                 beforeHardwareMutation: checkPolicy,
                 mpsLaunch,
                 ...(publication ? { targetedOnly, targetedPublication: publication } : {}),
+                ...(delegatedLifecycle ? { delegatedLifecycle } : {}),
             });
             if (mpsLaunch && gpuClient) trackMpsRuntimePending(result, { mpsLaunch, key: captured.key });
             phase = 'readiness';
