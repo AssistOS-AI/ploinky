@@ -262,6 +262,7 @@ export function buildRuntimeLogArgs({
     follow = false,
     lineCount = 200,
     initialLines = 10,
+    timestamps = false,
 }) {
     if (!SUPPORTED_LOG_RUNTIMES.includes(runtime)) {
         throw logRuntimeError(`'${runtime}' is not one supported log runtime`);
@@ -269,8 +270,9 @@ export function buildRuntimeLogArgs({
     if (!IMMUTABLE_CONTAINER_ID.test(String(containerId || ''))) {
         throw logRuntimeError('runtime logs require one immutable 64-hex container id');
     }
-    return follow
-        ? ['logs', '--follow', '--tail', String(initialLines), containerId]
+    if (follow) return ['logs', '--follow', '--tail', String(initialLines), containerId];
+    return timestamps
+        ? ['logs', '--timestamps', '--tail', String(lineCount), containerId]
         : ['logs', '--tail', String(lineCount), containerId];
 }
 
@@ -282,6 +284,7 @@ export function runRuntimeLogs({
     follow = false,
     lineCount = 200,
     initialLines = 10,
+    timestamps = false,
     byteLimit = MAX_LAST_OUTPUT_BYTES,
     signal,
     output = process.stdout,
@@ -290,7 +293,7 @@ export function runRuntimeLogs({
     setTimeoutImpl = setTimeout,
     clearTimeoutImpl = clearTimeout,
 } = {}) {
-    const args = buildRuntimeLogArgs({ runtime, containerId, follow, lineCount, initialLines });
+    const args = buildRuntimeLogArgs({ runtime, containerId, follow, lineCount, initialLines, timestamps });
     return new Promise((resolve, reject) => {
         let child;
         try {

@@ -1,0 +1,4 @@
+2026-12-03T12:00:00.000000001Z err one nanosecond
+2026-12-03T12:00:00.505Z err after half
+2026-12-03T12:00:00.51Z err after 505
+2026-12-03T14:00:00.7+02:00 err offset seven tenths

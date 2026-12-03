@@ -1,0 +1,4 @@
+2026-12-03T12:00:00Z out whole second
+2026-12-03T12:00:00.5Z out half second
+2026-12-03T12:00:00.6Z out six tenths
+2026-12-03T12:00:01.000000001Z out one nanosecond late

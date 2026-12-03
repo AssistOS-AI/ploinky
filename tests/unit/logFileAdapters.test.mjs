@@ -412,6 +412,39 @@ test('runtime log arguments are exact and unknown runtimes are rejected before s
     }
 });
 
+test('timestamped runtime log arguments are exact and leave the default and follow forms unchanged', async () => {
+    const containerId = 'e'.repeat(64);
+    assert.deepEqual(
+        buildRuntimeLogArgs({ runtime: 'podman', containerId, lineCount: 500, timestamps: true }),
+        ['logs', '--timestamps', '--tail', '500', containerId],
+    );
+    assert.deepEqual(
+        buildRuntimeLogArgs({ runtime: 'podman', containerId, lineCount: 500, timestamps: false }),
+        ['logs', '--tail', '500', containerId],
+    );
+    assert.deepEqual(
+        buildRuntimeLogArgs({ runtime: 'docker', containerId, follow: true, initialLines: 10, timestamps: true }),
+        ['logs', '--follow', '--tail', '10', containerId],
+    );
+    const child = fakeRuntimeChild();
+    const spawned = [];
+    const promise = runRuntimeLogs({
+        runtime: 'docker',
+        containerId,
+        lineCount: 7,
+        timestamps: true,
+        output: collector(),
+        errorOutput: collector(),
+        spawnImpl: (command, args) => {
+            spawned.push({ command, args });
+            return child;
+        },
+    });
+    child.emit('close', 0, null);
+    assert.equal(await promise, 0);
+    assert.deepEqual(spawned, [{ command: 'docker', args: ['logs', '--timestamps', '--tail', '7', containerId] }]);
+});
+
 // Plain emitters keep 'data' delivery synchronous so each test controls the
 // exact interleaving of output chunks, signals, and the terminal 'close'.
 function fakeRuntimeChild() {
