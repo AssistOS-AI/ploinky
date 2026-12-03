@@ -56,6 +56,7 @@ const MARKETPLACE_TARGET = 'ploinky-router';
 const MARKETPLACE_READ_TOOL = 'marketplace.read';
 const MARKETPLACE_ENABLE_TOOL = 'marketplace.enable_agent';
 const DEFAULT_AGENT_START_TIMEOUT_MS = 180000;
+const DEFAULT_MARKETPLACE_TIMEOUT_MS = 30000;
 const AGENT_START_POLL_INTERVAL_MS = 250;
 const TASK_POLL_INTERVAL_MS = (() => {
     try {
@@ -162,17 +163,39 @@ function marketplaceToolForRequest(method, body) {
         : MARKETPLACE_READ_TOOL;
 }
 
-export function requestMarketplace(method = 'GET', body = null, descriptor, resource = '', { raw = false } = {}) {
+// Request headers a caller may not set: they are bound to the signed request.
+const RESERVED_MARKETPLACE_HEADERS = new Set(['host', 'authorization', 'content-length', 'content-type', 'transfer-encoding']);
+
+function callerMarketplaceHeaders(headers) {
+    if (!headers || typeof headers !== 'object') return {};
+    return Object.fromEntries(Object.entries(headers)
+        .filter(([name]) => !RESERVED_MARKETPLACE_HEADERS.has(String(name).toLowerCase())));
+}
+
+// `query` is signed and sent as one string; the operation path itself never carries it.
+// `rawResponse` resolves `{ status, body }` for any HTTP status instead of rejecting on an error body.
+export function requestMarketplace(method = 'GET', body = null, descriptor, resource = '', {
+    raw = false,
+    query,
+    headers,
+    timeoutMs,
+    tool: toolOverride,
+    rawResponse = false,
+} = {}) {
     const verified = trustedDescriptor(descriptor);
     const requestPath = MARKETPLACE_PATH + (resource ? `/${resource}` : '');
     const url = resolveGeneratedRouterOperation(verified, requestPath);
     const httpModule = url.protocol === 'https:' ? https : http;
     const payload = body ? Buffer.from(JSON.stringify(body), 'utf8') : Buffer.alloc(0);
-    const tool = marketplaceToolForRequest(method, body);
+    const tool = typeof toolOverride === 'string' && toolOverride ? toolOverride : marketplaceToolForRequest(method, body);
+    const queryString = new URLSearchParams(query).toString();
+    const requestTimeoutMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+        ? Math.floor(Number(timeoutMs))
+        : DEFAULT_MARKETPLACE_TIMEOUT_MS;
     const assertion = signAgentHttpAssertion({
         method,
         path: requestPath,
-        query: '',
+        query: queryString,
         body: payload,
         targetAgent: MARKETPLACE_TARGET,
         tool,
@@ -182,9 +205,10 @@ export function requestMarketplace(method = 'GET', body = null, descriptor, reso
         const req = httpModule.request({
             hostname: url.hostname,
             port: url.port || (url.protocol === 'https:' ? 443 : 80),
-            path: requestPath,
+            path: queryString ? `${requestPath}?${queryString}` : requestPath,
             method,
             headers: {
+                ...callerMarketplaceHeaders(headers),
                 host: getRouterAuthority(verified),
                 accept: 'application/json',
                 authorization: `Bearer ${assertion}`,
@@ -200,6 +224,10 @@ export function requestMarketplace(method = 'GET', body = null, descriptor, reso
                 const text = Buffer.concat(chunks).toString('utf8');
                 let json = null;
                 try { json = text ? JSON.parse(text) : null; } catch { json = null; }
+                if (rawResponse) {
+                    resolve({ status: Number(res.statusCode || 0), body: json });
+                    return;
+                }
                 if ((res.statusCode || 0) >= 400 || !json || json.ok === false) {
                     const detail = json?.message || json?.error || text || `HTTP ${res.statusCode}`;
                     const error = new Error(`Marketplace request failed: ${String(detail).slice(0, 300)}`);
@@ -216,7 +244,7 @@ export function requestMarketplace(method = 'GET', body = null, descriptor, reso
                 resolve(raw ? json : (json.marketplace || json));
             });
         });
-        req.setTimeout(30000, () => req.destroy(new Error('Repository request timed out')));
+        req.setTimeout(requestTimeoutMs, () => req.destroy(new Error('Repository request timed out')));
         req.on('error', reject);
         if (payload.length) req.write(payload);
         req.end();

@@ -30,6 +30,21 @@ const { TargetedLifecycleRefusal } = await import('../../cli/sandbox/targetedLif
 const { dependencyRefreshOperation } = await import('../../cli/utils/dependencies/dependencyRefresh.mjs');
 const { classifyLeaseOperation } = await import('../../cli/sandbox/activationRecords.mjs');
 const { HardwareLimitsError, HARDWARE_UNENFORCEABLE, HARDWARE_DEPENDENCY_BLOCKED } = await import('../../cli/sandbox/hardwareLimits/errors.mjs');
+const { signAgentHttpAssertion } = await import('../../Agent/lib/agentAssertion.mjs');
+const { deriveAgentRequestSecret } = await import('../../cli/utils/security/masterKey.js');
+const { createMarketplaceLifecycleRecords } = await import('../../cli/server/authHandlers/marketplaceLifecycleRecords.mjs');
+// The record of each outcome stays in this workspace; its writes finish before the workspace is removed.
+const lifecycleRecords = createMarketplaceLifecycleRecords({ file: path.join(workspace, '.ploinky', 'data', 'lifecycle-records.json'), warn: () => {} });
+
+// A valid assertion of an agent that holds no lifecycle capability, over the exact body bytes.
+function verifiedAssertion(body) {
+    const caller = 'agent:repo/caller';
+    return signAgentHttpAssertion({
+        method: 'POST', path: '/api/marketplace/agents', body: Buffer.from(JSON.stringify(body ?? {})),
+        targetAgent: 'ploinky-router', tool: `marketplace.${body.action}`,
+        env: { PLOINKY_AGENT_ID: caller, PLOINKY_AGENT_SECRET: deriveAgentRequestSecret(caller) },
+    });
+}
 
 const sessions = {
     'admin-a': { sessionId: 'admin-a', user: { id: 'admin-a', roles: ['admin'] } },
@@ -40,7 +55,8 @@ const originalConfigured = authService.isConfigured;
 const originalValidate = authService.validateSession;
 authService.isConfigured = () => true;
 authService.validateSession = async (id) => sessions[id] || null;
-test.after(() => {
+test.after(async () => {
+    await lifecycleRecords.flush();
     authService.isConfigured = originalConfigured;
     authService.validateSession = originalValidate;
     process.chdir(previousCwd);
@@ -75,7 +91,7 @@ async function send({ method = 'POST', body, session = 'admin-a', prod = false, 
     const req = Readable.from(method === 'GET' ? [] : [Buffer.from(JSON.stringify(body ?? {}))]);
     req.method = method;
     req.headers = { host: 'explorer.example.test', origin: 'https://explorer.example.test', ...(wait ? {} : { prefer: 'respond-async' }) };
-    if (bearer) req.headers.authorization = 'Bearer not-a-real-assertion';
+    if (bearer) req.headers.authorization = `Bearer ${bearer === true ? 'not-a-real-assertion' : bearer}`;
     else {
         req.headers.cookie = `${SSO_AUTH_COOKIE_NAME}=${session}`;
         req.session = sessions[session];
@@ -99,6 +115,8 @@ async function send({ method = 'POST', body, session = 'admin-a', prod = false, 
             return lifecycle.admitLifecycleTarget(target, { loadRegistry, readManifest, isDraining });
         },
         readProd: () => prod,
+        lifecycleRecords,
+        logLifecycle: () => {},
     });
     return { res, calls };
 }
@@ -166,7 +184,10 @@ for (const action of ['restart_agent', 'reinstall_agent']) {
             [{ session: 'member' }, 403, 'admin_required'],
             [{ session: 'absent', csrf: false }, 401, 'not_authenticated'],
             [{ csrf: false }, 403, undefined],
-            [{ bearer: true }, 403, 'agent_action_forbidden'],
+            // An assertion that does not verify is refused first; a verified agent
+            // without the lifecycle capability in the generation is refused by the caller rule.
+            [{ bearer: true }, 401, 'agent_assertion_rejected'],
+            [{ bearer: verifiedAssertion(body) }, 403, 'agent_action_forbidden'],
         ]) {
             const { res, calls } = await send({ ...input, body });
             assert.equal(res.status, status, JSON.stringify([input, res.body]));

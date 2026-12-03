@@ -10,7 +10,7 @@ import * as reposSvc from '../../utils/repos.js';
 import { resolveSkillRepositorySource } from '../../utils/skillRepositorySource.js';
 import { listAgentRepositoryNames, workspaceAgentRepositoryPath, runWithRepositoryResolutionScope } from '../../utils/agentRepositorySource.mjs';
 import { prefetchWorkspaceRepositoryOrigins } from '../../utils/repositorySource.mjs';
-import { PLOINKY_WORKSPACE_ROOT } from '../../utils/config.js';
+import { PLOINKY_WORKSPACE_ROOT, REPOS_DIR } from '../../utils/config.js';
 import * as agentsSvc from '../../utils/agents.js';
 import * as workspaceSvc from '../../utils/workspace.js';
 import { collectAgentRuntimeStates } from '../../sandbox/agentRuntimeState.js';
@@ -30,7 +30,7 @@ import {
 import { collectAgentsSummary } from '../../utils/status.js';
 import { isAdminUser } from '../auth/localService.js';
 import { publishAuthenticatedRequestDecision } from '../auth/authenticatedRequestEvents.mjs';
-import { projectMarketplaceAgent, projectMarketplaceRepository, projectRepositorySource } from './marketplaceProjection.js';
+import { projectMarketplaceAgent, projectMarketplaceRepository, projectRepositorySource, withoutLastLifecycle } from './marketplaceProjection.js';
 import { canonicalControlOrigin, verifyAdminMutationRequest } from '../adminControlSecurity.js';
 import { canonicalBrowserMutationOrigin, verifyBrowserMutationRequest } from '../browserMutationSecurity.js';
 import { createMarketplaceActivationOperations, isMarketplaceOperationId } from './marketplaceActivationOperations.mjs';
@@ -42,7 +42,23 @@ import {
     lifecycleCatalogFields,
     lifecycleRefusal,
     normalizeLifecycleAlias,
+    resolveLifecycleInstance,
 } from './marketplaceAgentLifecycle.mjs';
+import {
+    admitDelegatedTarget,
+    agentReceiptScope,
+    asMarketplaceRefusal,
+    assertDelegatedLifecycleCaller,
+    assertDelegatedTargetProfile,
+    buildDelegatedLifecycleScope,
+    delegatedLifecycleTool,
+    isDelegatedLifecycleSession,
+    lifecycleLogFields,
+    parseDelegatedLifecycleBody,
+    routePlanSnapshot,
+} from './marketplaceDelegatedLifecycle.mjs';
+import { createMarketplaceLifecycleRecords } from './marketplaceLifecycleRecords.mjs';
+import { appendLog } from '../utils/logger.js';
 import { formatApplyCause } from '../../sandbox/hardwareLimits/applyCause.mjs';
 import { resolveAuthContextForRouteKey } from './authContext.js';
 import {
@@ -81,6 +97,8 @@ export const MARKETPLACE_ENABLE_TOOL = 'marketplace.enable_agent';
 const marketplaceAssertionReplayCache = createTokenReplayCache();
 const marketplaceActivationOperations = createMarketplaceActivationOperations();
 const marketplaceLifecycleFlights = createMarketplaceLifecycleFlights();
+// The last Restart or Reinstall of each instance; loaded on first use.
+const marketplaceLifecycleRecords = createMarketplaceLifecycleRecords();
 
 const SAFE_LIFECYCLE_ERRORS = new Map([
     ['PLOINKY_MARKETPLACE_REPOSITORY_RECOVERY_REQUIRED', { status: 503, message: 'Repository operation requires workspace recovery. Stop the exact Box from its host workspace, then start it again.' }],
@@ -279,8 +297,10 @@ function lifecycleRuntimeError(error) {
 }
 
 // What a restart or reinstall failure says, and the HTTP status of the synchronous
-// answer. The receipt and that answer carry the same fields. Receipts are read
-// only by the administrator who asked, and the cause is bounded and secret-free.
+// answer. The receipt and that answer carry the same fields. A receipt is read
+// only in the scope that started it: the administrator's session and origin, or
+// the verified calling agent together with the conversation session it named.
+// The cause is bounded and secret-free.
 function lifecycleFailureDecision(label, error) {
     const recoveryRequired = requiresWorkspaceRecovery(error);
     const cause = safeLifecycleCause(error);
@@ -882,6 +902,8 @@ function buildMarketplaceAgents(user = null, options = {}) {
                 },
                 isDraining: containerName => agentRuntimeIsDraining(containerName, routing),
                 pendingAction: target => marketplaceLifecycleFlights.pendingAction(target),
+                // Who last restarted or reinstalled an instance is shown to administrators only.
+                ...(isAdminUser(user) && typeof options.lastLifecycle === 'function' ? { lastAction: options.lastLifecycle } : {}),
             });
             const enableModes = readMarketplaceEnableModes(agent);
             const view = catalog.instances.length
@@ -924,7 +946,8 @@ function buildMarketplaceAgents(user = null, options = {}) {
             canManage: isAdminUser(user)
         },
         agents: agents.sort((left, right) => left.ref.localeCompare(right.ref))
-            .map(agent => (mayViewLocalPaths({ user, machine: options.machine }) ? agent : projectMarketplaceAgent(agent))),
+            .map(agent => (isAdminUser(user) ? agent
+                : mayViewLocalPaths({ user, machine: options.machine }) ? withoutLastLifecycle(agent) : projectMarketplaceAgent(agent))),
         enabledAgents
     };
 }
@@ -1055,19 +1078,157 @@ function createMarketplaceLifecycleAction(lease, {
     restart = runMarketplaceRestartWorker,
     reinstall = runMarketplaceReinstallWorker,
 } = {}) {
-    return async ({ action, agentRef, alias }) => {
+    // `delegatedLifecycle` is set by the handler for an agent caller only, as
+    // plain data: { workingFolder, callerPrincipal, admitted }.
+    return async ({ action, agentRef, alias, delegatedLifecycle }) => {
         if (lease?.commit && lease.commit() !== true) {
             const error = new Error('The routing generation changed before the agent operation.');
             error.code = 'EDGE_GENERATION_CHANGED';
             throw error;
         }
-        return action === 'restart_agent' ? restart({ agentRef, alias }) : reinstall({ agentRef, alias });
+        const data = { agentRef, alias, ...(delegatedLifecycle ? { delegatedLifecycle } : {}) };
+        return action === 'restart_agent' ? restart(data) : reinstall(data);
     };
 }
 
 // Background work must not retain the request: see createMarketplaceEnableAction.
-function createMarketplaceLifecycleJob(lifecycleAction, target, release) {
-    return () => Promise.resolve().then(() => lifecycleAction(target)).finally(release);
+// `onSettle(error)` runs once when the work settles and can never change its outcome.
+function createMarketplaceLifecycleJob(lifecycleAction, target, release, onSettle = null) {
+    const settled = (error) => {
+        try { onSettle?.(error); } catch (_) { /* a record or log failure never fails the operation */ }
+    };
+    return () => Promise.resolve().then(() => lifecycleAction(target)).then(
+        (result) => { settled(null); return result; },
+        (error) => { settled(error); throw error; },
+    ).finally(release);
+}
+
+// Records the outcome of one started Restart or Reinstall and writes its log
+// line. Built from plain values only, so the running job retains no request.
+// `operationRef.id` is filled in once the receipt exists.
+function createLifecycleSettleRecorder({ records, log, action, agentRef, alias, label, actor, logActor, operationRef }) {
+    return (error) => {
+        const result = error ? 'failed' : 'succeeded';
+        const code = error ? lifecycleFailureDecision(label, error).failure.code : null;
+        records.record({ agentRef, alias }, {
+            ...(operationRef?.id ? { operation: operationRef.id } : {}),
+            action, result, ...(code ? { code } : {}), at: new Date().toISOString(), actor,
+        });
+        log('marketplace_lifecycle', lifecycleLogFields({ ...logActor, agentRef, alias, action, result, code }));
+    };
+}
+
+const IN_PROGRESS_MESSAGE = 'An operation of this agent is already in progress.';
+
+// Reserve the instance and create the receipt of an agent caller's operation,
+// synchronously and without ever joining one that runs. The job releases its
+// reservation a few microtasks before its receipt settles; a request arriving
+// in that window would otherwise be joined to the old receipt, its own job
+// would never run and its reservation would never be released. So a pending
+// receipt of the same scope and target refuses before `reserve`, and a receipt
+// this call did not create releases the reservation and refuses.
+// `makeJob(release)` returns the job; it must not retain the request.
+function startUnjoinedLifecycleOperation({ operations, flights, scope, target, makeJob, failure }) {
+    const inProgress = () => lifecycleRefusal('agent_operation_in_progress', IN_PROGRESS_MESSAGE);
+    if (operations.pending({ scope, ...target })) throw inProgress();
+    const release = flights.reserve(target);
+    let started;
+    try {
+        started = operations.create({ scope, ...target, run: makeJob(release), failure });
+    } catch (error) {
+        release();
+        throw error;
+    }
+    if (!started) {
+        release();
+        throw lifecycleRefusal('marketplace_activation_busy', 'The agent operation queue is full. Retry later.', 429);
+    }
+    if (started.created !== true) {
+        release();
+        throw inProgress();
+    }
+    return started.operation;
+}
+
+// The job factory of one agent caller's operation, built from plain values.
+function delegatedLifecycleJobFactory(lifecycleAction, jobTarget, onSettle) {
+    return release => createMarketplaceLifecycleJob(lifecycleAction, jobTarget, release, onSettle);
+}
+
+// The answer to an agent caller's request that failed after the caller rule,
+// with one log line. A refusal is logged as `marketplace_lifecycle_refused`; any
+// other failure is answered as a bounded lifecycle failure, never with its own
+// message, and logged as `marketplace_lifecycle` with result `error`.
+function refuseDelegatedLifecycle(res, error, { log, label, callerPrincipal, body, delegated, target, action }) {
+    const refusal = asMarketplaceRefusal(error);
+    const decision = refusal
+        ? { status: refusal.status, failure: { code: refusal.code, message: refusal.message } }
+        : lifecycleFailureDecision(label, error);
+    const raw = (value) => (typeof value === 'string' ? value : null);
+    try {
+        log(refusal ? 'marketplace_lifecycle_refused' : 'marketplace_lifecycle', lifecycleLogFields({
+            actorKind: 'agent', callerAgentId: callerPrincipal, actor: delegated?.actor,
+            workingFolder: delegated?.workingFolder ?? raw(body?.workingFolder),
+            session: delegated?.session ?? (isDelegatedLifecycleSession(body?.session) ? body.session : null),
+            agentRef: target?.agentRef ?? raw(body?.agentRef), alias: target?.alias ?? (raw(body?.alias) || ''),
+            action, result: refusal ? 'refused' : 'error', code: decision.failure.code,
+        }));
+    } catch (_) { /* logging never changes the answer */ }
+    sendMarketplaceError(res, decision.status, decision.failure.code, decision.failure.message, decision.failure);
+    return true;
+}
+
+// Restart or Reinstall for an agent caller that passed the caller rule. Always
+// asynchronous; a running operation of the instance is never joined.
+async function startDelegatedLifecycle({ req, res, body, action, snapshot, deps }) {
+    const { loadAgentRegistry, admitLifecycle, lifecycleAction, lifecycleRecords, logLifecycle, workspaceRoot, checkDelegatedProfile } = deps;
+    const callerPrincipal = String(req.marketplaceAgent.callerPrincipal);
+    const { label } = MARKETPLACE_LIFECYCLE_ACTIONS[action];
+    res.setHeader('Cache-Control', 'no-store');
+    let delegated = null;
+    let target = null;
+    const refuse = error => refuseDelegatedLifecycle(res, error, { log: logLifecycle, label, callerPrincipal, body, delegated, target, action });
+    try {
+        delegated = parseDelegatedLifecycleBody(body, { workspaceRoot });
+        let agentRef;
+        try {
+            agentRef = normalizeMarketplaceAgentRef(body?.agentRef);
+        } catch (_) {
+            throw lifecycleRefusal('invalid_agent_ref', 'The agent reference is invalid.', 400);
+        }
+        target = { action, agentRef, alias: normalizeLifecycleAlias(body?.alias) };
+        const { containerName, record } = resolveLifecycleInstance(loadAgentRegistry(), target);
+        const admitted = admitDelegatedTarget({
+            snapshot, containerName, record, workingFolder: delegated.workingFolder,
+            agentRef: target.agentRef, callerPrincipal, workspaceRoot,
+        });
+        checkDelegatedProfile({ admitted, record, agentRef: target.agentRef });
+        marketplaceLifecycleFlights.assertFree(target);
+        const instance = await runPreparedRepositoryRead(res, () => admitLifecycle(target));
+        if (instance === MARKETPLACE_REQUEST_CLOSED) return true;
+        // From here to the receipt nothing awaits. The reservation refuses an
+        // operation that began meanwhile, from any caller.
+        const operationRef = {};
+        const onSettle = createLifecycleSettleRecorder({
+            records: lifecycleRecords, log: logLifecycle, action, agentRef: target.agentRef, alias: target.alias, label,
+            actor: { kind: 'agent', via: callerPrincipal, ...delegated.actor },
+            logActor: { actorKind: 'agent', callerAgentId: callerPrincipal, actor: delegated.actor, workingFolder: delegated.workingFolder, session: delegated.session },
+            operationRef,
+        });
+        const delegatedLifecycle = { workingFolder: delegated.workingFolder, callerPrincipal, admitted };
+        const operation = startUnjoinedLifecycleOperation({
+            operations: marketplaceActivationOperations, flights: marketplaceLifecycleFlights,
+            scope: agentReceiptScope(callerPrincipal, delegated.session), target,
+            makeJob: delegatedLifecycleJobFactory(lifecycleAction, { ...target, delegatedLifecycle }, onSettle),
+            failure: lifecycleFailure(label),
+        });
+        operationRef.id = operation.id;
+        res.setHeader('Retry-After', '2');
+        sendJson(res, 202, { ok: true, action, operation });
+        return true;
+    } catch (error) {
+        return refuse(error);
+    }
 }
 
 // The rule reinstall itself applies before any removal (assertAgentServiceNotDraining).
@@ -1129,6 +1290,15 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
     // The production state captured by the start or whole restart that is
     // running now; unavailable counts as PROD true.
     readProd = () => capturedProdOrClosed(),
+    // The last Restart or Reinstall per instance, and the log of every outcome.
+    lifecycleRecords = marketplaceLifecycleRecords,
+    logLifecycle = appendLog,
+    // An agent caller's lifecycle request: the managed repositories directory of
+    // the caller rule, the workspace its working folder is relative to, and the
+    // early profile refusals of the target.
+    reposDir = REPOS_DIR,
+    workspaceRoot = PLOINKY_WORKSPACE_ROOT,
+    checkDelegatedProfile = assertDelegatedTargetProfile,
 } = {}) {
     const route = parseMarketplacePath(parsedUrl.pathname || '/');
     if (!route) return false;
@@ -1210,7 +1380,8 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
             options = { ...agentListOptions, liveContainers };
         }
         // Agent-assertion callers are machine principals; every session caller is judged by role.
-        options = { ...options, machine: verifiedAgentCaller(req) };
+        options = { ...options, machine: verifiedAgentCaller(req),
+            ...(isAdminUser(req.user) ? { lastLifecycle: target => lifecycleRecords.get(target) } : {}) };
         return {
             ...buildMarketplaceAgents(req.user, options),
             permissions: marketplacePermissions({
@@ -1246,6 +1417,42 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
     const marketplacePayload = async () => runPreparedRepositoryRead(res, () => (isRepos ? buildMarketplaceRepositories({ user: req.user, machine: verifiedAgentCaller(req) }) : agentsMarketplace()), { catalog: isRepos });
 
     if (method === 'GET') {
+        // A verified agent reads only receipts of its own conversation session.
+        if (!isRepos && parsedUrl.searchParams.has('operation') && readAuthorizationBearer(req)) {
+            res.setHeader('Cache-Control', 'no-store');
+            if (!await authorizeRead()) return true;
+            const id = parsedUrl.searchParams.get('operation');
+            if (parsedUrl.searchParams.getAll('operation').length !== 1 || !isMarketplaceOperationId(id)) {
+                sendMarketplaceError(res, 400, 'invalid_operation');
+                return true;
+            }
+            const session = parsedUrl.searchParams.get('session');
+            if (parsedUrl.searchParams.getAll('session').length !== 1 || !isDelegatedLifecycleSession(session)) {
+                sendMarketplaceError(res, 400, 'session_required', 'A conversation session id is required.');
+                return true;
+            }
+            const operation = marketplaceActivationOperations.read(id, agentReceiptScope(req.marketplaceAgent.callerPrincipal, session));
+            if (!operation) sendMarketplaceError(res, 404, 'operation_not_found');
+            else sendJson(res, 200, { ok: true, action: operation.action, operation });
+            return true;
+        }
+        // The scope-only read of a verified agent: no listing, container
+        // inventory or repository prefetch, and no record of earlier actions.
+        if (!isRepos && parsedUrl.searchParams.has('workingFolder') && readAuthorizationBearer(req)) {
+            res.setHeader('Cache-Control', 'no-store');
+            if (!await authorizeRead()) return true;
+            const folders = parsedUrl.searchParams.getAll('workingFolder');
+            const routing = readMarketplaceRouting();
+            const lifecycleScope = buildDelegatedLifecycleScope({
+                prod, snapshot: routePlanSnapshot(routePlan), callerPrincipal: req.marketplaceAgent.callerPrincipal, reposDir,
+                workingFolder: folders.length === 1 ? folders[0] : undefined, workspaceRoot, registry: loadAgentRegistry(),
+                isDraining: containerName => agentRuntimeIsDraining(containerName, routing),
+                pendingAction: target => marketplaceLifecycleFlights.pendingAction(target),
+                checkProfile: checkDelegatedProfile,
+            });
+            sendJson(res, 200, { ok: true, lifecycleScope });
+            return true;
+        }
         if (!isRepos && parsedUrl.searchParams.has('operation')) {
             res.setHeader('Cache-Control', 'no-store');
             if (!await ensureAdmin(req, res, parsedUrl, { routePlan })) return true;
@@ -1309,7 +1516,28 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
             sendMarketplaceError(res, 400, 'unknown_action', 'Unsupported marketplace action.');
             return true;
         }
-        if (agentRequest) {
+        // Captured once: the caller rule and the target's source read the same generation.
+        const snapshot = routePlanSnapshot(routePlan);
+        const lifecycleTool = !isRepos ? delegatedLifecycleTool(action) : '';
+        if (agentRequest && lifecycleTool) {
+            // Restart and Reinstall: the assertion is verified for its own tool
+            // first, then the caller must hold the lifecycle capability in the
+            // verified generation from a managed source. Every refusal of that
+            // rule is the same 403.
+            if (!ensureMarketplaceAgentRequest(req, res, {
+                method: 'POST',
+                query: parsedUrl.search ? parsedUrl.search.slice(1) : '',
+                tool: lifecycleTool,
+                requestPath: parsedUrl.pathname,
+                rawBody,
+            })) return true;
+            try {
+                assertDelegatedLifecycleCaller(snapshot, req.marketplaceAgent.callerPrincipal, { reposDir });
+            } catch (_) {
+                sendMarketplaceError(res, 403, 'agent_action_forbidden', 'This agent may not restart or reinstall other agents.');
+                return true;
+            }
+        } else if (agentRequest) {
             const agentAllowed = isRepos ? ['install', 'remove', 'install_repo'] : ['enable_agent'];
             if (!agentAllowed.includes(action)) {
                 sendMarketplaceError(res, 403, 'agent_action_forbidden', 'Unsupported agent repository action.');
@@ -1407,6 +1635,12 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
                 result = removed;
                 if (remainingInstances === 0) marketplaceDependencyStatus.delete(ref);
             } else if (isMarketplaceLifecycleAction(action)) {
+                if (agentRequest) {
+                    return await startDelegatedLifecycle({ req, res, body, action, snapshot, deps: {
+                        loadAgentRegistry, admitLifecycle, lifecycleAction, lifecycleRecords, logLifecycle, workspaceRoot, checkDelegatedProfile,
+                    } });
+                }
+                // An administrator's request: `workingFolder`, `session` and `actor` in its body are not read.
                 const target = { action, agentRef: normalizeMarketplaceAgentRef(body?.agentRef), alias: normalizeLifecycleAlias(body?.alias) };
                 const { label } = MARKETPLACE_LIFECYCLE_ACTIONS[action];
                 const scope = prefersAsync ? activationScope(req, routePlan) : null;
@@ -1442,7 +1676,16 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
                 const started = prefersAsync ? marketplaceActivationOperations.pending({ scope, ...target }) : null;
                 if (started) return sendAccepted(started);
                 const release = marketplaceLifecycleFlights.reserve(target);
-                const job = createMarketplaceLifecycleJob(lifecycleAction, target, release);
+                const operationRef = {};
+                const adminId = String(req.user?.id || req.user?.userId || req.user?.principalId || '');
+                const adminName = String(req.user?.username || req.user?.name || adminId);
+                const onSettle = createLifecycleSettleRecorder({
+                    records: lifecycleRecords, log: logLifecycle, action, agentRef: target.agentRef, alias: target.alias, label,
+                    actor: { kind: 'admin', user: adminName },
+                    logActor: { actorKind: 'admin', actor: { id: adminId, label: adminName } },
+                    operationRef,
+                });
+                const job = createMarketplaceLifecycleJob(lifecycleAction, target, release, onSettle);
                 if (prefersAsync) {
                     const operation = marketplaceActivationOperations.start({ scope, ...target, run: job, failure: lifecycleFailure(label) });
                     if (!operation) {
@@ -1450,6 +1693,7 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
                         sendMarketplaceError(res, 429, 'marketplace_activation_busy', 'The agent operation queue is full. Retry later.');
                         return true;
                     }
+                    operationRef.id = operation.id;
                     return sendAccepted(operation);
                 }
                 try {
@@ -1490,6 +1734,8 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
 export const __testables = {
     createInventoryLimiter,
     createMarketplaceLifecycleAction,
+    createMarketplaceLifecycleJob,
+    startUnjoinedLifecycleOperation,
     lifecycleFailure,
     marketplaceLifecycleFlights,
     marketplaceDependencyStatus,
@@ -1504,6 +1750,7 @@ export const __testables = {
         } while (enableTail !== marketplaceEnableQueue || afterTail !== marketplaceAfterQueue);
     },
     MARKETPLACE_INVENTORY_SKIPPED,
+    marketplaceLifecycleRecords,
     buildMarketplaceState,
     collectMarketplaceNoWaitStates,
     normalizeMarketplaceAgentStatus,

@@ -72,10 +72,18 @@ export function projectMarketplaceRepository(repository) {
 
 // One entry of the marketplace agents payload, and each of its instances.
 // statusDetail is free text from the background-startup worker's error message
-// and can embed local paths.
+// and can embed local paths. lastLifecycle names who last restarted or
+// reinstalled an instance and is administrator metadata.
 export function projectMarketplaceAgent(agent) {
     if (!agent || typeof agent !== 'object') return agent;
     const { manifestPath, statusDetail, ...rest } = agent; // eslint-disable-line no-unused-vars
     if (!Array.isArray(rest.instances)) return rest;
-    return { ...rest, instances: rest.instances.map(({ statusDetail: detail, ...instance }) => instance) }; // eslint-disable-line no-unused-vars
+    return { ...rest, instances: rest.instances.map(({ statusDetail: detail, lastLifecycle, ...instance }) => instance) }; // eslint-disable-line no-unused-vars
+}
+
+// For a caller who may see local paths but is not an administrator (a verified
+// agent): the same entry without the record of the last Restart or Reinstall.
+export function withoutLastLifecycle(agent) {
+    if (!agent || typeof agent !== 'object' || !Array.isArray(agent.instances)) return agent;
+    return { ...agent, instances: agent.instances.map(({ lastLifecycle, ...instance }) => instance) }; // eslint-disable-line no-unused-vars
 }
