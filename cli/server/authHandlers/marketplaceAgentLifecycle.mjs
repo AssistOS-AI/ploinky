@@ -74,8 +74,10 @@ function eligibility(reason) {
 
 // What one catalog row can do, independent of who asks: every enabled instance
 // with a readable source and an unambiguous identity can be restarted and
-// reinstalled. `describe` reads the runtime state of one instance.
-export function lifecycleCatalogFields({ agentRef, active, sourceReadable, registry, describe, pendingAction = () => '', isDraining = () => false }) {
+// reinstalled. `describe` reads the runtime state of one instance; `lastAction`
+// returns the last recorded Restart or Reinstall of one instance, or null, and
+// is passed only for an administrator's listing.
+export function lifecycleCatalogFields({ agentRef, active, sourceReadable, registry, describe, pendingAction = () => '', isDraining = () => false, lastAction = () => null }) {
     if (!active) {
         const reason = { code: 'not_enabled', message: NOT_ENABLED.message };
         return { instances: [], restart: eligibility(reason), reinstall: eligibility(reason) };
@@ -86,11 +88,13 @@ export function lifecycleCatalogFields({ agentRef, active, sourceReadable, regis
         const duplicate = records.filter(([, other]) => String(other.alias || '') === alias).length > 1;
         const reason = duplicate ? AMBIGUOUS : (sourceReadable ? null : SOURCE_UNAVAILABLE);
         const pending = pendingAction({ agentRef, alias });
+        const last = lastAction({ agentRef, alias });
         return {
             alias,
             containerName,
             ...describe(containerName, record),
             ...(pending ? { pendingAction: pending } : {}),
+            ...(last ? { lastLifecycle: last } : {}),
             restart: eligibility(reason),
             reinstall: eligibility(reason || (isDraining(containerName) ? DRAINING : null)),
         };

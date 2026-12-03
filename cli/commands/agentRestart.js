@@ -18,6 +18,7 @@ import {
     isContainerRunning,
 } from '../sandbox/docker/index.js';
 import { reconcileExactHardwareInstance } from '../sandbox/hardwareLimits/reconcile.mjs';
+import { DELEGATED_CONTAINER_RUNTIMES, delegatedLifecycleRefusal, normalizeDelegatedLifecycleOption } from '../sandbox/delegatedLifecycle.mjs';
 import { wrapPreservingHardwareCause } from '../sandbox/hardwareLimits/errors.mjs';
 import { ACCEPT_FAILED_DRAIN_FLAG, refreshRouteAgentPath } from './targetedAgentRestart.js';
 import {
@@ -41,8 +42,14 @@ function withRestartLocks(containerName, lockOptions, fn) {
 // and the Marketplace Restart action. It never enables or installs anything,
 // and only the CLI operator can accept a refused drain. `targetedOnly`
 // (Marketplace) refuses rather than changing any other agent.
-export async function restartEnabledAgent(target, { acceptedFailedDrain = null, targetedOnly = false } = {}) {
+// `delegatedLifecycle` (an agent acting for a working folder) also requires the
+// admitted sources and refuses host hooks, host sandboxes, privileges and GPUs.
+export async function restartEnabledAgent(target, { acceptedFailedDrain = null, targetedOnly = false, delegatedLifecycle: delegatedInput } = {}) {
     const agentName = target;
+    const delegatedLifecycle = delegatedInput === undefined ? null : normalizeDelegatedLifecycleOption(delegatedInput);
+    if (delegatedLifecycle && (!targetedOnly || acceptedFailedDrain)) {
+        throw new Error('A delegated restart must be targeted and cannot accept a refused drain.');
+    }
     let registryRecord = null;
     try {
         registryRecord = agentsSvc.resolveEnabledAgentRecord(agentName, { forRestart: true });
@@ -85,6 +92,8 @@ export async function restartEnabledAgent(target, { acceptedFailedDrain = null, 
     const routerEndpoint = resolveRouterEndpoint(profileResolution.network.mode);
 
     const agentRuntime = getRuntimeForAgent(manifest);
+    // A host sandbox is spawned directly, so a delegated restart refuses it before any lock.
+    if (delegatedLifecycle && !DELEGATED_CONTAINER_RUNTIMES.includes(agentRuntime)) throw delegatedLifecycleRefusal('runtime_unsupported');
     // Decided under the lifecycle locks, before the runtime is touched.
     const targetedOptions = (exactContainerName) => (targetedOnly ? {
         targetedOnly,
@@ -263,7 +272,7 @@ export async function restartEnabledAgent(target, { acceptedFailedDrain = null, 
             await withHeldOrAcquiredWorkspaceMutationLease({ operation: 'exact-agent-restart' }, () => reconcileExactHardwareInstance({
                 key: registryRecord.containerName,
                 record: structuredClone(registryRecord.record),
-            }, { origin: 'cli', readinessKind: 'restart', ...(acceptedFailedDrain ? { acceptedFailedDrain } : {}), ...(targetedOnly ? { targetedOnly } : {}) }));
+            }, { origin: 'cli', readinessKind: 'restart', ...(delegatedLifecycle ? { delegatedLifecycle } : {}), ...(acceptedFailedDrain ? { acceptedFailedDrain } : {}), ...(targetedOnly ? { targetedOnly } : {}) }));
             console.log('✓ Agent restarted.');
         } catch (e) {
             throw wrapPreservingHardwareCause(

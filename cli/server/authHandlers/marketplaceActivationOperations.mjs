@@ -30,26 +30,35 @@ export function createMarketplaceActivationOperations({ now = Date.now, maxPendi
             const record = records.get(id);
             return record?.scope === scope ? structuredClone(record.operation) : null;
         },
-        start({ scope, action = 'enable_agent', agentRef, mode = '', alias = '', run, failure }) {
-            prune();
-            const existing = findPending({ scope, action, agentRef, mode, alias });
-            if (existing) return structuredClone(existing.operation);
-            const pending = [...records.values()].filter(record => record.operation.state === 'pending').length;
-            if (pending >= maxPending) return null;
-            // An enable names its mode; a restart or reinstall names its instance.
-            const operation = { id: randomUUID(), action, agentRef,
-                ...(action === 'enable_agent' ? { mode } : { alias }), state: 'pending' };
-            const record = { scope, operation };
-            records.set(operation.id, record);
-            const settle = (state, error) => {
-                operation.state = state;
-                if (error) operation.error = failure(error);
-                record.completedAt = now();
-                prune();
-            };
-            // Attach both handlers immediately, including for a synchronous throw.
-            Promise.resolve().then(run).then(() => settle('succeeded'), error => settle('failed', error));
-            return structuredClone(operation);
+        start(request) {
+            return create(request)?.operation || null;
+        },
+        // Like `start`, but says whether the operation was created by this call
+        // (`created: true`, its `run` will execute) or is the caller's own
+        // pending one (`created: false`, `run` is never called). Null when full.
+        create(request) {
+            return create(request);
         },
     };
+    function create({ scope, action = 'enable_agent', agentRef, mode = '', alias = '', run, failure }) {
+        prune();
+        const existing = findPending({ scope, action, agentRef, mode, alias });
+        if (existing) return { created: false, operation: structuredClone(existing.operation) };
+        const pending = [...records.values()].filter(record => record.operation.state === 'pending').length;
+        if (pending >= maxPending) return null;
+        // An enable names its mode; a restart or reinstall names its instance.
+        const operation = { id: randomUUID(), action, agentRef,
+            ...(action === 'enable_agent' ? { mode } : { alias }), state: 'pending' };
+        const record = { scope, operation };
+        records.set(operation.id, record);
+        const settle = (state, error) => {
+            operation.state = state;
+            if (error) operation.error = failure(error);
+            record.completedAt = now();
+            prune();
+        };
+        // Attach both handlers immediately, including for a synchronous throw.
+        Promise.resolve().then(run).then(() => settle('succeeded'), error => settle('failed', error));
+        return { created: true, operation: structuredClone(operation) };
+    }
 }

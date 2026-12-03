@@ -176,18 +176,18 @@ function currentRouterInventory(historical, readSource) {
 }
 
 // Marketplace Restart and Reinstall, added after the reviewed prior inventories.
-function marketplaceLifecycleRows(readSource) {
+export function marketplaceLifecycleRows(readSource = readRouterSource) {
   const file = 'cli/server/authHandlers/marketplaceRoutes.js';
   const bytes = readSource(file);
-  const sourceBlobSha256 = 'f142d3ab3d7c12a4fd7eb28a45efb94ef1a3a9265153380fc637c5044f35a1fd';
-  const line = 1409;
+  const sourceBlobSha256 = 'cde5cace9ee8ef089c9de5c0490826e08272489f11ef6a146e9c5aa2ae536eb3';
+  const line = 1637;
   const anchor = '} else if (isMarketplaceLifecycleAction(action)) {';
   assert.equal(createHash('sha256').update(bytes).digest('hex'), sourceBlobSha256, 'UNREVIEWED_MARKETPLACE_LIFECYCLE_SOURCE');
   assert.equal(bytes.toString().split('\n')[line - 1]?.trim(), anchor, 'MARKETPLACE_LIFECYCLE_STATEMENT_MISMATCH');
   return ['restart_agent', 'reinstall_agent'].map(action => Object.freeze({
     id: `marketplace-${action}.post`, method: 'POST', path: '/api/marketplace/agents', body: { action },
     source: `${file}:${line}`, sourceBlobSha256, anchor, expected: access.admin,
-    notes: `Body action=${action}, agentRef and, for an aliased instance, alias. Browser admin + Origin/CSRF. Verified agents are refused (403 agent_action_forbidden). Under the captured PROD the request is 403 disabled_in_production before the target is read. The target must be exactly one enabled non-canary instance with a readable manifest; nothing is enabled or installed.`,
+    notes: `Body action=${action}, agentRef and, for an aliased instance, alias. Browser admin + Origin/CSRF; workingFolder, session and actor in a session body are ignored. Under the captured PROD the request is 403 disabled_in_production before the target is read or any assertion is verified. A Bearer caller's assertion is verified for marketplace.${action} before any other answer (401 agent_assertion_rejected otherwise); the verified agent must then hold routerAccess.agentLifecycle on every route it owns in the verified generation, each from a source below the managed repositories directory, else 403 agent_action_forbidden. Such an agent also sends workingFolder and a UUID session (400 session_required, invalid_working_folder); the target's source from its own route in that generation must be inside the folder and not the caller (403), and host hooks or runtime privileges are refused (409). Agent requests are always asynchronous, never join a running operation (409 agent_operation_in_progress), and their receipt is read only by that agent with that session. The target must be exactly one enabled non-canary instance with a readable manifest; nothing is enabled or installed.`,
     coverage: 'inventoried; live evidence required',
     gap: 'Lifecycle operations require a valid disposable fixture agent and positive control; never run against a business runtime.',
   }));

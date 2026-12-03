@@ -229,6 +229,14 @@ import {
     withEdgeGenerationApplyLock,
 } from '../edgeGeneration.js';
 import { TargetedLifecycleRefusal, withdrawnTargetFailure } from '../targetedLifecycle.mjs';
+import {
+    DELEGATED_LIFECYCLE_OPTION_INVALID,
+    assertDelegatedBeforeStart,
+    assertDelegatedProfileAllowed,
+    delegatedLaunchSources,
+    delegatedLifecycleRefusal,
+    normalizeDelegatedLifecycleOption,
+} from '../delegatedLifecycle.mjs';
 import { readRoutingConfig, writeRoutingConfig } from '../../server/routingFile.js';
 import {
     attestRouterAuthority,
@@ -1678,6 +1686,14 @@ function startAgentContainer(agentName, manifest, agentPath, options = {}) {
             descriptor: runtimeAdmission.descriptor,
         });
     }
+    // A delegated restart or reinstall (an agent acting for a working folder)
+    // runs no host hook, requests no runtime privilege or GPU on the profile and
+    // descriptor this launch uses, and mounts only the admitted directories.
+    const delegatedLifecycle = options.delegatedLifecycle === undefined ? null : normalizeDelegatedLifecycleOption(options.delegatedLifecycle);
+    if (delegatedLifecycle) {
+        if (options.canaryLaunch || adoptManagedRuntimeOnly) throw new Error('A delegated restart cannot be a canary launch or a managed adoption.');
+        assertDelegatedProfileAllowed({ profileConfig, runtime, descriptor: runtimeAdmission.descriptor });
+    }
     const hardwareLaunch = createHardwareLaunchGuard(runtimeAdmission, {
         key: hardwareInstanceKey,
         observationKey: containerName,
@@ -1733,7 +1749,7 @@ function startAgentContainer(agentName, manifest, agentPath, options = {}) {
     // resolution and dependency-cache probes consume.
     const preLifecycle = adoptManagedRuntimeOnly || options.canaryLaunch
         ? { success: true, errors: [] }
-        : runPreContainerLifecycle(agentName, repoName, agentPath, activeProfile);
+        : runPreContainerLifecycle(agentName, repoName, agentPath, activeProfile, delegatedLifecycle ? { hostHooks: 'refuse' } : undefined);
     if (!preLifecycle.success) {
         throw new Error(`[profile] ${agentName}: pre-container lifecycle failed: ${preLifecycle.errors.join('; ')}`);
     }
@@ -1822,8 +1838,11 @@ function startAgentContainer(agentName, manifest, agentPath, options = {}) {
 
     // New workspace structure paths
     const agentWorkDir = homeLayout.binds.find(bind => bind.target === homeLayout.containerHome)?.source || agentHomeDir;
-    const agentCodePath = options.canaryInputs?.codePath || resolveSymlinkPath(getAgentCodePath(agentName));
-    const agentSkillsPath = options.canaryLaunch
+    // A delegated launch mounts the admitted physical directories, each still
+    // exactly the admitted one, never what the `.ploinky` links resolve to now.
+    const delegatedSources = delegatedLifecycle ? delegatedLaunchSources(delegatedLifecycle) : null;
+    const agentCodePath = delegatedSources?.codePath || options.canaryInputs?.codePath || resolveSymlinkPath(getAgentCodePath(agentName));
+    const agentSkillsPath = delegatedSources ? delegatedSources.skillsPath : options.canaryLaunch
         ? options.canaryInputs.skillsPath : resolveSymlinkPath(getAgentSkillsPath(agentName));
 
     if (adoptManagedRuntimeOnly) {
@@ -1832,7 +1851,10 @@ function startAgentContainer(agentName, manifest, agentPath, options = {}) {
     } else {
         // Ensure persistent state and MCP config before creating a runtime.
         ensureAgentDataDirectory(agentHomeDir);
-        syncAgentMcpConfig(containerName, sourcePath, instanceName, { workDir: agentWorkDir, canaryLaunch: options.canaryLaunch });
+        // A delegated launch copies the admitted file once, before create, without following a link.
+        syncAgentMcpConfig(containerName, delegatedSources ? delegatedSources.agentDir : sourcePath, instanceName, {
+            workDir: agentWorkDir, canaryLaunch: options.canaryLaunch, ...(delegatedSources ? { noFollow: true } : {}),
+        });
     }
 
     // INSTALL PHASE — runtime containers never run npm install. Dependency
@@ -2597,9 +2619,19 @@ function startAgentContainer(agentName, manifest, agentPath, options = {}) {
         cleanup();
     };
 
-    const preStartGeneratedRouterLaunch = ({ launch }) => {
+    // A delegated launch checks again after create and before start: the
+    // admitted directories are unchanged and the created container binds them.
+    const delegatedMounted = delegatedSources
+        ? { codePath: agentCodePath, skillsPath: skillsPathExists && !skillsPathInsideCode ? agentSkillsPath : null }
+        : null;
+    const assertDelegatedBeforeRuntimeStart = (record) => {
+        if (delegatedLifecycle) assertDelegatedBeforeStart(delegatedLifecycle, record, delegatedMounted);
+    };
+
+    const preStartGeneratedRouterLaunch = ({ launch, record }) => {
         if (!launch) throw new Error('managed generated-local launch is missing before runtime start');
         launch.generationLease.checkpoint('pre-runtime');
+        assertDelegatedBeforeRuntimeStart(record);
         prepareGuardMountpointCleanupBeforeStart();
     };
 
@@ -2900,7 +2932,12 @@ function startAgentContainer(agentName, manifest, agentPath, options = {}) {
                         runtimeIdentity,
                         expectedContainerId: createdId,
                         onCreated: recordCreatedIdentity,
-                        beforeStart: prepareGuardMountpointCleanupBeforeStart,
+                        beforeStart: delegatedLifecycle
+                            ? (context) => {
+                                assertDelegatedBeforeRuntimeStart(context?.record);
+                                prepareGuardMountpointCleanupBeforeStart();
+                            }
+                            : prepareGuardMountpointCleanupBeforeStart,
                         afterStart: cleanupGuardMountpointsAfterStart,
                         commandPrefix: hardwareLaunch.commandPrefix(),
                     }) || '');
@@ -3158,7 +3195,8 @@ function startAgentContainer(agentName, manifest, agentPath, options = {}) {
                     agentPath,
                     repoName,
                     manifest,
-                    skipInstallHooks: true
+                    skipInstallHooks: true,
+                    ...(delegatedLifecycle ? { hostHooks: 'refuse' } : {}),
                 });
             if (!lifecycleResult.success) {
                 const details = lifecycleResult.errors.join('; ');
@@ -3179,10 +3217,13 @@ function startAgentContainer(agentName, manifest, agentPath, options = {}) {
             cleanupExactLaunch(error);
         }
     }
-    try {
-        syncAgentMcpConfig(containerName, sourcePath, agentName, { canaryLaunch: options.canaryLaunch });
-    } catch (error) {
-        cleanupExactLaunch(error);
+    // A delegated launch copied the admitted file before create; it is not read again.
+    if (!delegatedLifecycle) {
+        try {
+            syncAgentMcpConfig(containerName, sourcePath, agentName, { canaryLaunch: options.canaryLaunch });
+        } catch (error) {
+            cleanupExactLaunch(error);
+        }
     }
     return {
         containerName,
@@ -3980,6 +4021,7 @@ function ensureAgentService(agentName, manifest, agentPath, options = {}) {
         preflightRepoName,
         preflightManifestPath,
         preflightManifestBytes,
+        preflightProfile,
         preflightAgentRuntime,
         preflightRuntimeKind,
         preflightAdmission,
@@ -3987,7 +4029,24 @@ function ensureAgentService(agentName, manifest, agentPath, options = {}) {
     } = admitAgentServicePreflight(agentName, manifest, agentPath, options);
     const mpsRecord = loadAgentsMap()[options.containerName || getAgentContainerName(agentName, preflightRepoName)];
     const appliedMps = mpsRecord?.containerId ? readAppliedObservation(options.containerName || getAgentContainerName(agentName, preflightRepoName), mpsRecord.containerId) : null;
+    // A delegated restart or reinstall is refused here, before any runtime work,
+    // for host hooks, a host sandbox, runtime privileges, a GPU or an MPS share.
+    const delegatedLifecycle = options.delegatedLifecycle === undefined ? null : normalizeDelegatedLifecycleOption(options.delegatedLifecycle);
+    if (delegatedLifecycle) {
+        // A delegated action always replaces its runtime, so the reuse path
+        // (whose mcp-config.json copy follows links) is unreachable for it.
+        if (options.forceRecreate !== true) {
+            throw Object.assign(new Error('A delegated restart or reinstall must recreate its runtime.'),
+                { code: DELEGATED_LIFECYCLE_OPTION_INVALID, status: 500 });
+        }
+        assertDelegatedProfileAllowed({
+            profileConfig: preflightProfile.profileConfig, runtime: preflightAgentRuntime,
+            descriptor: preflightAdmission.descriptor, mpsGeneration: appliedMps?.mpsGeneration || null,
+        });
+    }
     if (!hasMpsLaunch(options.mpsLaunch) && (preflightAdmission.descriptor.hardwareGpu || appliedMps?.mpsGeneration)) {
+        // The MPS cohort path never carries the option: it is refused, not dropped.
+        if (delegatedLifecycle) throw delegatedLifecycleRefusal('runtime_privilege_refused');
         return import('../hardwareLimits/mpsLifecycle.mjs').then(({ ensureMpsAgentService }) => ensureMpsAgentService(agentName, manifest, agentPath, options));
     }
     const targetedRestart = normalizeTargetedRestart(options.targetedRestart);
@@ -4104,6 +4163,8 @@ function ensureAgentService(agentName, manifest, agentPath, options = {}) {
     const agentRuntime = getRuntimeForAgent(manifest);
     let sandboxAdmission = null;
     if (agentRuntime === 'bwrap' || agentRuntime === 'seatbelt') {
+        // A host sandbox is spawned directly, so no check before start is possible.
+        if (delegatedLifecycle) throw delegatedLifecycleRefusal('runtime_unsupported');
         if (options.runtimeAdmission) {
             assertRuntimeAdmissionCurrent(options.runtimeAdmission, {
                 manifestBytes: preflightManifestBytes,
@@ -4860,6 +4921,7 @@ function ensureAgentService(agentName, manifest, agentPath, options = {}) {
             preservePreparedRegistryRecord,
             preparationLease: options.preparationLease,
             adoptManagedRuntimeOnly,
+            ...(delegatedLifecycle ? { delegatedLifecycle } : {}),
             ...(existingRuntimeAtEntry && recreateReason && !targetedRestart && !preservePreparedRegistryRecord
                 ? { predecessorRegistryRecord: structuredClone(existingRecord) }
                 : {}),
@@ -4977,7 +5039,10 @@ function ensureAgentService(agentName, manifest, agentPath, options = {}) {
     }
     if (!preserveRuntimeRegistryRecord) saveAgentsMap(agents);
 
-    syncAgentMcpConfig(containerName, agentPath, finalInstanceName, { workDir: finalAgentWorkDir, canaryLaunch: options.canaryLaunch });
+    // A delegated launch copied the admitted file before create; it is not read again.
+    if (!delegatedLifecycle) {
+        syncAgentMcpConfig(containerName, agentPath, finalInstanceName, { workDir: finalAgentWorkDir, canaryLaunch: options.canaryLaunch });
+    }
     if (!preserveRuntimeRegistryRecord && started?.durableCandidate) {
         retireRuntimeCandidate(started.durableCandidate);
     }

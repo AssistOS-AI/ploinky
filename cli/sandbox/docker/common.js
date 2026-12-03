@@ -1,5 +1,6 @@
 import { execSync, spawnSync } from 'child_process';
 import { isCanaryRecord } from '../canaryRecord.mjs';
+import { TargetedLifecycleRefusal } from '../targetedLifecycle.mjs';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
@@ -473,9 +474,11 @@ function getSecretsForAgent(manifest, options = {}) {
     return vars;
 }
 
-function getAgentMcpConfigPath(agentPath) {
+// `noFollow` (a delegated restart or reinstall): the file itself is never a link.
+function getAgentMcpConfigPath(agentPath, { noFollow = false } = {}) {
     const candidate = path.join(agentPath, 'mcp-config.json');
     try {
+        if (noFollow) return fs.lstatSync(candidate).isFile() ? candidate : null;
         if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
             return candidate;
         }
@@ -483,22 +486,98 @@ function getAgentMcpConfigPath(agentPath) {
     return null;
 }
 
+const MCP_CONFIG_SOURCE_CHANGED = 'The files of this agent changed while the action was starting. Stop editing, then retry once.';
+// The caller controls this file, so its size is bounded before it is read.
+const MCP_CONFIG_MAX_BYTES = 1024 * 1024;
+
+// The bytes and mode of `<agentPath>/mcp-config.json`, opened without following
+// a link and without blocking on a special file; null when it is absent. A
+// link, directory or other non-regular file is `agent_source_changed`.
+function readMcpConfigNoFollow(agentPath) {
+    const candidate = path.join(agentPath, 'mcp-config.json');
+    let descriptor;
+    try {
+        descriptor = fs.openSync(candidate, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    } catch (error) {
+        if (error?.code === 'ENOENT') return null;
+        throw new TargetedLifecycleRefusal('agent_source_changed', MCP_CONFIG_SOURCE_CHANGED);
+    }
+    try {
+        const stats = fs.fstatSync(descriptor);
+        if (!stats.isFile() || stats.size > MCP_CONFIG_MAX_BYTES) throw new TargetedLifecycleRefusal('agent_source_changed', MCP_CONFIG_SOURCE_CHANGED);
+        // Read at most one byte past the bound, so a file that grew after fstat is still refused.
+        const bytes = Buffer.alloc(MCP_CONFIG_MAX_BYTES + 1);
+        let total = 0;
+        while (total < bytes.length) {
+            const read = fs.readSync(descriptor, bytes, total, bytes.length - total, null);
+            if (read === 0) break;
+            total += read;
+        }
+        if (total > MCP_CONFIG_MAX_BYTES) throw new TargetedLifecycleRefusal('agent_source_changed', MCP_CONFIG_SOURCE_CHANGED);
+        return { bytes: bytes.subarray(0, total), mode: stats.mode & 0o777 };
+    } finally {
+        fs.closeSync(descriptor);
+    }
+}
+
+// Write the admitted bytes as `target` without ever writing through a link:
+// a fresh file is created beside it with O_CREAT|O_EXCL|O_NOFOLLOW (exclusive
+// creation fails on any existing name, a link included, so the bytes always go
+// to a new inode the controller created), written and given its mode through
+// its own descriptor, then renamed over `target`. rename replaces the directory
+// entry itself, so a link or hard link planted at `target` is never written
+// through and its own target is left unchanged. Any failure is a refusal.
+function writeMcpConfigNoFollow(target, { bytes, mode }) {
+    const temporary = path.join(path.dirname(target), `.mcp-config.json.${crypto.randomUUID()}.tmp`);
+    let descriptor;
+    try {
+        descriptor = fs.openSync(temporary, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600);
+    } catch (_) {
+        throw new TargetedLifecycleRefusal('agent_source_changed', MCP_CONFIG_SOURCE_CHANGED);
+    }
+    try {
+        try {
+            if (!fs.fstatSync(descriptor).isFile()) throw new Error('not a regular file');
+            let written = 0;
+            while (written < bytes.length) written += fs.writeSync(descriptor, bytes, written, bytes.length - written);
+            fs.fchmodSync(descriptor, mode);
+        } finally {
+            fs.closeSync(descriptor);
+        }
+        fs.renameSync(temporary, target);
+    } catch (_) {
+        try { fs.unlinkSync(temporary); } catch (_cleanup) { /* already renamed or gone */ }
+        throw new TargetedLifecycleRefusal('agent_source_changed', MCP_CONFIG_SOURCE_CHANGED);
+    }
+}
+
 function syncAgentMcpConfig(_containerName, agentPath, agentName, options = {}) {
     if (options.canaryLaunch === true) return false;
     try {
-        const source = getAgentMcpConfigPath(agentPath);
-        if (!source) return false;
+        let noFollowSource = null;
+        let source = null;
+        if (options.noFollow === true) {
+            noFollowSource = readMcpConfigNoFollow(agentPath);
+            if (!noFollowSource) return false;
+        } else {
+            source = getAgentMcpConfigPath(agentPath);
+            if (!source) return false;
+        }
         const resolvedAgentName = agentName || path.basename(agentPath || '');
         if (!resolvedAgentName) return false;
         const workDir = options.workDir || getAgentWorkDir(resolvedAgentName);
         ensureAgentDataDirectory(workDir);
         const target = path.join(workDir, 'mcp-config.json');
         assertCanonicalAgentDataPath(target);
-        fs.copyFileSync(source, target);
+        if (noFollowSource) {
+            writeMcpConfigNoFollow(target, noFollowSource);
+        } else {
+            fs.copyFileSync(source, target);
+        }
         assertCanonicalAgentDataPath(target);
         return true;
     } catch (error) {
-        if (error?.code === AGENT_DATA_POLICY_CODE) throw error;
+        if (error?.code === AGENT_DATA_POLICY_CODE || error instanceof TargetedLifecycleRefusal) throw error;
         return false;
     }
 }
