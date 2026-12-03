@@ -128,6 +128,21 @@ export class SupervisedPairs {
         pair.relay.start();
         return { ok: true, status: 'Server supervision active' };
     }
+    userInput(session, data) {
+        for (const pair of this.pairs.values()) {
+            if (!pair.active || pair.supervisor !== session) continue;
+            // Bracketed paste may contain newlines; only an Enter outside it is a submission.
+            let pending = (pair.inputTail || '') + data;
+            pair.inputTail = '';
+            while (pending) {
+                if (pending.startsWith('\u001b[200~')) { pair.pasting = true; pending = pending.slice(6); continue; }
+                if (pending.startsWith('\u001b[201~')) { pair.pasting = false; pending = pending.slice(6); continue; }
+                if ('\u001b[200~'.startsWith(pending) || '\u001b[201~'.startsWith(pending)) { pair.inputTail = pending; break; }
+                if (!pair.pasting && (pending[0] === '\r' || pending[0] === '\n')) pair.monitor.userMessage();
+                pending = pending.slice(1);
+            }
+        }
+    }
     stop(id) { const pair = this.pairs.get(id); if (pair) { pair.active = false; pair.relay.stop(); } this.pairs.delete(id); }
     async remove(req, routePlan, id) {
         await this.registration;

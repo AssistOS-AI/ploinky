@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { resolveWorkspaceDirectory } from '../../../core-services/webtty/cwd.mjs';
 import { codingSessionDeclaration } from '../../utils/codingSessionProviders.mjs';
-import { readStore, writeStore, storePath, upsertSession } from '../../utils/supervisedSessions.mjs';
+import { readStore, writeStore, storePath, upsertSession, removeSession } from '../../utils/supervisedSessions.mjs';
 import { createSupervisedPair, attachRole, rememberRoleConversations } from '../../utils/supervisionFlow.mjs';
 import { findHomeProfileProvider } from './homeProfileProvider.mjs';
 
@@ -13,7 +13,7 @@ const plan = value => value && Object.keys(value).sort().join(',') === 'codingAg
 const shapes = {
     kill: ['id'], overview: [], robots: [], agents: ['robot'], sessions: ['robot', 'codingAgent'],
     launch: ['robot', 'codingAgent', 'resume'], pairs: [],
-    'create-pair': ['supervisor', 'worker'], 'open-role': ['id', 'role'],
+    'kill-pair': ['id'], 'delete-pair': ['id'], 'create-pair': ['supervisor', 'worker'], 'open-role': ['id', 'role'],
 };
 export function validateCodingSessionRequest(body) {
     if (!body || !Object.hasOwn(shapes, body.action) || typeof body.dir !== 'string'
@@ -25,6 +25,7 @@ export function validateCodingSessionRequest(body) {
     if ('resume' in body && body.resume !== null && !identifier(body.resume)) return false;
     if (body.action === 'create-pair' && (!plan(body.supervisor) || !plan(body.worker))) return false;
     if (body.action === 'kill' && (typeof body.id !== 'string' || !/^[A-Za-z0-9_-]{32}$/u.test(body.id))) return false;
+    if (['kill-pair', 'delete-pair'].includes(body.action) && !identifier(body.id)) return false;
     if (body.action === 'open-role' && (!identifier(body.id) || !['supervisor', 'worker'].includes(body.role))) return false;
     return true;
 }
@@ -99,8 +100,9 @@ async function execute(manager, req, routePlan, body) {
                 const [robotId, , codingAgent] = row.profileId.split('.');
                 const conversation = index.sessions?.find(entry => entry.robotId === robotId && entry.codingAgent === codingAgent
                     && ['r', 'n'].some(prefix => row.profileId.endsWith(`.${prefix}-${entry.id}`)));
-                const title = conversation?.title || (row.title !== candidates[0][0] ? row.title : '') || '';
-                return { ...row, title, robotId, robotName: robotNames.get(robotId) || index.sessions?.find(entry => entry.robotId === robotId)?.robotName || robotId, codingAgent };
+                const title = conversation?.title !== conversation?.id ? conversation?.title || '' : '';
+                const createdAt = conversation?.createdAt || row.startedAt || row.createdAt;
+                return { ...row, title, createdAt, robotId, robotName: robotNames.get(robotId) || index.sessions?.find(entry => entry.robotId === robotId)?.robotName || robotId, codingAgent };
             }) };
     }
     if (body.action === 'sessions') {
@@ -150,11 +152,14 @@ async function execute(manager, req, routePlan, body) {
     let pairs = readStore(file).sessions.filter(pair => pair.folder === directory.absolutePath);
     const running = await live();
     if (body.action === 'pairs') {
-        const { robots = [] } = await api('robots', {});
+        const [{ robots = [] }, index] = await Promise.all([api('robots', {}), api('index', { directory: dir })]);
         const robotNames = new Map(robots.map(robot => [robot.id, robot.name]));
         return { ok: true, pairs: pairs.map(pair => ({ id: pair.id, createdAt: pair.createdAt, updatedAt: pair.updatedAt,
             roles: ['supervisor', 'worker'].map(role => ({ role, robotId: pair[role].robotId, robotName: robotNames.get(pair[role].robotId) || pair[role].robotName || pair[role].robotId,
                 codingAgent: pair[role].codingAgent, terminalId: pair[role].terminalId,
+                createdAt: pair.createdAt,
+                title: index.sessions?.find(entry => entry.robotId === pair[role].robotId && entry.codingAgent === pair[role].codingAgent
+                    && entry.id === pair[role].nativeSessionId && entry.title !== entry.id)?.title || '',
                 lastActivityAt: running.find(row => row.id === pair[role].terminalId)?.lastActivityAt,
                 running: running.some(row => row.id === pair[role].terminalId),
             })),
@@ -183,6 +188,19 @@ async function execute(manager, req, routePlan, body) {
     }
     const pair = pairs.find(value => value.id === body.id);
     if (!pair) throw fail('The supervised session no longer exists.');
+    if (body.action === 'delete-pair') {
+        await manager.supervisedPairs.remove(req, routePlan, pair.id);
+        writeStore(file, removeSession(readStore(file), pair.id));
+        return { ok: true };
+    }
+    if (body.action === 'kill-pair') {
+        const targets = ['supervisor', 'worker'].map(role => running.find(row => row.id === pair[role].terminalId)).filter(Boolean);
+        if (targets.some(row => row.cwd !== dir || row.profileProvider !== candidates[0][0])) throw fail('Invalid supervised session terminal.');
+        const outcomes = await Promise.allSettled(targets.map(row => execute(manager, req, routePlan, { action: 'kill', dir, id: row.id })));
+        const failure = outcomes.find(result => result.status === 'rejected');
+        if (failure) throw failure.reason;
+        return { ok: true, historySaved: outcomes.every(result => result.value.historySaved) };
+    }
     const patch = await rememberRoleConversations({ api, session: pair, directory: dir });
     if (Object.keys(patch).length) { Object.assign(pair, patch); save(pair); }
     const result = await attachRole({ client, api, session: pair, role: body.role, directory: dir, live: running,

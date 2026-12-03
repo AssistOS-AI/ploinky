@@ -154,19 +154,28 @@ export function sessionItems({ live, history, now = Date.now() }) {
             detail: `${row.status}${row.viewerCount ? ` · ${row.viewerCount} view${row.viewerCount === 1 ? '' : 's'}` : ''} · ${ago(row.lastActivityAt, now)}`,
         })),
         ...history.filter(session => !running.has(session.id)).map(session => ({
-            kind: 'history', session, label: `  ${session.title || session.id}`, detail: ago(session.updatedAt, now), dim: false,
+            kind: 'history', session, label: `  ${codingSessionTitle(session)}`, detail: ago(session.updatedAt, now), dim: false,
         })),
     ];
+}
+
+export function codingSessionTitle(entry) {
+    const title = String(entry.title || '').trim();
+    if (title && title !== entry.id && title !== 'Untitled conversation' && title !== 'new session') return title;
+    const timestamp = entry.createdAt || entry.startedAt || entry.updatedAt;
+    if (!Number.isFinite(timestamp) || timestamp <= 0) return 'New session';
+    const date = new Date(timestamp);
+    return `${new Intl.DateTimeFormat('ro-RO', { day: 'numeric', month: 'long' }).format(date)} ${new Intl.DateTimeFormat('ro-RO', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(date)}`;
 }
 
 export function folderSessionItems({ running = [], sessions = [] }, now = Date.now()) {
     return [
         { kind: 'new', label: '+ New session' },
         ...running.map(row => ({ kind: 'live', row,
-            label: `● ${row.title || 'new session'}`,
+            label: `● ${codingSessionTitle(row)}`,
             detail: `robot: ${row.robotName || row.robotId} · ${row.codingAgent} · ${row.status} · ${ago(row.lastActivityAt, now)}` })),
         ...sessions.map(session => ({ kind: 'history', session,
-            label: `  ${session.title || session.id}`,
+            label: `  ${codingSessionTitle(session)}`,
             detail: `robot: ${session.robotName || session.robotId} · ${session.codingAgent} · ${ago(session.updatedAt, now)}` })),
     ];
 }

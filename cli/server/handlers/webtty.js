@@ -492,7 +492,7 @@ export async function handleWebtty(req, res, parsedUrl, {
         catch (error) { mapOperationError(res, error); return true; }
         if (!session) { sendError(res, 404, 'not_found'); return true; }
         if (!commitMutation(routePlan, res)) return true;
-        try { await manager.input(session, body.data); sendJson(res, 200, { ok: true }); }
+        try { await manager.input(session, body.data); manager.supervisedPairs?.userInput?.(session, body.data); sendJson(res, 200, { ok: true }); }
         catch (error) { mapOperationError(res, error); }
         return true;
     }

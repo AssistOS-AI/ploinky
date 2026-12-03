@@ -80,7 +80,7 @@ test('browser pair starts both roles, persists CLI-compatible history and opens 
     assert.equal(f.calls.filter(([operation]) => operation === 'register').length, 1);
     const beforeList = f.calls.length;
     const listed = await f.call('pairs');
-    assert.deepEqual(f.calls.slice(beforeList).map(([op]) => op), ['robots']);
+    assert.deepEqual(f.calls.slice(beforeList).map(([op]) => op), ['robots', 'index']);
     assert.deepEqual(listed.pairs[0].roles.map(role => role.running), [true, true]);
     assert.equal(JSON.stringify(listed).includes('controlId'), false);
     const attached = await f.call('open-role', { id: pair.id, role: 'worker' });
@@ -237,4 +237,37 @@ test('supervised lists resolve current robot names instead of saved IDs', async 
     await f.call('create-pair', { supervisor: { robotId: 'default', codingAgent: 'vibe' }, worker: { robotId: 'default', codingAgent: 'vibe' } });
     const result = await f.call('pairs');
     assert.deepEqual(result.pairs[0].roles.map(role => role.robotName), ['Default', 'Default']);
+});
+
+test('pair actions stop both processes or remove only configuration', async t => {
+    for (const action of ['kill-pair', 'delete-pair']) {
+        const f = fixture(t);
+        f.manager.supervisedPairs.remove = async (_req, _route, id) => f.calls.push(['remove-pair', id]);
+        await f.call('create-pair', { supervisor: { robotId: 'default', codingAgent: 'vibe' }, worker: { robotId: 'default', codingAgent: 'vibe' } });
+        const file = storePath(f.workspaceRoot);
+        const pair = readStore(file).sessions[0];
+        for (const row of f.sessions.values()) Object.assign(row, { profileProvider: 'provider', profileId: 'default.default.vibe' });
+        const before = f.calls.length;
+        await f.call(action, { id: pair.id });
+        if (action === 'kill-pair') {
+            assert.equal(f.sessions.size, 0);
+            assert.deepEqual(readStore(file).sessions, [pair]);
+            assert.equal(f.calls.slice(before).filter(([op]) => op === 'sync-history').length, 4);
+        } else {
+            assert.equal(f.sessions.size, 2);
+            assert.equal(readStore(file).sessions.length, 0);
+            assert.deepEqual(f.calls.slice(before), [['remove-pair', pair.id]]);
+        }
+        await assert.rejects(f.call('delete-pair', { id: 'unknown-pair' }));
+    }
+});
+
+test('pair kill refuses terminal IDs outside the selected folder before stopping either role', async t => {
+    const f = fixture(t);
+    await f.call('create-pair', { supervisor: { robotId: 'default', codingAgent: 'vibe' }, worker: { robotId: 'default', codingAgent: 'vibe' } });
+    const pair = readStore(storePath(f.workspaceRoot)).sessions[0];
+    for (const row of f.sessions.values()) Object.assign(row, { profileProvider: 'provider', profileId: 'default.default.vibe' });
+    f.sessions.get(pair.worker.terminalId).cwd = 'another-folder';
+    await assert.rejects(f.call('kill-pair', { id: pair.id }));
+    assert.equal(f.sessions.size, 2);
 });
