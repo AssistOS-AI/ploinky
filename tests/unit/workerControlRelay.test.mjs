@@ -38,7 +38,7 @@ test('failed sends never arm monitoring', async () => {
     await relay.once();
 });
 
-test('monitor configuration uses the pair monitor and does not send terminal input', async () => {
+test('retired worker_monitor cannot change the user timer or send input', async () => {
     const settings = [], answers = [];
     let requests = [{ requestId: 'timer', deadline: 100, operation: 'worker_monitor', arguments: { interval_minutes: 30 } }];
     const relay = createWorkerControlRelay({ now: () => 1,
@@ -48,8 +48,8 @@ test('monitor configuration uses the pair monitor and does not send terminal inp
         client: { json() { assert.fail('configuration must not write input'); } },
     });
     await relay.once(); await relay.once();
-    assert.deepEqual(settings, [{ interval_minutes: 30 }]);
-    assert.equal(answers[0].result.active, false);
+    assert.deepEqual(settings, []);
+    assert.equal(answers[0].result.error, 'Unknown worker operation');
 });
 
 test('a send that expires during interrupt never delivers the prompt or starts a timer', async () => {

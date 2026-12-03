@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import { DEFAULT_TIMER_SETTINGS, timerSettings } from '../../utils/codingSessionTimer.mjs';
+import { timerKey } from './codingTimerStore.mjs';
 import path from 'node:path';
 import { resolveWorkspaceDirectory } from '../../../core-services/webtty/cwd.mjs';
 import { codingSessionDeclaration } from '../../utils/codingSessionProviders.mjs';
@@ -8,9 +10,12 @@ import { findHomeProfileProvider } from './homeProfileProvider.mjs';
 
 const fail = (message, code = 'CODING_SESSIONS_INVALID') => Object.assign(new Error(message), { code });
 const identifier = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,96}$/u.test(value);
+const timerSummary = value => ({ enabled: value?.enabled ?? DEFAULT_TIMER_SETTINGS.enabled,
+    intervalMinutes: value?.intervalMinutes ?? DEFAULT_TIMER_SETTINGS.intervalMinutes });
 const plan = value => value && Object.keys(value).sort().join(',') === 'codingAgent,robotId'
     && identifier(value.robotId) && identifier(value.codingAgent);
 const shapes = {
+    'get-timer': ['id'], 'set-timer': ['id', 'timer'], 'register-timer': ['id', 'launch'],
     kill: ['id'], overview: [], robots: [], agents: ['robot'], sessions: ['robot', 'codingAgent'],
     launch: ['robot', 'codingAgent', 'resume'], pairs: [],
     'kill-pair': ['id'], 'delete-pair': ['id'], 'create-pair': ['supervisor', 'worker'], 'open-role': ['id', 'role'],
@@ -19,7 +24,16 @@ export function validateCodingSessionRequest(body) {
     if (!body || !Object.hasOwn(shapes, body.action) || typeof body.dir !== 'string'
         || body.dir.length > 4096 || /[\u0000-\u001f\u007f\\]/u.test(body.dir)
         || body.dir.startsWith('/') || body.dir.split('/').some(part => part === '.' || part === '..')) return false;
-    if (Object.keys(body).sort().join(',') !== ['action', 'dir', ...shapes[body.action]].sort().join(',')) return false;
+    const savedTimer = ['get-timer', 'set-timer'].includes(body.action) && ('robot' in body || 'codingAgent' in body);
+    const creationTimer = body.action === 'create-pair' && Object.hasOwn(body, 'timer');
+    if (Object.keys(body).sort().join(',') !== ['action', 'dir', ...shapes[body.action], ...(savedTimer ? ['robot', 'codingAgent'] : []), ...(creationTimer ? ['timer'] : [])].sort().join(',')) return false;
+    if (['get-timer', 'set-timer', 'register-timer'].includes(body.action) && !identifier(body.id)) return false;
+    if (body.action === 'set-timer' || creationTimer) { try { timerSettings(body.timer); } catch { return false; } }
+    if (body.action === 'register-timer' && (!body.launch || !['historyBefore,nativeSessionId', 'historyBefore,interruptInput,nativeSessionId'].includes(Object.keys(body.launch).sort().join(','))
+        || Object.hasOwn(body.launch, 'interruptInput') && ![null, '\u001b'].includes(body.launch.interruptInput)
+        || body.launch.nativeSessionId !== null && !identifier(body.launch.nativeSessionId)
+        || body.launch.historyBefore !== null && (!Array.isArray(body.launch.historyBefore) || body.launch.historyBefore.length > 1000
+        || !body.launch.historyBefore.every(identifier)))) return false;
     if ('robot' in body && !identifier(body.robot)) return false;
     if ('codingAgent' in body && !identifier(body.codingAgent)) return false;
     if ('resume' in body && body.resume !== null && !identifier(body.resume)) return false;
@@ -71,6 +85,45 @@ async function execute(manager, req, routePlan, body) {
     const api = (operation, input) => manager.homeProfiles.callCodingSession({ req, routePlan,
         providerName: candidates[0][0], operation, body: input });
     const live = async () => (await manager.listLiveSessions({ req, routePlan })).sessions.filter(row => row.status !== 'exited');
+    if (['get-timer', 'set-timer', 'register-timer'].includes(body.action)) {
+        if ('robot' in body) {
+            const index = await api('index', { directory: dir });
+            if (!index.sessions?.some(entry => entry.id === body.id && entry.robotId === body.robot && entry.codingAgent === body.codingAgent)) {
+                throw fail('This saved coding session is no longer available.');
+            }
+            if (!routePlan.lease.isCurrent() || routePlan.lease.commit() !== true) throw fail('Routing changed.', 'WEBTTY_GENERATION_CHANGED');
+            const key = timerKey(candidates[0][0], dir, body.robot, body.codingAgent, body.id);
+            const record = [...manager.codingTimers.records.values()].find(entry => entry.key === key);
+            if (record) {
+                if (!await manager.authorize(req, routePlan, record.session.id, 'control')) throw fail('Timer session is unavailable.');
+                const timer = body.action === 'set-timer' ? await manager.codingTimers.configure(record.session, body.timer) : manager.codingTimers.snapshot(record.session);
+                return { ok: true, timer, defaults: DEFAULT_TIMER_SETTINGS };
+            }
+            if (body.action === 'set-timer') manager.codingTimers.store.put(key, { settings: timerSettings(body.timer) });
+            const saved = manager.codingTimers.store.get(key);
+            return { ok: true, timer: { ...(saved?.settings || DEFAULT_TIMER_SETTINGS), state: 'stopped', reason: saved?.reason || '' }, defaults: DEFAULT_TIMER_SETTINGS };
+        }
+        const stateRoot = path.join(directory.workspaceRealPath, '.ploinky');
+        if (fs.realpathSync(stateRoot) !== stateRoot) throw fail('Invalid workspace state directory.');
+        const pairFile = storePath(directory.workspaceRealPath);
+        try { if (!fs.lstatSync(pairFile).isFile() || fs.realpathSync(pairFile) !== pairFile) throw fail('Invalid coding session store.'); }
+        catch (error) { if (error.code !== 'ENOENT') throw error; }
+        const pair = readStore(pairFile).sessions.find(entry => entry.id === body.id && entry.folder === directory.absolutePath);
+        const session = manager.sessions.get(pair ? pair.worker.terminalId : body.id);
+        if (session) {
+            if (session.cwdRelative !== dir || session.profile?.provider !== candidates[0][0]) throw fail('Invalid timer session.');
+            if (!await manager.authorize(req, routePlan, session.id, 'control')) throw fail('Timer session is unavailable.');
+            if (body.action === 'register-timer') { await manager.codingTimers.launched(session, body.launch); return { ok: true }; }
+            const timer = body.action === 'set-timer' ? await manager.codingTimers.configure(session, body.timer) : manager.codingTimers.snapshot(session);
+            if (!timer) throw fail('This session has no coding timer.');
+            return { ok: true, timer, defaults: DEFAULT_TIMER_SETTINGS };
+        }
+        if (!pair || body.action === 'register-timer') throw fail('This session is no longer running.');
+        const key = timerKey('pair', pair.id);
+        if (body.action === 'set-timer') manager.codingTimers.store.put(key, { settings: timerSettings(body.timer) });
+        const saved = manager.codingTimers.store.get(key);
+        return { ok: true, timer: { ...(saved?.settings || DEFAULT_TIMER_SETTINGS), state: saved?.state || 'stopped', reason: saved?.reason || '' }, defaults: DEFAULT_TIMER_SETTINGS };
+    }
     const openTerminal = async launched => {
         const discovery = await manager.discoverTargets({ req, routePlan, directory: dir,
             profile: { provider: candidates[0][0], id: launched.profile } });
@@ -83,10 +136,11 @@ async function execute(manager, req, routePlan, body) {
         const created = await manager.create({ req, routePlan, launch: targets[0].launch, cols: 120, rows: 36, closePolicy: 'keep' });
         // An explicit browser launch should survive while the new tab completes its handoff.
         manager.retainDetachedForSupervision(manager.sessions.get(created.id));
+        await manager.codingTimers.launched(manager.sessions.get(created.id), launched);
         return { sessionId: created.id, viewId: created.view.id };
     };
     const handoff = async id => ({ ok: true, terminalId: id, ...(await manager.createAttachToken({ req, routePlan, id })) });
-    if (body.action === 'robots') return api('robots', {});
+    if (body.action === 'robots') return { ...await api('robots', {}), timerDefaults: DEFAULT_TIMER_SETTINGS };
     if (body.action === 'agents') return api('agents', { robot: body.robot });
     if (body.action === 'overview') {
         const [index, { robots = [] }] = await Promise.all([api('index', { directory: dir }), api('robots', {})]);
@@ -94,15 +148,20 @@ async function execute(manager, req, routePlan, body) {
         const running = (await live()).filter(row => row.cwd === dir && row.profileProvider === candidates[0][0]);
         const sessions = (index.sessions || []).filter(entry => !running.some(row =>
             row.profileId?.startsWith(`${entry.robotId}.default.${entry.codingAgent}.`)
-            && ['r', 'n'].some(prefix => row.profileId.endsWith(`.${prefix}-${entry.id}`))));
-        return { ok: true, sessions: sessions.map(entry => ({ ...entry, robotName: robotNames.get(entry.robotId) || entry.robotName || entry.robotId })), refreshing: index.refreshing === true, errors: index.errors || [],
+            && (row.nativeSessionId === entry.id || ['r', 'n'].some(prefix => row.profileId.endsWith(`.${prefix}-${entry.id}`)))));
+        const savedTimers = manager.codingTimers.store.read();
+        const timerClosures = Object.values(savedTimers).filter(entry => entry.directory === dir
+            && entry.provider === candidates[0][0] && ['closed', 'cleanup_failed'].includes(entry.state) && entry.reason)
+            .sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 5).map(({ sessionId, state, reason, updatedAt }) => ({ sessionId, state, reason, updatedAt }));
+        return { ok: true, timerClosures, sessions: sessions.map(entry => ({ ...entry, robotName: robotNames.get(entry.robotId) || entry.robotName || entry.robotId,
+            timer: timerSummary(savedTimers[timerKey(candidates[0][0], dir, entry.robotId, entry.codingAgent, entry.id)]?.settings) })), refreshing: index.refreshing === true, errors: index.errors || [],
             running: running.filter(row => row.profileId?.split('.').length >= 3).map(row => {
                 const [robotId, , codingAgent] = row.profileId.split('.');
                 const conversation = index.sessions?.find(entry => entry.robotId === robotId && entry.codingAgent === codingAgent
-                    && ['r', 'n'].some(prefix => row.profileId.endsWith(`.${prefix}-${entry.id}`)));
+                    && (row.nativeSessionId === entry.id || ['r', 'n'].some(prefix => row.profileId.endsWith(`.${prefix}-${entry.id}`))));
                 const title = conversation?.title !== conversation?.id ? conversation?.title || '' : '';
                 const createdAt = conversation?.createdAt || row.startedAt || row.createdAt;
-                return { ...row, title, createdAt, robotId, robotName: robotNames.get(robotId) || index.sessions?.find(entry => entry.robotId === robotId)?.robotName || robotId, codingAgent };
+                return { ...row, timer: timerSummary(row.timer), title, createdAt, robotId, robotName: robotNames.get(robotId) || index.sessions?.find(entry => entry.robotId === robotId)?.robotName || robotId, codingAgent };
             }) };
     }
     if (body.action === 'sessions') {
@@ -110,7 +169,7 @@ async function execute(manager, req, routePlan, body) {
         const running = (await live()).filter(row => row.cwd === dir && row.profileProvider === candidates[0][0]
             && row.profileId?.split('.')[0] === body.robot && row.profileId?.split('.')[2] === body.codingAgent);
         return { ok: true, running, sessions: (history.sessions || []).filter(entry => !running.some(row =>
-            ['r', 'n'].some(prefix => row.profileId.endsWith(`.${prefix}-${entry.id}`)))) };
+            (row.nativeSessionId === entry.id || ['r', 'n'].some(prefix => row.profileId.endsWith(`.${prefix}-${entry.id}`))))) };
     }
     if (body.action === 'kill') {
         const row = (await live()).find(entry => entry.id === body.id && entry.cwd === dir
@@ -134,7 +193,7 @@ async function execute(manager, req, routePlan, body) {
         if (body.resume) {
             const existing = (await live()).filter(row => row.cwd === dir && row.profileProvider === candidates[0][0]
                 && row.profileId?.startsWith(`${body.robot}.default.${body.codingAgent}.`)
-                && ['r', 'n'].some(prefix => row.profileId.endsWith(`.${prefix}-${body.resume}`)));
+                && (row.nativeSessionId === body.resume || ['r', 'n'].some(prefix => row.profileId.endsWith(`.${prefix}-${body.resume}`))));
             if (existing.length === 1) return handoff(existing[0].id);
             if (existing.length > 1) throw fail('Several terminals use this conversation. Choose a running terminal.');
         }
@@ -155,6 +214,7 @@ async function execute(manager, req, routePlan, body) {
         const [{ robots = [] }, index] = await Promise.all([api('robots', {}), api('index', { directory: dir })]);
         const robotNames = new Map(robots.map(robot => [robot.id, robot.name]));
         return { ok: true, pairs: pairs.map(pair => ({ id: pair.id, createdAt: pair.createdAt, updatedAt: pair.updatedAt,
+            timer: timerSummary(manager.codingTimers.snapshot(manager.sessions.get(pair.worker.terminalId)) || manager.codingTimers.store.get(timerKey('pair', pair.id))?.settings),
             roles: ['supervisor', 'worker'].map(role => ({ role, robotId: pair[role].robotId, robotName: robotNames.get(pair[role].robotId) || pair[role].robotName || pair[role].robotId,
                 codingAgent: pair[role].codingAgent, terminalId: pair[role].terminalId,
                 createdAt: pair.createdAt,
@@ -175,7 +235,10 @@ async function execute(manager, req, routePlan, body) {
     if (body.action === 'create-pair') {
         const record = await createSupervisedPair({ api, client, openTerminal, directory: dir, folder: directory.absolutePath,
             supervisor: body.supervisor, worker: body.worker });
-        try { save(record); }
+        try {
+            if (body.timer) await manager.codingTimers.configure(manager.sessions.get(record.worker.terminalId), body.timer);
+            save(record);
+        }
         catch (error) {
             await manager.supervisedPairs.remove(req, routePlan, record.id).catch(() => {});
             for (const role of ['supervisor', 'worker']) await manager.closeAuthorized(req, routePlan, record[role].terminalId).catch(() => {});

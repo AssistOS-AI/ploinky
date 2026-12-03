@@ -20,7 +20,7 @@ function fixture(t) {
         manifests: { provider: { webtty: { homeProfiles: { version: 1, resolve: `${base}/profiles/resolve` },
             codingSessions: { version: 1, api: `${base}/coding-sessions` } } } } };
     const routePlan = { snapshot, lease: { isCurrent: () => true, commit: () => true } };
-    const manager = { workspaceRoot, sessions, validatedLease: async () => ({}),
+    const manager = { workspaceRoot, sessions, codingTimers: { launched: async () => {}, snapshot: () => null, store: { read: () => ({}), get: () => null } }, validatedLease: async () => ({}),
         homeProfiles: { callCodingSession: async ({ operation, body }) => {
             calls.push([operation, body]);
             if (operation === 'robots') return { ok: true, robots: [{ id: 'default', name: 'Default' }] };
@@ -107,6 +107,35 @@ test('pair registration failure cleans up both processes and writes no history',
     assert.ok(f.calls.some(([operation]) => operation === 'control-close'));
 });
 
+test('pair creation applies timer settings before handoff and cleans up if configuration fails', async t => {
+    for (const failConfiguration of [false, true]) {
+        const f = fixture(t);
+        const timer = { enabled: false, intervalMinutes: 120, prompt: 'Is your work complete?' };
+        let configured = false;
+        f.manager.codingTimers.configure = async (session, settings) => {
+            assert.equal(f.sessions.size, 2);
+            assert.equal(session.id, [...f.sessions.keys()][1], 'configure the worker timer');
+            assert.deepEqual(settings, timer);
+            if (failConfiguration) throw new Error('Timer could not be saved');
+            configured = true;
+        };
+        f.manager.supervisedPairs.remove = async () => {};
+        const handoff = f.manager.createAttachToken;
+        f.manager.createAttachToken = async input => { assert.equal(configured, true); return handoff(input); };
+        const body = { supervisor: { robotId: 'default', codingAgent: 'vibe' }, worker: { robotId: 'default', codingAgent: 'vibe' }, timer };
+        if (failConfiguration) {
+            await assert.rejects(f.call('create-pair', body), /Timer could not be saved/);
+            assert.equal(f.sessions.size, 0);
+            assert.equal(readStore(storePath(f.workspaceRoot)).sessions.length, 0);
+        } else {
+            await f.call('create-pair', body);
+            assert.equal(configured, true);
+            assert.equal(f.sessions.size, 2);
+        }
+        assert.equal(validateCodingSessionRequest({ action: 'create-pair', dir: 'project', ...body, timer: { ...timer, intervalMinutes: 0 } }), false);
+    }
+});
+
 test('generation changes and state symlinks cannot launch a pair', async t => {
     const f = fixture(t);
     fs.symlinkSync(path.join(f.workspaceRoot, 'project'), storePath(f.workspaceRoot));
@@ -128,18 +157,22 @@ test('resuming an already mapped running native conversation reuses the process'
 
 test('folder overview reads the persistent index and live terminals without scanning catalogs', async t => {
     const f = fixture(t);
+    const { timerKey } = await import('../../cli/server/webtty/codingTimerStore.mjs');
+    f.manager.codingTimers.store.read = () => ({ [timerKey('provider', 'project', 'a', 'vibe', 'old')]: { settings: { enabled: false, intervalMinutes: 45 } } });
     f.manager.homeProfiles.callCodingSession = async ({ operation }) => {
         if (operation === 'robots') return { robots: [{ id: 'a', name: 'Alpha renamed' }] };
         assert.equal(operation, 'index');
         return { sessions: [{ id: 'saved', title: 'My conversation', robotId: 'a', robotName: 'Alpha', codingAgent: 'vibe' },
             { id: 'old', robotId: 'a', robotName: 'Alpha', codingAgent: 'vibe' }] };
     };
-    f.sessions.set('live', { id: 'live', cwd: 'project', status: 'detached', profileProvider: 'provider', profileId: 'a.default.vibe.r-saved' });
+    f.sessions.set('live', { id: 'live', cwd: 'project', status: 'detached', profileProvider: 'provider', profileId: 'a.default.vibe.r-saved', timer: { enabled: true, intervalMinutes: 300 } });
     f.sessions.set('other', { id: 'other', cwd: 'elsewhere', status: 'detached', profileProvider: 'provider', profileId: 'b.default.vibe.r-saved' });
     const result = await f.call('overview');
     assert.deepEqual(result.running.map(row => [row.id, row.robotName, row.codingAgent]), [['live', 'Alpha renamed', 'vibe']]);
     assert.deepEqual(result.sessions.map(row => row.id), ['old']);
     assert.equal(result.running[0].title, 'My conversation');
+    assert.deepEqual(result.running[0].timer, { enabled: true, intervalMinutes: 300 });
+    assert.deepEqual(result.sessions[0].timer, { enabled: false, intervalMinutes: 45 });
     assert.equal(result.refreshing, false);
 });
 
@@ -237,6 +270,9 @@ test('supervised lists resolve current robot names instead of saved IDs', async 
     await f.call('create-pair', { supervisor: { robotId: 'default', codingAgent: 'vibe' }, worker: { robotId: 'default', codingAgent: 'vibe' } });
     const result = await f.call('pairs');
     assert.deepEqual(result.pairs[0].roles.map(role => role.robotName), ['Default', 'Default']);
+    assert.deepEqual(result.pairs[0].timer, { enabled: true, intervalMinutes: 30 });
+    f.manager.codingTimers.store.get = () => ({ settings: { enabled: false, intervalMinutes: 60 } });
+    assert.deepEqual((await f.call('pairs')).pairs[0].timer, { enabled: false, intervalMinutes: 60 });
 });
 
 test('pair actions stop both processes or remove only configuration', async t => {
@@ -270,4 +306,67 @@ test('pair kill refuses terminal IDs outside the selected folder before stopping
     f.sessions.get(pair.worker.terminalId).cwd = 'another-folder';
     await assert.rejects(f.call('kill-pair', { id: pair.id }));
     assert.equal(f.sessions.size, 2);
+});
+
+test('timer routes validate settings and authorize the selected live process before changing them', async t => {
+    const { CodingSessionTimers } = await import('../../cli/server/webtty/codingSessionTimers.mjs');
+    const { DEFAULT_TIMER_SETTINGS } = await import('../../cli/utils/codingSessionTimer.mjs');
+    const f = fixture(t), id = 't'.repeat(32);
+    f.manager.now = Date.now;
+    f.manager.codingTimers = new CodingSessionTimers(f.manager);
+    t.after(() => f.manager.codingTimers.close());
+    const row = { id, profile: { provider: 'provider', id: 'robot.default.agent.r-native' }, cwdRelative: 'project' };
+    f.sessions.set(id, row);
+    f.manager.codingTimers.register(row, { user: { id: 'admin', roles: ['admin'] } }, f.routePlan);
+    let allowed = true;
+    f.manager.authorize = async (_req, _route, target, action) => { assert.equal(target, id); assert.equal(action, 'control'); return allowed ? row : null; };
+    const settings = { ...DEFAULT_TIMER_SETTINGS, enabled: false, intervalMinutes: 150, prompt: 'Any checks left?' };
+    assert.equal((await f.call('get-timer', { id })).timer.intervalMinutes, 30);
+    await f.call('set-timer', { id, timer: settings });
+    const saved = await f.call('get-timer', { id });
+    assert.equal(Object.hasOwn(saved, 'responseInstructions'), false);
+    assert.equal(saved.timer.enabled, false); assert.equal(saved.timer.prompt, settings.prompt);
+    const launch = { nativeSessionId: 'native', historyBefore: null, interruptInput: '\u001b' };
+    await f.call('register-timer', { id, launch });
+    assert.equal(row.codingInterruptInput, '\u001b');
+    for (const interruptInput of ['\u0003', 'arbitrary input', 27]) {
+        assert.equal(validateCodingSessionRequest({ action: 'register-timer', dir: 'project', id, launch: { ...launch, interruptInput } }), false);
+    }
+    assert.equal(validateCodingSessionRequest({ action: 'register-timer', dir: 'project', id, launch }), true);
+    allowed = false;
+    await assert.rejects(f.call('register-timer', { id, launch }), /unavailable/);
+    await assert.rejects(f.call('set-timer', { id, timer: DEFAULT_TIMER_SETTINGS }), /unavailable/);
+    assert.equal(f.manager.codingTimers.snapshot(row).enabled, false);
+    assert.equal(validateCodingSessionRequest({ action: 'set-timer', dir: 'project', id, timer: { ...settings, intervalMinutes: 0 } }), false);
+    assert.equal(validateCodingSessionRequest({ action: 'set-timer', dir: 'project', id, timer: settings, owner: 'other' }), false);
+});
+
+test('saved conversation timers can be edited without launching and are restored on resume', async t => {
+    const { CodingSessionTimers } = await import('../../cli/server/webtty/codingSessionTimers.mjs');
+    const { DEFAULT_TIMER_SETTINGS } = await import('../../cli/utils/codingSessionTimer.mjs');
+    const f = fixture(t);
+    f.manager.codingTimers = new CodingSessionTimers(f.manager);
+    t.after(() => f.manager.codingTimers.close());
+    f.manager.homeProfiles.callCodingSession = async ({ operation, body }) => {
+        assert.equal(operation, 'index'); assert.equal(body.directory, 'project');
+        return { sessions: [{ id: 'native', robotId: 'robot', codingAgent: 'agent' }] };
+    };
+    const target = { id: 'native', robot: 'robot', codingAgent: 'agent' };
+    const settings = { ...DEFAULT_TIMER_SETTINGS, enabled: false, intervalMinutes: 90, prompt: 'More work?' };
+    assert.equal((await f.call('get-timer', target)).timer.intervalMinutes, 30);
+    await f.call('set-timer', { ...target, timer: settings });
+    assert.equal((await f.call('get-timer', target)).timer.enabled, false);
+    assert.equal(f.sessions.size, 0, 'configuring history must not start a process');
+    await assert.rejects(f.call('set-timer', { ...target, robot: 'other', timer: settings }), /no longer available/);
+    assert.equal(validateCodingSessionRequest({ action: 'get-timer', dir: 'project', id: 'native', robot: 'robot' }), false);
+    const row = { id: 'r'.repeat(32), profile: { provider: 'provider', id: 'robot.default.agent.r-native' }, cwdRelative: 'project' };
+    f.sessions.set(row.id, row);
+    f.manager.codingTimers.register(row, { user: { id: 'admin' } }, f.routePlan);
+    assert.equal(f.manager.codingTimers.snapshot(row).enabled, false);
+    assert.equal(f.manager.codingTimers.snapshot(row).intervalMinutes, 90);
+    f.manager.authorize = async () => null;
+    await assert.rejects(f.call('set-timer', { ...target, timer: DEFAULT_TIMER_SETTINGS }), /unavailable/);
+    f.manager.authorize = async () => row;
+    await f.call('set-timer', { ...target, timer: { ...settings, intervalMinutes: 120 } });
+    assert.equal(f.manager.codingTimers.snapshot(row).intervalMinutes, 120);
 });

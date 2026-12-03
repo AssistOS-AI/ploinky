@@ -69,7 +69,7 @@ function createHarness({
         elements.set(id, value);
         return value;
     }
-    for (const id of ['directory', 'target', 'access', 'status', 'status-dot', 'dimensions', 'message', 'terminal', 'role', 'profile', 'kill']) element(id);
+    for (const id of ['directory', 'target', 'access', 'status', 'status-dot', 'dimensions', 'message', 'terminal', 'role', 'profile', 'kill', 'session-id']) element(id);
 
     class FakeTerminal {
         constructor(options) {
@@ -415,6 +415,7 @@ test('fragment launch is stripped immediately, sent only in JSON, and POST compl
     assert.equal(harness.elements.get('target').textContent, '<agent> — repo/agent');
     assert.equal(harness.elements.get('access').textContent, 'Read only folder mapping');
     assert.equal(harness.elements.get('directory').textContent, '/code/<folder>');
+    assert.equal(harness.elements.get('session-id').textContent, 'terminal-abcdefghijklmnop');
     assert.equal(harness.sources.length, 1);
     assert.equal(harness.sources[0].url, `/webtty/sessions/terminal-abcdefghijklmnop/stream?view=${'v'.repeat(32)}`);
 });
@@ -845,6 +846,22 @@ test('CLOSED stream recreates after a refused reconnect, resets once and replays
 
 // A retired shell answers a reconnect of its eligible view with one exit
 // event and a finished response; the recovered stream must then stay closed.
+test('completed coding tasks close without an error indicator; timer failures have readable messages', async () => {
+    for (const [reason, message, error] of [
+        ['timer_no_work', 'Task completed. The session was closed.', false],
+        ['timer_delivery_error', 'The session was closed because the completion check could not be sent.', true],
+        ['timer_response_timeout', 'The session was closed because the agent did not answer the completion check within 10 minutes.', true],
+        ['timer_agent_error', 'The session was closed because an error occurred while checking whether the task was complete.', true],
+    ]) {
+        const harness = createHarness();
+        await flushTasks();
+        harness.sources[0].emit('exit', { reason });
+        assert.equal(harness.elements.get('message').textContent, message);
+        assert.equal(harness.elements.get('status-dot').className, error ? 'status-dot error' : 'status-dot');
+        assert.equal(harness.terminal.options.disableStdin, true);
+    }
+});
+
 test('a recovered stream that receives exit shows Closed and stops recovery, input and mutations', async () => {
     for (const reconnect of ['recovered source', 'native reconnect']) {
         const harness = createHarness();

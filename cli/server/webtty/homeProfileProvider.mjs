@@ -366,7 +366,7 @@ export class WebttyHomeProfileProvider {
 
     async callCodingSession({ req, routePlan, providerName, operation, body }) {
         if (!isAdminUser(req?.user)) throw profileError('administrator');
-        if (!['robots', 'agents', 'history', 'sync-history', 'launch', 'index', 'control-create', 'control-close'].includes(operation)) {
+        if (!['robots', 'agents', 'history', 'sync-history', 'launch', 'index', 'observe', 'control-create', 'control-close'].includes(operation)) {
             throw profileError('coding_operation');
         }
         const snapshot = currentSnapshot(routePlan);
@@ -376,7 +376,7 @@ export class WebttyHomeProfileProvider {
         return this.callProvider({ req, routePlan, snapshot, provider,
             control: { path: `${declaration.api}/${operation}`, body },
             // Native history runs a confined helper; it is not a cheap home-path lookup.
-            ...(['history', 'sync-history'].includes(operation) ? { deadlineMs: 15_000 } : {}),
+            ...(['history', 'sync-history', 'observe'].includes(operation) ? { deadlineMs: 15_000 } : {}),
             ...(operation === 'index' ? { responseBytes: 8 * 1024 * 1024 } : {}) });
     }
 

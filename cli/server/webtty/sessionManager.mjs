@@ -1,3 +1,4 @@
+import { CodingSessionTimers } from './codingSessionTimers.mjs';
 import { SupervisedPairs } from './supervisedPairs.mjs';
 import { createTerminalQueryStripper } from '../../../core-services/webtty/terminal-queries.mjs';
 import crypto from 'node:crypto';
@@ -189,6 +190,7 @@ export class WebttySessionManager {
         this.routerEpoch = randomId(18);
         this.sessions = new Map();
         this.supervisedPairs = new SupervisedPairs(this);
+        this.codingTimers = new CodingSessionTimers(this);
         this.pendingCreations = new Map();
         this.tombstones = new Map();
         this.userCounts = new Map();
@@ -566,6 +568,7 @@ export class WebttySessionManager {
     }
 
     closePolicyOf(session) {
+        if (session?.codingTimer) return 'keep';
         return session.closePolicy === 'stop' ? 'stop' : 'keep';
     }
 
@@ -608,6 +611,8 @@ export class WebttySessionManager {
             // The home profile that opened the terminal, so a provider's own client can find its sessions.
             profileProvider: displayText(session.profile?.provider, 128) || null,
             profileId: displayText(session.profile?.id, 128) || null,
+            ...(session.codingTimer ? { timer: this.codingTimers.snapshot(session),
+                nativeSessionId: this.codingTimers.records.get(session.id)?.nativeId || null } : {}),
             cwd: session.cwdRelative || '',
             capabilities: { watch: true, input: isOwner, stop: true, message: false },
             attach: { mode: 'webtty' },
@@ -885,6 +890,7 @@ export class WebttySessionManager {
         if (!CLOSE_POLICIES.has(policy)) throw errorWithCode('WEBTTY_CLOSE_POLICY_INVALID');
         const session = await this.authorize(req, routePlan, id, 'control');
         if (!session) throw errorWithCode('WEBTTY_SESSION_NOT_FOUND');
+        if (session.codingTimer) policy = 'keep';
         session.closePolicy = policy;
         if (policy === 'keep') {
             this.cancelPendingStop(session, 'policy_keep');
@@ -1416,6 +1422,7 @@ export class WebttySessionManager {
                 this.assertStartupActive(session);
             }
             this.scheduleDetachedClose(session, 'stream_never_attached');
+            this.codingTimers.register(session, req, routePlan);
             // Startup admission remains cancellable until readiness is durable.
             // Thereafter browser authority belongs to individual viewers.
             try { session.unsubscribeAuth?.(); } catch (_) { }
@@ -1728,6 +1735,7 @@ export class WebttySessionManager {
         }
         this.touch(session);
         for (const viewer of session.viewers.values()) this.enqueueViewer(session, viewer, encoded);
+        this.codingTimers.output(session, message.data);
     }
 
     assertViewerQuota(session) {
@@ -2037,6 +2045,7 @@ export class WebttySessionManager {
             if (session.closed) return true;
         }
         session.closing = true;
+        this.codingTimers.ended(session, reason);
         // A close of any kind owns cleanup; a pending tab-close stop never runs.
         this.clearPendingStop(session);
         session.validationEpoch += 1;
@@ -2354,8 +2363,8 @@ export class WebttySessionManager {
         for (const session of sessions) {
             if (session.closed || session.closing || session.startupInProgress) continue;
             let reason = '';
-            if (now - session.createdAt >= this.limits.absoluteLifetimeMs) reason = 'absolute_timeout';
-            else if (now - session.lastActivityAt >= this.limits.idleLifetimeMs) reason = 'idle_timeout';
+            if (!session.codingTimer && now - session.createdAt >= this.limits.absoluteLifetimeMs) reason = 'absolute_timeout';
+            else if (!session.codingTimer && now - session.lastActivityAt >= this.limits.idleLifetimeMs) reason = 'idle_timeout';
             else if (Number.isFinite(session.targetUndecidedSince)
                 && now - session.targetUndecidedSince >= this.limits.targetUndecidedLimitMs) reason = 'target_unverifiable';
             if (reason) { shortChecks.push(this.closeSession(session, reason)); continue; }
@@ -2380,6 +2389,7 @@ export class WebttySessionManager {
     }
 
     async closeAll(reason = 'router_shutdown') {
+        this.codingTimers.close();
         this.supervisedPairs.close();
         if (!this.closed) {
             this.closed = true;

@@ -213,6 +213,30 @@ export class ListMenu {
         });
     }
 
+    // Edits one bounded text field without leaving raw input listeners behind.
+    text(view, label, initial = '', limit = 80) {
+        this.open();
+        let value = initial;
+        const draw = () => this.draw({ ...view, status: `${label}: ${value}`, help: 'Type text · Ctrl+U clear · Backspace erase · Enter accept · Esc cancel' });
+        draw();
+        return new Promise(resolve => {
+            const finish = result => { this.input.off('data', onData); this.input.off('end', onEnd); resolve(result); };
+            const onEnd = () => finish(null);
+            const onData = chunk => {
+                const text = chunk.toString('utf8');
+                if (text === '\x15') { value = ''; draw(); return; }
+                if (text === '\x1b' || text === '\x03') { finish(null); return; }
+                for (const key of parseKeys(text)) {
+                    if (key === 'enter') { finish(value); return; }
+                    if (key === 'back') value = Array.from(value).slice(0, -1).join('');
+                    else if (key.length === 1 && value.length < limit) value += key;
+                }
+                draw();
+            };
+            this.input.on('data', onData); this.input.once('end', onEnd);
+        });
+    }
+
     // A yes/no question on the status line; anything but y or Y answers no.
     confirm(view, question) {
         this.open();

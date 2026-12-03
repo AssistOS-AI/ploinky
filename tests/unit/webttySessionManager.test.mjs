@@ -3847,6 +3847,20 @@ test('A8: watchers neither signal nor cancel, and the toggle race arms only with
     });
 });
 
+test('coding timers own the lifetime even when disabled or the browser requests stop on close', async t => {
+    const f = await closePolicyFixture(t);
+    f.session.codingTimer = { snapshot: () => ({ enabled: false, state: 'disabled' }) };
+    f.manager.retainDetachedForSupervision(f.session);
+    f.open(f.created.view.id);
+    assert.deepEqual(await f.intent(f.created.view.id, 'stop'), { pending: false });
+    assert.deepEqual(await f.manager.setClosePolicy({ req: f.owner, routePlan: f.plan, id: f.created.id, policy: 'stop' }),
+        { closePolicy: 'keep', pendingStopUntil: null });
+    await f.tick(8 * 24 * 60 * 60_000);
+    await f.manager.validateLiveSessions();
+    assert.equal(f.alive(), true, 'neither idle nor absolute age stops the coding process');
+    assert.equal(f.worker.closed, 0);
+});
+
 test('A8: a missing signal never closes; only the never-attached, idle and absolute rules do', async (t) => {
     await t.test('stop policy without a signal stays alive', async (t2) => {
         const f = await closePolicyFixture(t2);

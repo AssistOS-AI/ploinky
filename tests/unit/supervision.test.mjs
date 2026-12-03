@@ -245,8 +245,7 @@ test('editing tasks.md never delivers a prompt; monitoring starts only after wor
     clock += 600000;
     await monitor.once();
     await monitor.once();
-    assert.equal(alerts.length, 1);
-    assert.match(alerts[0], /instructions were sent/u);
+    assert.equal(alerts.length, 0, 'elapsed time no longer wakes the supervisor');
     assert.deepEqual(delivered, []);
 });
 
@@ -541,49 +540,16 @@ test('supervision skills use managed exports and preserve unrelated or conflicti
 });
 
 
-test('silence follows terminal output while results remain history, not task state', async () => {
-    let clock = 1_000_000;
-    let output = null;
-    let results = '';
-    let failNotify = false;
-    const alerts = [];
-    const courier = createSupervisionCourier({ folder: '/unused', workerTerminalId: 'worker',
-        now: () => clock, activityMs: 0,
-        deliver: async () => {}, readResults: async () => results,
-        activity: async () => ({ lastOutputAt: output, lastActivityAt: clock }),
-        notifySupervisor: async text => { if (failNotify) throw new Error('temporarily unavailable'); alerts.push(text); },
-    });
-    await courier.sent();
-    await courier.once();
-    clock += 599_999;
-    await courier.once();
-    assert.equal(alerts.length, 0);
-    clock++;
-    failNotify = true;
-    await courier.once();
-    failNotify = false;
-    await courier.once();
-    assert.equal(alerts.length, 1, 'failed notification is retried');
-    await courier.once();
-    assert.equal(alerts.length, 1, 'no repeated alert for the same silence');
-    output = ++clock;
-    await courier.once();
-    clock += 600_000;
-    await courier.once();
-    assert.equal(alerts.length, 2, 'new silence after resumed output triggers another alert');
-    results = '## Parser fix\nFinished the requested change. Checks passed.\n';
-    await courier.once();
-    assert.equal(alerts.length, 3, 'new history entries notify the supervisor');
-    await courier.once();
-    assert.equal(alerts.length, 3, 'unchanged history does not repeat notifications');
-    output = ++clock;
-    await courier.once();
-    clock += 600_000;
-    await courier.once();
-    assert.equal(alerts.length, 4, 'historical completion does not decide current task state');
-    await courier.sent();
-    await courier.once();
-    assert.equal(alerts.length, 4, 'a new assignment does not report existing history as new results');
+test('results notifications retry failures and ignore unchanged history without silence alarms', async () => {
+    let results = '', failed = false;
+    const notices = [];
+    const courier = createSupervisionCourier({ readResults: async () => results,
+        notifySupervisor: async text => { if (failed) throw new Error('offline'); notices.push(text); } });
+    await courier.sent(); await courier.once(); assert.equal(notices.length, 0);
+    results = 'New result'; failed = true; await courier.once(); assert.equal(notices.length, 0);
+    failed = false; await courier.once(); assert.equal(notices.length, 1);
+    await courier.once(); assert.equal(notices.length, 1);
+    await courier.sent(); await courier.once(); assert.equal(notices.length, 1);
 });
 
 for (const codingAgent of ['opencode', 'codex', 'pi', 'omp', 'claude', 'vibe', 'agy']) {

@@ -2,6 +2,7 @@ import {
     rememberRoleConversations, attachRole, createSupervisedPair, registerSupervisedPair, findLiveRow, killRoles, pairItems, pairRoleItems, runningTerminals,
     RELAY_EXIT_REASONS, relayStatus, supervisionTabs,
 } from '../utils/supervisionFlow.mjs';
+import { editCodingTimer } from './codingTimerScreen.mjs';
 import { SUPERVISION_ROLE_LABELS } from '../utils/supervisionRoles.mjs';
 import {
     findSession, readStore, removeSession, updateSession, upsertSession, writeStore,
@@ -110,14 +111,20 @@ export function createSupervisedScreen({
             throw new Error(failure(error));
         }
         const choice = await menu.select({ ...header, items, status,
-            help: '↑/↓ select · Enter open · n new · d forget · r refresh · Shift+Tab coding · q quit' },
-        { selected: state.remembered.pairs, actions: { n: 'new', d: 'delete', delete: 'delete', r: 'refresh' } });
+            help: '↑/↓ select · Enter open · n new · t timer · d forget · r refresh · Shift+Tab coding · q quit' },
+        { selected: state.remembered.pairs, actions: { n: 'new', t: 'timer', d: 'delete', delete: 'delete', r: 'refresh' } });
         state.remembered.pairs = choice.index;
         state.status = '';
         if (choice.action === 'tab') return { mode: 'coding' };
         if (choice.action === 'quit') return { quit: true };
         if (choice.action === 'refresh') return {};
         const item = items[choice.index];
+        if (choice.action === 'timer') {
+            if (item?.kind !== 'pair') { state.status = 'Select a supervised pair to configure its timer.'; return {}; }
+            try { if (await editCodingTimer({ menu, client, directory, id: item.session.id })) state.status = 'Timer settings saved.'; }
+            catch (error) { state.status = failure(error); }
+            return {};
+        }
         if (choice.action === 'delete') {
             if (item?.kind !== 'pair') { state.status = 'Only a saved session can be forgotten.'; return {}; }
             if (!await menu.confirm({ ...header, items, selected: choice.index },

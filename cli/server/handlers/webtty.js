@@ -237,7 +237,7 @@ export async function handleWebtty(req, res, parsedUrl, {
     if (pathname === '/webtty/coding-sessions' && method === 'POST') {
         if (!verifyMutationBeforeBody(req, res, routePlan)) return true;
         try {
-            const body = await readJsonBody(req, 8192);
+            const body = await readJsonBody(req, 128 * 1024);
             if (parsedUrl.search || !validateCodingSessionRequest(body)) {
                 sendError(res, 400, 'invalid_coding_session_request'); return true;
             }
@@ -492,7 +492,7 @@ export async function handleWebtty(req, res, parsedUrl, {
         catch (error) { mapOperationError(res, error); return true; }
         if (!session) { sendError(res, 404, 'not_found'); return true; }
         if (!commitMutation(routePlan, res)) return true;
-        try { await manager.input(session, body.data); manager.supervisedPairs?.userInput?.(session, body.data); sendJson(res, 200, { ok: true }); }
+        try { manager.codingTimers?.userInput(session, body.data); await manager.input(session, body.data); sendJson(res, 200, { ok: true }); }
         catch (error) { mapOperationError(res, error); }
         return true;
     }

@@ -107,7 +107,8 @@ export class SupervisedPairs {
         const monitor = this.createMonitor({ folder: pair.folder, pairId: id, workerTerminalId: worker.id,
             readResults: folder => readPairResults(folder, supervisor.target.directory.identity), now: this.manager.now,
             notifySupervisor: async text => { check(); await this.manager.input(supervisor, `\u001b[200~${text}\u001b[201~\r`); },
-            activity: () => { check(); return this.live(worker) ? worker : null; },
+            onSent: () => this.manager.codingTimers?.sent(worker),
+            onSending: () => this.manager.codingTimers?.sent(worker),
             onStatus: status => { pair.status = status; } });
         pair.monitor = monitor;
         pair.relay = this.createRelay({ api, client, monitor, now: this.manager.now,
@@ -121,27 +122,15 @@ export class SupervisedPairs {
         if (!this.live(worker)) throw fail('WEBTTY_SESSION_NOT_FOUND');
         // Both PTYs already started during creation. Registration explicitly admits background
         // execution, so a worker that has never had a viewer is not an abandoned launch.
+        if (previous) this.manager.codingTimers?.unpair(previous);
         this.manager.retainDetachedForSupervision(supervisor);
         this.manager.retainDetachedForSupervision(worker);
         this.stop(id);
         this.pairs.set(id, pair);
+        worker.codingInterruptInput = interruptInput;
+        this.manager.codingTimers?.pair(pair);
         pair.relay.start();
         return { ok: true, status: 'Server supervision active' };
-    }
-    userInput(session, data) {
-        for (const pair of this.pairs.values()) {
-            if (!pair.active || pair.supervisor !== session) continue;
-            // Bracketed paste may contain newlines; only an Enter outside it is a submission.
-            let pending = (pair.inputTail || '') + data;
-            pair.inputTail = '';
-            while (pending) {
-                if (pending.startsWith('\u001b[200~')) { pair.pasting = true; pending = pending.slice(6); continue; }
-                if (pending.startsWith('\u001b[201~')) { pair.pasting = false; pending = pending.slice(6); continue; }
-                if ('\u001b[200~'.startsWith(pending) || '\u001b[201~'.startsWith(pending)) { pair.inputTail = pending; break; }
-                if (!pair.pasting && (pending[0] === '\r' || pending[0] === '\n')) pair.monitor.userMessage();
-                pending = pending.slice(1);
-            }
-        }
     }
     stop(id) { const pair = this.pairs.get(id); if (pair) { pair.active = false; pair.relay.stop(); } this.pairs.delete(id); }
     async remove(req, routePlan, id) {
@@ -152,6 +141,7 @@ export class SupervisedPairs {
         const valid = await this.manager.auth.validateLease(lease, { req });
         if (!valid.ok || pair.owner !== lease.principal) throw fail('WEBTTY_OWNER_REQUIRED');
         if (routePlan.lease.commit() !== true) throw fail('WEBTTY_GENERATION_CHANGED');
+        this.manager.codingTimers?.unpair(pair);
         this.stop(id);
         return { ok: true };
     }

@@ -42,7 +42,7 @@ function fixture(t) {
         advance: value => { now += value; }, stale: () => { current = false; } };
 }
 
-test('server relays worker commands and monitors ten-minute silence with no connected CLI or viewer', async t => {
+test('server relays worker commands and results without waking the supervisor on silence', async t => {
     const f = fixture(t);
     await f.service.register(f.request, f.routePlan, f.body);
     const pair = f.service.pairs.get(f.body.id);
@@ -59,13 +59,10 @@ test('server relays worker commands and monitors ten-minute silence with no conn
     assert.equal(f.answers.find(a => a.requestId === 'send').result.delivered, true);
     f.advance(600001);
     await pair.monitor.once();
-    assert.equal(f.input[2][0], f.supervisor.id);
-    assert.match(f.input[2][1], /No worker terminal output for 10 minutes/u);
-    await pair.monitor.once();
-    assert.equal(f.input.length, 3, 'no duplicate alarm');
+    assert.equal(f.input.length, 2, 'silence never wakes the supervisor');
     fs.writeFileSync(path.join(f.folder, 'results.md'), '## Parser fix\nChecks passed.\n');
     await pair.monitor.once();
-    assert.match(f.input[3][1], /worker results/u);
+    assert.match(f.input[2][1], /worker results/u);
     f.commands.push({ requestId: 'status', deadline: 1000000, operation: 'worker_status', arguments: {} });
     f.manager.sessions.delete(f.worker.id);
     await pair.relay.once(); await pair.relay.once();

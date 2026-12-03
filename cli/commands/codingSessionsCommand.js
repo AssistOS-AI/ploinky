@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { editCodingTimer } from './codingTimerScreen.mjs';
 import path from 'node:path';
 
 import { listCodingSessionProviders } from '../utils/codingSessionProviders.mjs';
@@ -84,7 +85,7 @@ export async function listLiveSessions(client, provider, { robotId, codingAgent,
         if (row?.source !== 'webtty' || row.status === 'exited' || row.profileProvider !== provider.agent) return false;
         const profile = parseSessionProfile(row.profileId);
         return profile?.robotId === robotId && profile.codingAgent === codingAgent && row.cwd === directory;
-    }).map(row => ({ ...row, nativeSessionId: parseSessionProfile(row.profileId).nativeSessionId }));
+    }).map(row => ({ ...row, nativeSessionId: row.nativeSessionId || parseSessionProfile(row.profileId).nativeSessionId }));
 }
 
 function unavailableTerminalMessage(detail, directory, rows) {
@@ -123,6 +124,10 @@ export async function openSessionTerminal(client, provider, launched, { director
         ...terminalDimensions(output),
         closePolicy: 'keep',
     });
+    try {
+        await client.json('POST', '/webtty/coding-sessions', { action: 'register-timer', dir: directory, id: created.session.id,
+            launch: { nativeSessionId: launched.nativeSessionId || null, historyBefore: launched.historyBefore ?? null, interruptInput: launched.interruptInput || null } });
+    } catch (error) { await client.json('DELETE', `/webtty/sessions/${created.session.id}`).catch(() => {}); throw error; }
     return { sessionId: created.session.id, viewId: created.view.id };
 }
 
@@ -303,16 +308,26 @@ export async function runCodingSessionsCommand({
                 try {
                     const result = await menu.busy(header, () => client.json('POST', '/webtty/coding-sessions', { action: 'overview', dir: directory }));
                     items = folderSessionItems(result, now());
+                    const recent = result.timerClosures?.[0];
+                    if (recent && !status) status = `Last timer stop: ${recent.reason.replaceAll('_', ' ')}${recent.state === 'cleanup_failed' ? '; cleanup could not be confirmed' : ''}.`;
                 } catch (error) { status = failure(error); items = [{ kind: 'new', label: '+ New session' }]; }
                 const view = { ...header, items, status,
-                    help: `↑/↓ select · Enter open · n new · k kill · r refresh · Shift+Tab supervised · q quit · in a session: ${keyHelp}` };
-                const choice = await menu.select(view, { selected: remembered.sessions, actions: { n: 'new', k: 'kill', delete: 'kill', r: 'refresh' } });
+                    help: `↑/↓ select · Enter open · n new · t timer · k kill · r refresh · Shift+Tab supervised · q quit · in a session: ${keyHelp}` };
+                const choice = await menu.select(view, { selected: remembered.sessions, actions: { n: 'new', t: 'timer', k: 'kill', delete: 'kill', r: 'refresh' } });
                 status = '';
                 remembered.sessions = choice.index;
                 if (choice.action === 'tab') { mode = 'supervised'; supervisedState.level = 'pairs'; continue; }
                 if (choice.action === 'quit' || choice.action === 'back') return 0;
                 if (choice.action === 'refresh') continue;
                 item = choice.action === 'new' ? items[0] : items[choice.index];
+                if (choice.action === 'timer') {
+                    if (!['live', 'history'].includes(item?.kind)) { status = 'Select a coding session to configure its timer.'; continue; }
+                    const target = item.kind === 'live' ? { id: item.row.id }
+                        : { id: item.session.id, robot: item.session.robotId, codingAgent: item.session.codingAgent };
+                    try { if (await editCodingTimer({ menu, client, directory, ...target })) status = 'Timer settings saved.'; }
+                    catch (error) { status = failure(error); }
+                    continue;
+                }
                 if (choice.action === 'kill') {
                     if (item.kind !== 'live') { status = 'Only a running session can be killed.'; continue; }
                     if (!await menu.confirm({ ...view, selected: choice.index }, `Kill ${item.label.slice(2)}? Its conversation stays resumable.`)) continue;

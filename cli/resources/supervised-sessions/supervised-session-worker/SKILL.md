@@ -22,3 +22,7 @@ Implement the supervisor's requested changes in this folder. Run the requested c
 When finished, explain the outcome in the terminal and append it to `results.md`, then wait for further instructions. If blocked or waiting for input, explain why in both places. The server does not interpret history text as task state.
 
 Do not start unrelated work or take over planning. Do not commit unless the supervisor's instructions or the person authorize it. Do not change files outside this folder.
+
+## Session timer
+
+The service may interrupt you programmatically and ask whether you have finished the current task. Reply with only YES if you have finished the current task or NO if you still have work to do. Do not print the answer through a tool. Reply on one line without quotes, tags, punctuation or other text. After NO, the service sends a separate instruction: Continue working on the current task.

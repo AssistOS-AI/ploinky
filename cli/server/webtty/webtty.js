@@ -21,6 +21,7 @@
     const targetElement = document.getElementById('target');
     const accessElement = document.getElementById('access');
     const roleElement = document.getElementById('role');
+    const sessionIdElement = document.getElementById('session-id');
     const profileElement = document.getElementById('profile');
     const killButton = document.getElementById('kill');
     const statusElement = document.getElementById('status');
@@ -434,9 +435,20 @@
             shellExited = true;
             forgetSession();
             let reason = 'Terminal exited.';
-            try { reason = `Terminal closed: ${JSON.parse(event.data).reason || 'exited'}.`; } catch (_) {}
+            let completed = false;
+            try {
+                const code = JSON.parse(event.data).reason || 'exited';
+                completed = code === 'timer_no_work';
+                const timerMessages = {
+                    timer_no_work: 'Task completed. The session was closed.',
+                    timer_delivery_error: 'The session was closed because the completion check could not be sent.',
+                    timer_response_timeout: 'The session was closed because the agent did not answer the completion check within 10 minutes.',
+                    timer_agent_error: 'The session was closed because an error occurred while checking whether the task was complete.',
+                };
+                reason = timerMessages[code] || `Terminal closed: ${code}.`;
+            } catch (_) {}
             disposeLocal();
-            setStatus('Closed', 'error');
+            setStatus('Closed', completed ? '' : 'error');
             showMessage(reason);
         });
         source.addEventListener('error', () => {
@@ -529,6 +541,7 @@
             if (kind === 'launch') await killSession({ keepalive: true });
             throw new Error('The terminal response was invalid.');
         }
+        sessionIdElement.textContent = terminalSessionId;
         viewId = result.view.id;
         closePolicy = session.closePolicy;
         holdsSize = session.holdsSize !== false;

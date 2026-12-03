@@ -145,6 +145,7 @@ test('opening a launched profile creates a terminal that outlives its view', asy
     assert.deepEqual(client.calls, [
         ['POST', '/webtty/target-discoveries', { dir: 'project', profile: { provider: 'robots', id: 'ana-1.default.codex' } }],
         ['POST', '/webtty/sessions', { launch: row.launch, cols: 120, rows: 40, closePolicy: 'keep' }],
+        ['POST', '/webtty/coding-sessions', { action: 'register-timer', dir: 'project', id: 's'.repeat(32), launch: { nativeSessionId: null, historyBefore: null, interruptInput: null } }],
     ]);
 });
 
