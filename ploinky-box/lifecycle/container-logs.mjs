@@ -1,7 +1,7 @@
 // Podman prefixes stored log records with this timestamp when --timestamps is
 // selected. Its own diagnostics remain unprefixed, even when they share stderr.
-const RECORD_PREFIX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{9}(?:Z|[+-]\d{2}:\d{2}) /;
-const NON_FATAL_DIAGNOSTIC = /^(?:time="[^"]+" level=(?:trace|debug|info|warn|warning) |(?:TRAC|DEBU|INFO|WARN)\[\d+(?:\.\d+)?\]\s)/;
+export const RECORD_PREFIX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{9}(?:Z|[+-]\d{2}:\d{2}) /;
+export const NON_FATAL_DIAGNOSTIC = /^(?:time="[^"]+" level=(?:trace|debug|info|warn|warning) |(?:TRAC|DEBU|INFO|WARN)\[\d+(?:\.\d+)?\]\s)/;
 
 function lines(value) {
     return String(value || '').match(/[^\n]*\n|[^\n]+$/g) || [];

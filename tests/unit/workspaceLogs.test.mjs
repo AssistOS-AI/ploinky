@@ -5,6 +5,8 @@ import path from 'node:path';
 import test from 'node:test';
 
 import {
+    WORKSPACE_LOG_SOURCES,
+    executeWorkspaceLogOperation,
     getWorkspaceLog,
     listWorkspaceLogs,
     maintainWorkspaceLogs,
@@ -129,4 +131,43 @@ test('live reads refuse a symlink swapped into the Ploinky log path', async (t) 
     await fs.symlink('/etc/passwd', active);
     const live = await getWorkspaceLog('router', { name: 'live', workspaceRoot });
     assert.equal(live.item.content, '');
+});
+
+test('the agent source is dispatched to its own module and receives only server-side options', async () => {
+    const seen = [];
+    const result = await executeWorkspaceLogOperation(
+        { action: 'list', source: 'agent', workspaceRoot: '/must/not/be/used' },
+        {
+            readRegistrySnapshot: (...args) => { seen.push(args); return {}; },
+            metricsSnapshot: async () => null,
+        },
+    );
+    assert.deepEqual(result, { ok: true, source: 'agent', agents: [] });
+    assert.deepEqual(seen, [[]]);
+    await assert.rejects(
+        executeWorkspaceLogOperation({ action: 'search', source: 'agent', query: 'x' }),
+        { message: 'Unsupported workspace log action for agent source.' },
+    );
+    await assert.rejects(
+        executeWorkspaceLogOperation({ action: 'maintenance', source: 'agent', retentionDays: 7 }),
+        { message: 'Unsupported workspace log action for agent source.' },
+    );
+});
+
+test('the file sources and the unknown-source message are unchanged by the agent dispatch', async (t) => {
+    const workspaceRoot = await fixture(t);
+    assert.deepEqual(WORKSPACE_LOG_SOURCES, ['router', 'policy']);
+    for (const action of ['list', 'get', 'search']) {
+        await assert.rejects(
+            executeWorkspaceLogOperation({ action, source: 'bogus', query: 'x' }, { workspaceRoot }),
+            { message: 'Unsupported workspace log source: bogus' },
+        );
+    }
+    const maintenance = await executeWorkspaceLogOperation(
+        { action: 'maintenance', source: 'router', retentionDays: 7 },
+        { workspaceRoot },
+    );
+    assert.deepEqual(maintenance.results.map((entry) => entry.source), ['router', 'policy']);
+    const listed = await executeWorkspaceLogOperation({ action: 'list', source: 'router' }, { workspaceRoot });
+    assert.deepEqual([listed.ok, listed.source, listed.items], [true, 'router', []]);
 });

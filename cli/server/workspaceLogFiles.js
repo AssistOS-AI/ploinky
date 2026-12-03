@@ -304,6 +304,12 @@ export async function searchWorkspaceLogs(source, {
 }
 
 export async function executeWorkspaceLogOperation(input = {}, options = {}) {
+    // Agent output has its own fixed contract. It never receives the request
+    // spread used below, so body keys cannot reach its server-side options.
+    if (input?.source === 'agent') {
+        const { executeAgentLogOperation } = await import('./workspaceAgentLogs.js');
+        return executeAgentLogOperation(input, options);
+    }
     switch (input.action) {
         case 'list': return listWorkspaceLogs(input.source, options);
         case 'get': return getWorkspaceLog(input.source, { ...input, ...options });
