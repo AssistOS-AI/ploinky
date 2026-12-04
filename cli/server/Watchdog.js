@@ -11,6 +11,7 @@ import { inspectWorkspaceStartLock } from '../utils/runtime/maintenanceLocks.js'
 import { parseRouterPort } from '../sandbox/routerPort.js';
 import { isInsideBox } from '../../ploinky-box/lib/boxMarker.mjs';
 import { createRouterSupervisorId, routerSupervisorEnvironment } from './routerSupervisorIdentity.js';
+import { releaseServicePortVariable } from './servicePortVariable.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -79,6 +80,9 @@ const CONFIG = {
     CONTAINER_SNAPSHOT_RETRY_INITIAL_MS: 15000,
     CONTAINER_SNAPSHOT_RETRY_MAX_MS: 60000,
 };
+// CONFIG.PORT holds the port and the Router child receives it explicitly, so
+// nothing this process hosts may read PORT as an agent setting.
+releaseServicePortVariable();
 
 const IS_TEST_MODE = process.env.PLOINKY_WATCHDOG_TEST_MODE === '1';
 const testLogBuffer = [];
