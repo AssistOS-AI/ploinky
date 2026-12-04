@@ -107,6 +107,39 @@ test('pair registration failure cleans up both processes and writes no history',
     assert.ok(f.calls.some(([operation]) => operation === 'control-close'));
 });
 
+test('new ordinary sessions configure timers before handoff and stop on configuration failure', async t => {
+    for (const enabled of [true, false]) {
+        for (const failConfiguration of [false, true]) {
+            const f = fixture(t);
+            const timer = { enabled, intervalMinutes: 120, prompt: 'Is your work complete?' };
+            const body = { robot: 'default', codingAgent: 'vibe', resume: null, timer };
+            let configured = false, handedOff = false;
+            f.manager.codingTimers.configure = async (session, settings) => {
+                assert.equal(f.sessions.get(session.id), session);
+                assert.deepEqual(settings, timer);
+                if (failConfiguration) throw new Error('Timer could not be saved');
+                configured = true;
+            };
+            f.manager.createAttachToken = async () => {
+                assert.equal(configured, true);
+                handedOff = true;
+                return { attach: 'a'.repeat(32) };
+            };
+            assert.equal(validateCodingSessionRequest({ action: 'launch', dir: 'project', ...body }), true);
+            if (failConfiguration) {
+                await assert.rejects(f.call('launch', body), /Timer could not be saved/);
+                assert.equal(f.sessions.size, 0);
+                assert.equal(handedOff, false);
+            } else {
+                assert.ok((await f.call('launch', body)).attach);
+                assert.equal(f.sessions.size, 1);
+            }
+            assert.equal(validateCodingSessionRequest({ action: 'launch', dir: 'project', ...body, resume: 'saved' }), false);
+            assert.equal(validateCodingSessionRequest({ action: 'launch', dir: 'project', ...body, timer: { ...timer, intervalMinutes: 0 } }), false);
+        }
+    }
+});
+
 test('pair creation applies timer settings before handoff and cleans up if configuration fails', async t => {
     for (const failConfiguration of [false, true]) {
         const f = fixture(t);

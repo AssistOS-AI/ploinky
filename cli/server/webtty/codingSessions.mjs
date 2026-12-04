@@ -25,7 +25,7 @@ export function validateCodingSessionRequest(body) {
         || body.dir.length > 4096 || /[\u0000-\u001f\u007f\\]/u.test(body.dir)
         || body.dir.startsWith('/') || body.dir.split('/').some(part => part === '.' || part === '..')) return false;
     const savedTimer = ['get-timer', 'set-timer'].includes(body.action) && ('robot' in body || 'codingAgent' in body);
-    const creationTimer = body.action === 'create-pair' && Object.hasOwn(body, 'timer');
+    const creationTimer = (body.action === 'create-pair' || body.action === 'launch' && body.resume === null) && Object.hasOwn(body, 'timer');
     if (Object.keys(body).sort().join(',') !== ['action', 'dir', ...shapes[body.action], ...(savedTimer ? ['robot', 'codingAgent'] : []), ...(creationTimer ? ['timer'] : [])].sort().join(',')) return false;
     if (['get-timer', 'set-timer', 'register-timer'].includes(body.action) && !identifier(body.id)) return false;
     if (body.action === 'set-timer' || creationTimer) { try { timerSettings(body.timer); } catch { return false; } }
@@ -199,6 +199,12 @@ async function execute(manager, req, routePlan, body) {
         }
         const launched = await api('launch', { robot: body.robot, codingAgent: body.codingAgent, directory: dir, resume: body.resume });
         const terminal = await openTerminal(launched);
+        try {
+            if (body.timer) await manager.codingTimers.configure(manager.sessions.get(terminal.sessionId), body.timer);
+        } catch (error) {
+            await manager.closeAuthorized(req, routePlan, terminal.sessionId).catch(() => {});
+            throw error;
+        }
         return handoff(terminal.sessionId);
     }
     // Fail closed for workspace-controlled state indirection before reading or replacing the shared store.
