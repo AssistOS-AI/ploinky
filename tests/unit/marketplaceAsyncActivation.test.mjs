@@ -17,6 +17,7 @@ const { authService, SSO_AUTH_COOKIE_NAME } = await import('../../cli/server/aut
 const { mintBrowserCsrfToken } = await import('../../cli/server/browserMutationSecurity.js');
 const { HardwareLimitsError, HARDWARE_UNENFORCEABLE, formatHardwareOutcome } = await import('../../cli/sandbox/hardwareLimits/errors.mjs');
 const { MARKETPLACE_ENABLE_RECOVERY_INSTRUCTION } = await import('../../cli/server/marketplaceEnableWorker.js');
+const { waitForEnabledAgentReadiness } = await import('../../cli/utils/agents.js');
 const originalConfigured = authService.isConfigured;
 const originalValidate = authService.validateSession;
 const admin = { sessionId: 'fixture-admin', user: { id: 'admin', roles: ['admin'] } };
@@ -25,13 +26,21 @@ authService.isConfigured = () => true;
 authService.validateSession = async () => ({ ...admin, user: currentUser });
 const snapshot = { generation: 'a', agents: { shell: { type: 'agent', agentName: 'shell', repoName: 'repo', auth: { mode: 'sso' } } }, routing: { static: { agent: 'shell' }, routes: { shell: { agent: 'shell', repo: 'repo' } } }, manifests: {} };
 const plan = () => ({ ok: true, kind: 'router-surface', surface: 'marketplace-ui', listener: 'public', hostSelection: { kind: 'agent-root', record: { routeKey: 'shell' } }, forwarding: { protocol: 'https', authority: 'explorer.example.test' }, snapshot, lease: { id: 'a', snapshot, commit: () => true } });
-function request({ method = 'POST', query = '', body = { action: 'enable_agent', agentRef: 'repo/worker' }, enableAgentAction, prefer = true, csrf = true, routePlan = plan(), agentListOptions } = {}) {
+function request({ method = 'POST', query = '', body = { action: 'enable_agent', agentRef: 'repo/worker' }, enableAgentAction, disableAgentAction, loadAgentRegistry, logLifecycle, prefer = true, csrf = true, routePlan = plan(), agentListOptions } = {}) {
     const req = Readable.from(method === 'GET' ? [] : [Buffer.from(JSON.stringify(body))]);
     req.method = method;
     req.headers = { host: 'explorer.example.test', origin: 'https://explorer.example.test', cookie: `${SSO_AUTH_COOKIE_NAME}=${admin.sessionId}`, ...(prefer ? { prefer: 'respond-async' } : {}) };
     if (csrf) req.headers['x-ploinky-browser-csrf-token'] = mintBrowserCsrfToken({ req, routePlan, authContext: { boundHostRouteKey: 'shell' }, sessionId: admin.sessionId });
     const res = { status: 0, headers: {}, setHeader(key, value) { this.headers[key.toLowerCase()] = value; }, writeHead(status) { this.status = status; }, end(value) { this.body = JSON.parse(value); } };
-    const done = handleMarketplaceRoutes(req, res, new URL(`https://explorer.example.test/api/marketplace/agents${query}`), { routePlan, ...(enableAgentAction ? { enableAgentAction } : {}), ...(agentListOptions ? { agentListOptions } : {}), collectContainers: () => assert.fail('receipt request collected inventory') });
+    const done = handleMarketplaceRoutes(req, res, new URL(`https://explorer.example.test/api/marketplace/agents${query}`), {
+        routePlan,
+        ...(enableAgentAction ? { enableAgentAction } : {}),
+        ...(disableAgentAction ? { disableAgentAction } : {}),
+        ...(loadAgentRegistry ? { loadAgentRegistry } : {}),
+        ...(logLifecycle ? { logLifecycle } : {}),
+        ...(agentListOptions ? { agentListOptions } : {}),
+        collectContainers: () => assert.fail('receipt request collected inventory'),
+    });
     return { res, done };
 }
 test.after(() => {
@@ -292,4 +301,148 @@ test('async activation responds before the worker finishes without collecting in
         release({ result: { status: 'enabled' } });
         await activation.done;
     }
+});
+
+test('known safe activation error codes surface static secret-free messages and log audit events', async () => {
+    const cases = [
+        ['PLOINKY_READINESS_FAILED', 502, /readiness check/],
+        ['EDGE_GENERATION_SOURCE_CHANGED', 409, /manifest or routing source changed/],
+        ['PLOINKY_AGENT_SOURCE_MISSING', 404, /source or manifest could not be found/],
+        ['PLOINKY_PROD_GATES_DIRTY', 409, /uncommitted or untracked/],
+        ['PLOINKY_PROD_POLICY_UNAVAILABLE', 503, /production policy is unavailable/],
+    ];
+    for (const [code, expectedStatus, pattern] of cases) {
+        const logs = [];
+        const accepted = await response({
+            body: { action: 'enable_agent', agentRef: `repo/${code.toLowerCase()}` },
+            enableAgentAction: async () => { throw Object.assign(new Error('/SECRET_CANARY raw detail'), { code }); },
+            logLifecycle: (type, entry) => logs.push({ type, ...entry }),
+        });
+        assert.equal(accepted.status, 202);
+        await flush();
+        const op = (await read(accepted.body.operation.id)).body.operation;
+        assert.equal(op.state, 'failed');
+        assert.equal(op.error.code, code);
+        assert.match(op.error.message, pattern);
+        assert.doesNotMatch(JSON.stringify(op.error), /SECRET_CANARY/);
+        assert.equal(logs.length, 1);
+        assert.deepEqual(
+            [logs[0].type, logs[0].actorKind, logs[0].actorId, logs[0].action, logs[0].result, logs[0].code],
+            ['marketplace_lifecycle', 'admin', 'admin', 'enable_agent', 'failed', code],
+        );
+
+        const syncLogs = [];
+        const sync = await response({
+            prefer: false,
+            body: { action: 'enable_agent', agentRef: 'repo/sync-fail' },
+            enableAgentAction: async () => { throw Object.assign(new Error('/SECRET_CANARY raw detail'), { code }); },
+            logLifecycle: (type, entry) => syncLogs.push({ type, ...entry }),
+        });
+        assert.equal(sync.status, expectedStatus);
+        assert.equal(sync.body.error, code);
+        assert.match(sync.body.message, pattern);
+        assert.doesNotMatch(JSON.stringify(sync.body), /SECRET_CANARY/);
+        assert.equal(syncLogs.at(-1)?.code, code);
+    }
+});
+
+test('waitForEnabledAgentReadiness attaches PLOINKY_READINESS_FAILED on timeout and early exit', async () => {
+    const manifest = { readiness: { protocol: 'mcp' } };
+    const started = { containerName: 'c1', hostPort: 45123, runtime: 'podman' };
+    await assert.rejects(
+        () => waitForEnabledAgentReadiness('worker', manifest, started, {
+            waitUntilReady: async () => false,
+            containerWaitRunning: () => true,
+        }),
+        error => error?.code === 'PLOINKY_READINESS_FAILED',
+    );
+    await assert.rejects(
+        () => waitForEnabledAgentReadiness('worker', manifest, started, {
+            waitUntilReady: async (_route, opts) => { opts.beforeProbe(); return false; },
+            containerWaitRunning: () => false,
+        }),
+        error => error?.code === 'PLOINKY_READINESS_FAILED',
+    );
+});
+
+test('enable_agent and disable_agent write marketplace_lifecycle audit records for success and refusal', async () => {
+    const logs = [];
+    const registry = {
+        ploinky_repo_worker_ws_1: { type: 'agent', repoName: 'repo', agentName: 'worker', alias: '' },
+    };
+    const enabled = await response({
+        prefer: false,
+        body: { action: 'enable_agent', agentRef: ' /repo//worker/ ' },
+        enableAgentAction: async () => ({ result: { status: 'enabled' } }),
+        agentListOptions: { liveContainers: [] },
+        logLifecycle: (type, entry) => logs.push({ type, ...entry }),
+    });
+    assert.equal(enabled.status, 200);
+
+    const disabled = await response({
+        prefer: false,
+        body: { action: 'disable_agent', agentRef: 'repo/worker' },
+        loadAgentRegistry: () => registry,
+        disableAgentAction: async () => ({ status: 'removed', remainingInstances: 0 }),
+        agentListOptions: { liveContainers: [] },
+        logLifecycle: (type, entry) => logs.push({ type, ...entry }),
+    });
+    assert.equal(disabled.status, 200);
+
+    const missing = await response({
+        prefer: false,
+        body: { action: 'disable_agent', agentRef: 'repo/missing' },
+        loadAgentRegistry: () => ({}),
+        logLifecycle: (type, entry) => logs.push({ type, ...entry }),
+    });
+    assert.equal(missing.status, 409);
+
+    const missingInstance = await response({
+        prefer: false,
+        body: { action: 'disable_agent', agentRef: 'repo/worker', instance: 'stale-container' },
+        loadAgentRegistry: () => registry,
+        logLifecycle: (type, entry) => logs.push({ type, ...entry }),
+    });
+    assert.equal(missingInstance.status, 409);
+
+    assert.deepEqual(
+        logs.map(entry => [entry.type, entry.actorKind, entry.actorId, entry.action, entry.agentRef, entry.result, entry.code]),
+        [
+            ['marketplace_lifecycle', 'admin', 'admin', 'enable_agent', 'repo/worker', 'succeeded', null],
+            ['marketplace_lifecycle', 'admin', 'admin', 'disable_agent', 'repo/worker', 'succeeded', null],
+            ['marketplace_lifecycle', 'admin', 'admin', 'disable_agent', 'repo/missing', 'failed', 'agent_disable_blocked'],
+            ['marketplace_lifecycle', 'admin', 'admin', 'disable_agent', 'repo/worker', 'failed', 'agent_instance_not_found'],
+        ],
+    );
+});
+
+test('sync activation rejects an invalid reference without copying input into the audit', async () => {
+    const logs = [];
+    const res = await response({ prefer: false, body: { action: 'enable_agent', agentRef: 'repo/invalid REF_FIXTURE' },
+        logLifecycle: (type, entry) => logs.push({ type, ...entry }) });
+    assert.deepEqual([res.status, res.body.error, res.body.message], [400, 'marketplace_action_failed', 'invalid_agent_ref']);
+    assert.equal(logs.length, 1);
+    const [entry] = logs;
+    assert.deepEqual([entry.agentRef, entry.actorKind, entry.actorId, entry.result, entry.code],
+        [null, 'admin', 'admin', 'failed', 'marketplace_action_failed']);
+    assert.doesNotMatch(JSON.stringify(logs), /REF_FIXTURE/);
+});
+
+test('disable audit identifies the admitted instance on success and failure and distinguishes an unknown instance', async () => {
+    const ref = 'repo/worker';
+    const registry = Object.fromEntries(['default', 'preview'].map(name =>
+        [name, { type: 'agent', repoName: 'repo', agentName: 'worker', alias: name === 'default' ? '' : name }]));
+    const logs = [];
+    const disable = (instance, disableAgentAction) => response({ prefer: false,
+        body: { action: 'disable_agent', agentRef: ref, instance }, loadAgentRegistry: () => registry,
+        disableAgentAction, logLifecycle: (type, entry) => logs.push({ type, ...entry }), agentListOptions: { liveContainers: [] } });
+    assert.equal((await disable('preview', async () => ({ status: 'removed', remainingInstances: 1 }))).status, 200);
+    assert.equal((await disable('preview', async () => { throw Object.assign(new Error('WORKER_DETAIL'), { code: 'PLOINKY_READINESS_FAILED' }); })).status, 502);
+    assert.equal((await disable('stale', () => assert.fail('unknown instance reached mutation'))).status, 409);
+    assert.equal((await disable(undefined, () => assert.fail('ambiguous instance reached mutation'))).status, 409);
+    assert.deepEqual(logs.map(entry => [entry.agentRef, entry.alias, entry.result, entry.code]), [
+        [ref, 'preview', 'succeeded', null], [ref, 'preview', 'failed', 'PLOINKY_READINESS_FAILED'],
+        [ref, null, 'failed', 'agent_instance_not_found'], [ref, null, 'failed', 'agent_instance_required'],
+    ]);
+    assert.doesNotMatch(JSON.stringify(logs), /WORKER_DETAIL/);
 });

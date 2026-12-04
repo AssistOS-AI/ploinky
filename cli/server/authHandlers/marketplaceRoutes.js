@@ -117,6 +117,15 @@ const SAFE_LIFECYCLE_ERRORS = new Map([
     ['PLOINKY_MANIFEST_ENABLE_MODES_INVALID', { status: 422, message: 'The agent manifest declares invalid enable modes.' }],
     ['MARKETPLACE_DEPENDENCY_UNAVAILABLE', { status: 422, message: 'A required manifest dependency of the agent is unavailable.' }],
 ]);
+// Additional static, secret-free failure codes surfaced for agent enable/activation
+// without altering restart/reinstall LIFECYCLE_RUNTIME_ERRORS formatting.
+const SAFE_ACTIVATION_ERRORS = new Map([
+    ['PLOINKY_READINESS_FAILED', { status: 502, message: 'Agent started but failed its readiness check.' }],
+    ['EDGE_GENERATION_SOURCE_CHANGED', { status: 409, message: 'A manifest or routing source changed since the active generation. Refresh before retrying.' }],
+    ['PLOINKY_AGENT_SOURCE_MISSING', { status: 404, message: 'The agent source or manifest could not be found.' }],
+    ['PLOINKY_PROD_GATES_DIRTY', { status: 409, message: 'Production gate capture refused uncommitted or untracked agent configuration.' }],
+    ['PLOINKY_PROD_POLICY_UNAVAILABLE', { status: 503, message: 'Captured production policy is unavailable.' }],
+]);
 // The agent listing reads the container engine (two child processes). At most this many inventories run at once; every other request waits for
 // a slot and then collects for itself, so no inventory result is ever shared between requests.
 const MARKETPLACE_INVENTORY_MAX_IN_FLIGHT = 2;
@@ -249,7 +258,7 @@ function activationScope(req, routePlan) {
 
 function activationFailure(error) {
     const code = String(error?.code || '');
-    const contract = SAFE_LIFECYCLE_ERRORS.get(code);
+    const contract = SAFE_LIFECYCLE_ERRORS.get(code) || SAFE_ACTIVATION_ERRORS.get(code);
     const dependencies = (Array.isArray(error?.dependencies) ? error.dependencies : []).slice(0, 64)
         .filter(item => /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(item?.ref || ''))
         .map(item => ({ ref: item.ref.slice(0, 256),
@@ -357,7 +366,7 @@ function sendLifecycleError(res, error) {
         return true;
     }
     const code = String(error?.code || '');
-    const contract = SAFE_LIFECYCLE_ERRORS.get(code);
+    const contract = SAFE_LIFECYCLE_ERRORS.get(code) || SAFE_ACTIVATION_ERRORS.get(code);
     if (!contract) return false;
     const message = code === 'PLOINKY_MARKETPLACE_ENABLE_TIMEOUT' ? withRecoveryInstruction(contract.message, error) : contract.message;
     sendMarketplaceError(res, contract.status, code, message, {
@@ -1267,8 +1276,31 @@ function marketplacePermissions({ canManage, prod }) {
     };
 }
 
-function createMarketplaceActivationJob(action, body) {
-    return () => action(body);
+function marketplaceActionActor(req, agentRequest) {
+    if (agentRequest) return { actorKind: 'agent', callerAgentId: req.marketplaceAgent.callerPrincipal };
+    const id = String(req.user?.id || req.user?.userId || req.user?.principalId || '');
+    return { actorKind: 'admin', actor: { id, label: String(req.user?.username || req.user?.name || id) } };
+}
+
+function recordMarketplaceActionLog(log, fields, code = null) {
+    try {
+        log('marketplace_lifecycle', lifecycleLogFields({ ...fields, result: code ? 'failed' : 'succeeded', code }));
+    } catch (_) {
+        /* a log failure never fails the operation */
+    }
+}
+
+function createMarketplaceActivationJob(action, body, log, fields) {
+    return async () => {
+        try {
+            const result = await action(body);
+            recordMarketplaceActionLog(log, fields);
+            return result;
+        } catch (error) {
+            recordMarketplaceActionLog(log, fields, activationFailure(error).code);
+            throw error;
+        }
+    };
 }
 
 export async function handleMarketplaceRoutes(req, res, parsedUrl, {
@@ -1591,6 +1623,7 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
                     ));
                 } else result = await uninstallRepositoryAction(body);
             } else if (action === 'enable_agent') {
+                const audit = { ...marketplaceActionActor(req, agentRequest), action, agentRef: null };
                 if (!agentRequest && prefersAsync) {
                     res.setHeader('Cache-Control', 'no-store');
                     const scope = activationScope(req, routePlan);
@@ -1602,7 +1635,8 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
                     const mode = normalizeMarketplaceEnableMode(body?.mode || body?.enableMode);
                     const activationBody = { action, agentRef, mode };
                     const operation = marketplaceActivationOperations.start({ scope, agentRef, mode,
-                        run: createMarketplaceActivationJob(enableAgentAction, activationBody), failure: activationFailure });
+                        run: createMarketplaceActivationJob(enableAgentAction, activationBody, logLifecycle, { ...audit, agentRef }),
+                        failure: activationFailure });
                     if (!operation) {
                         sendMarketplaceError(res, 429, 'marketplace_activation_busy', 'Agent activation queue is full. Retry later.');
                         return true;
@@ -1612,25 +1646,45 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
                     sendJson(res, 202, { ok: true, action, operation });
                     return true;
                 }
-                ({ result, dependencies } = await enableAgentAction(body));
+                try {
+                    audit.agentRef = normalizeMarketplaceAgentRef(body?.agentRef);
+                    ({ result, dependencies } = await enableAgentAction({ ...body, agentRef: audit.agentRef }));
+                    recordMarketplaceActionLog(logLifecycle, audit);
+                } catch (error) {
+                    recordMarketplaceActionLog(logLifecycle, audit, activationFailure(error).code);
+                    throw error;
+                }
             } else if (action === 'disable_agent') {
                 const ref = normalizeMarketplaceAgentRef(body?.agentRef);
+                const audit = { ...marketplaceActionActor(req, false), action, agentRef: ref, alias: null };
                 const instance = body?.instance;
                 if (instance !== undefined && typeof instance !== 'string') {
+                    recordMarketplaceActionLog(logLifecycle, audit, 'invalid_agent_instance');
                     throw lifecycleRefusal('invalid_agent_instance', 'The agent instance is invalid.', 400);
                 }
-                const admission = agentsSvc.admitMarketplaceDisable(loadAgentRegistry(), { agentRef: ref, instance });
-                const outcome = admission.status ? admission : await disableAgentAction(admission);
+                let outcome;
+                try {
+                    const admission = agentsSvc.admitMarketplaceDisable(loadAgentRegistry(), { agentRef: ref, instance });
+                    audit.alias = admission.identity?.alias ?? null;
+                    outcome = admission.status ? admission : await disableAgentAction(admission);
+                } catch (error) {
+                    recordMarketplaceActionLog(logLifecycle, audit, activationFailure(error).code);
+                    throw error;
+                }
                 if (outcome.status === 'agent_instance_not_found') {
+                    recordMarketplaceActionLog(logLifecycle, audit, 'agent_instance_not_found');
                     throw lifecycleRefusal('agent_instance_not_found', 'This agent instance is not enabled. Refresh Marketplace and choose an enabled instance.');
                 }
                 if (outcome.status === 'agent_instance_required') {
+                    recordMarketplaceActionLog(logLifecycle, audit, 'agent_instance_required');
                     throw lifecycleRefusal('agent_instance_required', 'This agent has several enabled instances. Choose one.');
                 }
                 if (outcome.status !== 'removed' && outcome.status !== 'static-removed') {
+                    recordMarketplaceActionLog(logLifecycle, audit, 'agent_disable_blocked');
                     sendMarketplaceError(res, 409, 'agent_disable_blocked', outcome.status);
                     return true;
                 }
+                recordMarketplaceActionLog(logLifecycle, audit);
                 const { remainingInstances, ...removed } = outcome;
                 result = removed;
                 if (remainingInstances === 0) marketplaceDependencyStatus.delete(ref);

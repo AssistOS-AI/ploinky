@@ -272,7 +272,7 @@ export function lifecycleLogFields({ actorKind, callerAgentId = null, actor = {}
         workingFolder: text(workingFolder, 1024),
         session: text(session, 36),
         agentRef: text(agentRef, 260),
-        alias: typeof alias === 'string' ? alias.slice(0, 128) : '',
+        alias: typeof alias === 'string' ? alias.slice(0, 128) : null,
         action: text(action, 32),
         result: text(result, 16),
         code: text(code, 128),
