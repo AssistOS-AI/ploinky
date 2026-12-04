@@ -26,24 +26,35 @@ const STEP_TIMEOUT_MS = 45_000;
 // Router children run with a preload that moves only those two TCP listens to
 // ephemeral loopback ports. The preload can also make exactly one Router exit
 // before any Router code runs (a replacement that dies before readiness):
-// whichever Router first removes the crash marker claims it. Router,
+// whichever Router first removes the crash marker claims it. When a Router
+// opens a fixed listener, the preload also records whether PORT is still in its
+// environment, which its Marketplace workers would inherit. Router,
 // Watchdog, and publication code are otherwise unmodified.
 const CRASH_MARKER_ENV = 'PLOINKY_TEST_ROUTER_CRASH_MARKER';
+const ROUTER_PORT_PROBE_ENV = 'PLOINKY_TEST_ROUTER_PORT_PROBE';
 const LISTEN_SHIM = `import fs from 'node:fs';
 import net from 'node:net';
+const isRouter = /RoutingServer\\.js$/.test(process.argv[1] || '');
 const crashMarker = process.env.${CRASH_MARKER_ENV};
-if (crashMarker && /RoutingServer\\.js$/.test(process.argv[1] || '')) {
+if (crashMarker && isRouter) {
     let claimed = false;
     try { fs.unlinkSync(crashMarker); claimed = true; } catch (_) {}
     if (claimed) process.exit(1);
+}
+const portProbe = process.env.${ROUTER_PORT_PROBE_ENV};
+function recordRouterPort() {
+    if (!portProbe || !isRouter) return;
+    fs.appendFileSync(portProbe, (process.env.PORT === undefined ? '<unset>' : process.env.PORT) + '\\n');
 }
 const FIXED_BOX_PORTS = new Set([8080, 8081]);
 const listen = net.Server.prototype.listen;
 net.Server.prototype.listen = function listenOnEphemeralLoopback(...args) {
     if (typeof args[0] === 'number' && FIXED_BOX_PORTS.has(args[0])) {
+        recordRouterPort();
         return listen.call(this, { port: 0, host: '127.0.0.1' }, args.find((value) => typeof value === 'function'));
     }
     if (args[0] && typeof args[0] === 'object' && FIXED_BOX_PORTS.has(Number(args[0].port))) {
+        recordRouterPort();
         const [options, ...rest] = args;
         return listen.call(this, { ...options, port: 0, host: '127.0.0.1' }, ...rest);
     }
@@ -103,6 +114,7 @@ function createFixture(t) {
     const logsDir = path.join(workspace, '.ploinky', 'logs');
     const socket = path.join(base, 'h.sock');
     const crashMarker = path.join(base, 'crash-next-router');
+    const portProbe = path.join(base, 'router-port-probe');
     const env = { ...process.env };
     for (const key of [
         'NODE_TEST_CONTEXT',
@@ -122,6 +134,7 @@ function createFixture(t) {
         PLOINKY_WATCHDOG_HEALTH_CHECK_START_DELAY_MS: '5000',
         PLOINKY_WATCHDOG_HEALTH_CHECK_INTERVAL_MS: '1000',
         [CRASH_MARKER_ENV]: crashMarker,
+        [ROUTER_PORT_PROBE_ENV]: portProbe,
     });
 
     function startWatchdog() {
@@ -163,6 +176,9 @@ function createFixture(t) {
         routerEvents: (type) => records('router.log', 'type').filter((entry) => entry.type === type),
         selector: () => readEdgeRoutingSelection({ workspaceRoot: workspace }).selector,
         handoff: () => readRouterRestartHandoff(routerRestartHandoffFile(workspace)),
+        routerPortObservations: () => {
+            try { return fs.readFileSync(portProbe, 'utf8').split('\n').filter(Boolean); } catch (_) { return []; }
+        },
     };
 }
 
@@ -199,6 +215,11 @@ test('a Watchdog health-check restart of a real Router restores the exact previo
     await waitFor(() => served(1), () => 'the first Router to serve the selected generation', watchdog);
     assert.equal(fixture.watchdogEvents('server_spawned').length, 1, 'the first Router must serve before any restart');
     assert.equal(fixture.selector().activationId, originalActivation);
+    // The Watchdog hands the Router PORT=8080; a Router that kept it would
+    // resolve a manifest's own PORT default to 8080 in its Marketplace workers.
+    const portObservations = fixture.routerPortObservations();
+    assert.ok(portObservations.length >= 1, 'the Router must have opened a fixed listener');
+    assert.deepEqual([...new Set(portObservations)], ['<unset>']);
 
     // The first replacement dies before its listeners are ready, so it never
     // starts a publication runtime. The restore must survive it and complete

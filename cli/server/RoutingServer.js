@@ -122,6 +122,7 @@ import { WebttyHomeProfileProvider } from './webtty/homeProfileProvider.mjs';
 import { captureEdgeRoutingLease } from '../sandbox/edgeGeneration.js';
 import { onAuthenticatedRequestDecision } from './auth/authenticatedRequestEvents.mjs';
 import { buildAgentWorkerEnvironment } from './webtty/agentWorkerEnvironment.mjs';
+import { releaseServicePortVariable } from './servicePortVariable.js';
 import {
     probeNestedPodmanRuntime,
     resolveWebttyProviderLocality,
@@ -147,6 +148,9 @@ const routerAuthorityAttestationRegistry = createRouterAuthorityAttestationRegis
 if (Object.prototype.hasOwnProperty.call(process.env, 'PORT') && process.env.PORT !== String(port)) {
     throw new Error('the managed Router requires PORT to be exactly 8080 when set; --port selects only the outer loopback host port');
 }
+// Validated; the Router listens on the constant above. Agent enables, restarts
+// and reinstalls run in this process and its workers, so PORT must not remain.
+releaseServicePortVariable();
 
 // Initialize TTY factories
 const { getWebchatFactory } = await initializeTTYFactories();
