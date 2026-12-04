@@ -241,7 +241,10 @@ export async function waitForEnabledAgentReadiness(shortAgentName, manifest, sta
         ));
         if (result?.status !== 'success') {
             const detail = result?.detail ? `, output='${result.detail}'` : '';
-            throw new Error(`readiness script failed (${result?.reason || 'unknown failure'}${detail})`);
+            throw Object.assign(
+                new Error(`readiness script failed (${result?.reason || 'unknown failure'}${detail})`),
+                { code: 'PLOINKY_READINESS_FAILED' },
+            );
         }
         return;
     }
@@ -300,15 +303,21 @@ export async function waitForEnabledAgentReadiness(shortAgentName, manifest, sta
         beforeProbe,
     });
     if (!ready && runtimeExited) {
-        throw new Error(
-            `${runtime} runtime '${runtimeInstanceName || shortAgentName}' exited before readiness protocol '${protocol}' succeeded`,
+        throw Object.assign(
+            new Error(
+                `${runtime} runtime '${runtimeInstanceName || shortAgentName}' exited before readiness protocol '${protocol}' succeeded`,
+            ),
+            { code: 'PLOINKY_READINESS_FAILED' },
         );
     }
     if (!ready) {
         const warning = livenessCheckWarning?.message
             ? `; runtime liveness check warning: ${livenessCheckWarning.message}`
             : '';
-        throw new Error(`readiness protocol '${protocol}' did not succeed${warning}`);
+        throw Object.assign(
+            new Error(`readiness protocol '${protocol}' did not succeed${warning}`),
+            { code: 'PLOINKY_READINESS_FAILED' },
+        );
     }
 }
 

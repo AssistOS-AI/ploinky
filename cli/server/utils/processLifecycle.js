@@ -1,6 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import { appendLog, logCrash, logShutdown } from './logger.js';
+import { appendLog, logCrash, logShutdown, writeDurableLogRecord } from './logger.js';
 
 const PID_FILE = process.env.PLOINKY_ROUTER_PID_FILE || null;
 const GRACEFUL_SHUTDOWN_TIMEOUT = 10000; // 10 seconds
@@ -129,6 +129,7 @@ function createGracefulShutdown(server, globalState, agentSessionStore, { before
         }, GRACEFUL_SHUTDOWN_TIMEOUT);
 
         // Attempt graceful shutdown
+        const capturedPort = resolveServerPort(primaryServer);
         closeWebchatSessions(globalState);
         let remaining = servers.length;
         let firstError = null;
@@ -139,8 +140,7 @@ function createGracefulShutdown(server, globalState, agentSessionStore, { before
             if (remaining > 0) return;
             clearTimeout(forceExitTimer);
 
-            const resolvedPort = resolveServerPort(primaryServer);
-            let port = resolvedPort;
+            let port = capturedPort;
             if (port == null) {
                 const envPort = Number.parseInt(process.env.PORT || '', 10);
                 port = Number.isNaN(envPort) ? null : envPort;
@@ -162,7 +162,7 @@ function createGracefulShutdown(server, globalState, agentSessionStore, { before
                 uptime: process.uptime(),
                 ...(requiredCleanupFailed ? { requiredCleanupFailed: true, effectiveExitCode: exitCode } : {}),
             };
-            appendLog('server_stop', stopPayload);
+            writeDurableLogRecord('server_stop', stopPayload);
 
             // Clean up resources
             try {

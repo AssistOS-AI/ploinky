@@ -1,5 +1,5 @@
 import fs from 'fs';
-import { workspaceRepositories } from './repositorySource.mjs';
+import { workspaceRepositories, workspaceRepositoryPath } from './repositorySource.mjs';
 import { workspaceCheckoutsAllowed } from './reposSource.mjs';
 import path from 'path';
 import { execFileSync } from 'child_process';
@@ -185,6 +185,7 @@ export function getSkillRepositoryRecommendations(options = {}) {
 export function resolveRepoKind(repoName, options = {}) {
     const preset = PREDEFINED_REPOS[repoName]?.kind;
     if (preset) return preset;
+    if (isAgentRepositoryUnregistered(repoName)) return retainedRepositorySource(repoName, options).kind;
     const current = classifyRepoPath(resolveSkillRepositorySource(repoName, '', options).source);
     if (current !== 'unknown') return current;
     return getRepoSources()[repoName]?.kind || classifyRepoKind(repoName);
@@ -194,21 +195,51 @@ export function classifyRepoKind(repoName) {
     const declared = PREDEFINED_REPOS[repoName]?.kind;
     if (declared) return declared;
 
+    if (isAgentRepositoryUnregistered(repoName)) return retainedRepositorySource(repoName).kind;
     const preferred = resolveSkillRepositorySource(repoName, '');
     return classifyRepoPath(preferred.origin === 'workspace' ? preferred.source : resolveAgentRepositoryPath(repoName));
 }
 
+// Uninstall can preserve a workspace copy without .git. Inspect its layout without admitting it as an agent source.
+function retainedRepositorySource(name, { workspaceRoot = PLOINKY_WORKSPACE_ROOT } = {}) {
+    const stored = getRepoSources()[name] || PREDEFINED_REPOS[name];
+    const remote = { origin: 'remote', source: stored?.url || '', kind: stored?.kind || 'unknown' };
+    if (!/^[a-z0-9][a-z0-9._-]*$/i.test(name) || name === 'node_modules') return remote;
+    const root = fs.realpathSync(workspaceRoot);
+    const existsInside = (file, parent = root) => {
+        try { return fs.realpathSync(file).startsWith(path.join(parent, path.sep)); }
+        catch { return false; }
+    };
+    const inspect = (source, origin, parent) => {
+        if (!source || !existsInside(source, parent)) return null;
+        const kind = classifyRepoPath(source, file => existsInside(file, parent));
+        if (kind === 'unknown' && !existsInside(path.join(source, '.git'), parent)) return null;
+        return { source: fs.realpathSync(source), origin, kind: kind === 'unknown' ? remote.kind : kind };
+    };
+    if (workspaceCheckoutsAllowed()) {
+        const named = path.join(root, name);
+        const direct = inspect(named, 'workspace', root);
+        if (direct) return direct;
+        const checkout = workspaceRepositoryPath(name, { workspaceRoot: root, url: stored?.url,
+            accept: candidate => existsInside(candidate) && existsInside(path.join(candidate, '.git')) });
+        const alias = inspect(checkout, 'workspace', root);
+        if (alias) return alias;
+    }
+    const managed = path.join(root, '.ploinky', 'repos');
+    return inspect(path.join(managed, name), 'installed', managed) || remote;
+}
+
 // skills: a skills/ folder with at least one SKILL.md folder; agents: a top-level folder with a manifest.json.
-export function classifyRepoPath(repoPath) {
-    if (!repoPath || !fs.existsSync(repoPath)) return 'unknown';
+export function classifyRepoPath(repoPath, exists = fs.existsSync) {
+    if (!repoPath || !exists(repoPath)) return 'unknown';
 
     let hasSkills = false;
     const skillsDir = path.join(repoPath, 'skills');
     try {
-        if (fs.statSync(skillsDir).isDirectory()) {
+        if (exists(skillsDir) && fs.statSync(skillsDir).isDirectory()) {
             const subs = fs.readdirSync(skillsDir, { withFileTypes: true });
             hasSkills = subs.some(entry => entry.isDirectory()
-                && fs.existsSync(path.join(skillsDir, entry.name, 'SKILL.md')));
+                && exists(path.join(skillsDir, entry.name, 'SKILL.md')));
         }
     } catch (_) {}
 
@@ -218,7 +249,7 @@ export function classifyRepoPath(repoPath) {
         hasAgents = top.some(entry => entry.isDirectory()
             && entry.name !== 'skills'
             && !entry.name.startsWith('.')
-            && fs.existsSync(path.join(repoPath, entry.name, 'manifest.json')));
+            && exists(path.join(repoPath, entry.name, 'manifest.json')));
     } catch (_) {}
 
     if (hasSkills && hasAgents) return 'mixed';
@@ -1069,10 +1100,11 @@ export function listRepositorySources() {
     const skills = new Map(getSkillRepositoryRecommendations().map(repo => [repo.name, repo]));
     return [...names].sort().map(name => {
         const url = registered[name]?.url || '';
-        const agentSource = workspaceAgentRepositoryPath(name);
-        const resolved = agentSource ? { source: fs.realpathSync(agentSource), origin: 'workspace' }
-            : resolveSkillRepositorySource(name, url);
-        const kind = skills.get(name)?.kind || classifyRepoKind(name);
+        const retained = isAgentRepositoryUnregistered(name) ? retainedRepositorySource(name) : null;
+        const agentSource = retained ? null : workspaceAgentRepositoryPath(name);
+        const resolved = retained || (agentSource ? { source: fs.realpathSync(agentSource), origin: 'workspace' }
+            : resolveSkillRepositorySource(name, url));
+        const kind = skills.get(name)?.kind || PREDEFINED_REPOS[name]?.kind || retained?.kind || classifyRepoKind(name);
         const warnings = skills.get(name)?.warnings || [];
         if (!['skills', 'mixed'].includes(kind)) return { name, repoName: name, url, ...resolved, kind, warnings };
         const catalog = resolved.origin === 'remote' ? { skills: [], skillsets: [], warnings: [] } : readRepositorySkillCatalog(resolved.source);
