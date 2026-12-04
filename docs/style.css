@@ -161,6 +161,8 @@ header {
 }
 
 .nav-menu--brand .nav-menu__trigger {
+  position: relative;
+  padding-right: 1.8rem;
   border-radius: 10px;
 }
 

@@ -17,7 +17,9 @@
         .hero { padding: 0.5rem 1rem 1rem 1rem; }
         .hero h1 { font-size: 2.2rem; margin-bottom: 0.2rem; }
         .hero .subtitle { font-size: 1rem; margin-bottom: 0.3rem; }
-        .hero p { margin-bottom: 0.5rem; font-size: 0.95rem; }
+        .hero p { margin-bottom: 0.5rem; font-size: 0.95rem; color: var(--text-secondary); }
+        .hero p a { color: inherit; text-underline-offset: 0.15em; }
+        .hero p a:hover { color: var(--text-primary); }
         
         /* Demo tabs */
         .demo-tabs {
@@ -70,6 +72,20 @@
         .demo-content.active {
             display: block;
         }
+
+        #terminal-content .terminal-line { white-space: pre-wrap; overflow-wrap: anywhere; }
+        .coding-menu {
+            background: #300a24;
+            color: #fff;
+            padding: 0.75rem;
+            margin-top: 1rem;
+            overflow-x: auto;
+            line-height: 1.5;
+        }
+        .coding-menu-row { white-space: pre; }
+        .coding-menu-title { font-weight: bold; }
+        .coding-menu-selected { background: #fff; color: #300a24; }
+        .coding-menu-muted { color: #bda5b7; }
 
         /* Installation tabs */
         .install-tabs {
@@ -140,7 +156,7 @@
                 <h1>Ploinky</h1>
                 <p class="subtitle">Isolated, controllable, and observable agent workspaces</p>
                 <p>Build and use <a href="wiki.html#definition-agent">agents</a> inside controlled runtimes while Ploinky manages their lifecycle, routing, and observation without installing each agent's dependencies directly on the host.</p>
-                <p>The <a href="wiki.html">Ploinky Wiki</a> is the canonical reference for project-specific terminology used throughout these guides.</p>
+                <p>Find explanations of the terms used in these guides in the <a href="wiki.html">Ploinky Wiki</a>.</p>
             </div>
 
             <div class="demo-container" style="margin-top: 0;">
@@ -148,8 +164,7 @@
                 
                 <div class="demo-tabs">
                     <button class="demo-tab active" data-demo="init">🚀 Initialize</button>
-                    <button class="demo-tab" data-demo="repos">📦 List Repos</button>
-                    <button class="demo-tab" data-demo="enable">✅ Enable Demo</button>
+                    <button class="demo-tab" data-demo="coding">💻 Coding sessions</button>
                     <button class="demo-tab" data-demo="start">▶️ Start Agent</button>
                     <button class="demo-tab" data-demo="status">📊 Status</button>
                 </div>
@@ -197,6 +212,11 @@
                     <div class="feature-icon">🔄</div>
                     <h3>Readiness and Health</h3>
                     <p>Activate routes only after the selected agent graph satisfies its declared readiness contract.</p>
+                </div>
+                <div class="feature-card">
+                    <div class="feature-icon">⚙️</div>
+                    <h3>Hardware Control</h3>
+                    <p>Control agent GPU access and inspect hardware limits. Grant or revoke GPU access per agent.</p>
                 </div>
             </div>
 
@@ -335,93 +355,64 @@ ploinky start explorer</code></pre>
     <script>
         // Demo content for each tab
         const demos = {
+            // Selected current CLI messages; clone/build progress and dependency logs are omitted.
             init: [
                 { type: 'command', text: 'user@host:/workspace$ ploinky start explorer' },
-                { type: 'output', text: 'Initializing Ploinky environment in /workspace/.ploinky...' },
-                { type: 'output', text: 'Default \'basic\' repository not found. Cloning...' },
-                { type: 'output', text: 'Cloning into \'.ploinky/repos/basic\'...' },
-                { type: 'output', text: 'remote: Enumerating objects: 102, done.' },
-                { type: 'output', text: 'remote: Counting objects: 100% (102/102), done.' },
-                { type: 'output', text: 'remote: Compressing objects: 100% (61/61), done.' },
-                { type: 'output', text: 'remote: Total 102 (delta 25), reused 64 (delta 7), pack-reused 0 (from 0)' },
-                { type: 'output', text: 'Receiving objects: 100% (102/102), 15.88 KiB | 15.88 MiB/s, done.' },
-                { type: 'output', text: 'Resolving deltas: 100% (25/25), done.' },
-                { type: 'output', text: 'Default repository cloned successfully.' },
-                { type: 'success', text: '✓ Agent \'explorer\' from repo \'AchillesIDE\' enabled.' },
-                { type: 'output', text: '[install] running for \'explorer\'...' },
-                { type: 'output', text: 'Installing agent dependencies...' },
-                { type: 'output', text: 'ploinky_agent_explorer_work_xxxxxx' },
-                { type: 'info', text: '[start] RoutingServer launched in background (pid xxxxx).' },
-                { type: 'info', text: '[start] WebChat: http://127.0.0.1:8080/webchat' },
-                { type: 'output', text: '[RoutingServer] Ploinky server running on http://127.0.0.1:8080' }
+                { type: 'info', text: '[ploinky] using .ploinky: /workspace/.ploinky' },
+                { type: 'output', text: "Default 'AchillesIDE' repository not found. Cloning..." },
+                { type: 'output', text: 'AchillesIDE repository cloned successfully.' },
+                { type: 'output', text: "Default 'copilot-agents' repository not found. Cloning..." },
+                { type: 'output', text: 'copilot-agents repository cloned successfully.' },
+                { type: 'info', text: 'Static: agent=explorer port=8080' },
+                { type: 'output', text: '…' },
+                { type: 'info', text: '[start] Watchdog will automatically restart the server if it crashes.' },
+                { type: 'output', text: '[start] Server logs: /workspace/.ploinky/logs/router.log' },
+                { type: 'output', text: '[start] Watchdog logs: /workspace/.ploinky/logs/watchdog.log' },
+                { type: 'success', text: '[start] Router: http://localhost:8080' }
             ],
-            repos: [
-                { type: 'prompt', text: 'ploinky /workspace> ' },
-                { type: 'command', text: 'list repos' },
-                { type: 'output', text: 'Available repositories:' },
-                { type: 'output', text: '- basic: https://github.com/AssistOS-AI/Basic.git  [installed]' },
-                { type: 'output', text: '- cloud: https://github.com/AssistOS-AI/cloud.git' },
-                { type: 'output', text: '- vibe: https://github.com/AssistOS-AI/vibe.git' },
-                { type: 'output', text: '- security: https://github.com/AssistOS-AI/security.git' },
-                { type: 'output', text: '- extra: https://github.com/AssistOS-AI/extra.git' },
-                { type: 'output', text: '- demo: https://github.com/AssistOS-AI/demo.git' },
-                { type: 'output', text: '' },
-                { type: 'output', text: 'Tip: install repos with \'install <url> [name]\'.' },
-                { type: 'prompt', text: 'ploinky /workspace> ' }
-            ],
-            enable: [
-                { type: 'prompt', text: 'ploinky /workspace> ' },
-                { type: 'command', text: 'install https://github.com/AssistOS-AI/demo.git demo' },
-                { type: 'output', text: 'Cloning into \'.ploinky/repos/demo\'...' },
-                { type: 'output', text: 'remote: Enumerating objects: 131, done.' },
-                { type: 'output', text: 'remote: Counting objects: 100% (131/131), done.' },
-                { type: 'output', text: 'remote: Compressing objects: 100% (116/116), done.' },
-                { type: 'output', text: 'Receiving objects: 100% (131/131), 33.09 KiB | 2.54 MiB/s, done.' },
-                { type: 'output', text: 'Resolving deltas: 100% (29/29), done.' },
-                { type: 'success', text: '✓ Repo \'demo\' enabled. Use \'list agents\' to view agents.' },
-                { type: 'output', text: '' },
-                { type: 'prompt', text: 'ploinky /workspace> ' }
-            ],
-            admin: [
+            coding: [
+                { type: 'command', text: 'user@host:/workspace$ ploinky cs' },
+                { type: 'info', text: '[ploinky] using .ploinky: /workspace/.ploinky' },
+                { type: 'output', text: 'Loading…' },
+                { type: 'menu', text: '' }
             ],
             start: [
-                { type: 'prompt', text: 'ploinky /workspace> ' },
-                { type: 'command', text: 'start demo' },
-                { type: 'success', text: '✓ Agent \'demo\' from repo \'demo\' enabled. Use \'start\' to start all configured agents.' },
-                { type: 'output', text: 'Cloning into \'.ploinky/repos/vibe\'...' },
-                { type: 'output', text: 'remote: Enumerating objects: 19, done.' },
-                { type: 'output', text: 'remote: Counting objects: 100% (19/19), done.' },
-                { type: 'output', text: 'remote: Compressing objects: 100% (11/11), done.' },
-                { type: 'output', text: 'remote: Total 19 (delta 0), reused 16 (delta 0), pack-reused 0 (from 0)' },
-                { type: 'output', text: 'Receiving objects: 100% (19/19), done.' },
-                { type: 'info', text: 'Static: agent=demo port=8080' },
-                { type: 'output', text: 'f50f3026bfac2a027ad86fc51627318b994604796faa6dcece502afcd3b0f9d2' },
-                { type: 'output', text: '[install] running for \'demo\'...' },
-                { type: 'output', text: 'No installation needed.' },
-                { type: 'output', text: 'ploinky_agent_simulator_work_xxxxxx' },
-                { type: 'output', text: 'ploinky_agent_moderator_work_xxxxxx' },
-                { type: 'info', text: '[start] RoutingServer launched in background (pid xxxxx).' },
-                { type: 'output', text: '[RoutingServer] Ploinky server running on http://127.0.0.1:8080' },
-                { type: 'output', text: '  WebChat:   /webchat' },
-                { type: 'output', text: '  Status:    /status/data' },
-                { type: 'prompt', text: 'ploinky /workspace> ' }
+                { type: 'command', text: "user@host:/workspace$ ploinky start myAgent" },
+                { type: 'info', text: "[ploinky] using .ploinky: /workspace/.ploinky" },
+                { type: 'output', text: "Starting workspace with static agent myAgent..." },
+                { type: 'info', text: "Static: agent=myAgent port=8080" },
+                { type: 'info', text: "[start] Watchdog launched in background (pid <pid>); router generation reader is ready." },
+                { type: 'output', text: "…" },
+                { type: 'info', text: "[start] Watchdog will automatically restart the server if it crashes." },
+                { type: 'output', text: "[start] Server logs: /workspace/.ploinky/logs/router.log" },
+                { type: 'output', text: "[start] Watchdog logs: /workspace/.ploinky/logs/watchdog.log" },
+                { type: 'info', text: "[start] Router: http://localhost:8080" },
+                { type: 'success', text: "[start] All selected agents are ready." }
             ],
             status: [
-                { type: 'prompt', text: 'ploinky /workspace> ' },
-                { type: 'command', text: 'status' },
-                { type: 'info', text: 'Workspace status' },
-                { type: 'output', text: '- Workspace: work [xxxxxx]' },
-                { type: 'output', text: '- Static: agent=demo port=8080' },
-                { type: 'output', text: '- Interfaces:' },
-                { type: 'output', text: '  • WebChat: served via router (configured)' },
-                { type: 'output', text: '- Router: running (pid xxxxx)' },
-                { type: 'output', text: '- Agents:' },
-                { type: 'success', text: '  • demo [static]  [container: ploinky_agent_demo_work_xxxxxx] (running)' },
-                { type: 'output', text: '    image: node:18-alpine  repo: demo  cwd: /workspace' },
-                { type: 'success', text: '  • simulator  [container: ploinky_agent_simulator_work_xxxxxx] (running)' },
-                { type: 'output', text: '    image: node:18-alpine  repo: demo  cwd: /workspace' },
-                { type: 'success', text: '  • moderator  [container: ploinky_agent_moderator_work_xxxxxx] (running)' },
-                { type: 'prompt', text: 'ploinky /workspace> ' }
+                { type: 'command', text: "user@host:/workspace$ ploinky status" },
+                { type: 'info', text: "Workspace status:" },
+                { type: 'output', text: "AgentLib source: image image" },
+                { type: 'output', text: "AgentLib active:   Box image sha256:<image-id>" },
+                { type: 'output', text: "AgentLib package:  version 0.1.0, commit <commit>, branch master" },
+                { type: 'output', text: "AgentLib identity: <source-id>  source image" },
+                { type: 'success', text: "- SSO: enabled" },
+                { type: 'output', text: "  - Provider agent: AchillesIDE/userPersistoAgent (host port 34537)" },
+                { type: 'output', text: "  - Base URL: (unset)" },
+                { type: 'output', text: "  - Redirect URI: http://127.0.0.1:8080/auth/callback" },
+                { type: 'success', text: "- Router: listening (127.0.0.1:8080)" },
+                { type: 'info', text: "- Repos:" },
+                { type: 'output', text: "  - AchillesIDE [agents]" },
+                { type: 'output', text: "  - copilot-agents [agents]" },
+                { type: 'output', text: "  …" },
+                { type: 'info', text: "Agent runtimes:" },
+                { type: 'success', text: "  - ploinky_AchillesIDE_explorer_workspace_<id>__candidate_<generation> [running] [podman] pid <pid>" },
+                { type: 'output', text: "     agent: explorer  repo: AchillesIDE" },
+                { type: 'output', text: "     image: docker.io/assistos/ploinky-node@sha256:<image-digest>" },
+                { type: 'output', text: "     created: <timestamp>" },
+                { type: 'output', text: "     cwd: /code" },
+                { type: 'output', text: "     binds: 18  env: 69  ports: 7000->42249" },
+                { type: 'output', text: "  …" }
             ]
         };
 
@@ -442,6 +433,39 @@ ploinky start explorer</code></pre>
             });
         });
 
+        // Example saved conversations, using the current CLI menu labels and layout.
+        function renderCodingMenu(container) {
+            container.className = 'coding-menu';
+            container.setAttribute('aria-label', 'Coding sessions CLI menu preview');
+            const rows = [
+                ['title', 'Coding sessions — workspace root'],
+                ['title', 'Choose a session'],
+                ['tabs', 'Coding sessions                 Supervised sessions'],
+                ['muted', '─'.repeat(84)],
+                ['selected', '▸ + New session'],
+                ['', '    Greeting                              robot: default · opencode · 2m ago'],
+                ['', '    Next tasks.md revision                robot: default · opencode · 1h ago'],
+                ['', '    Supervised coding session             robot: default · opencode · 3h ago'],
+                ['', '    Root demo.js file                     robot: default · vibe · 1d ago'],
+                ['', ''],
+                ['muted', '↑/↓ select · Enter open · n new · t timer · k kill · r refresh'],
+                ['muted', 'Shift+Tab supervised · q quit · in a session: Ctrl+] detach']
+            ];
+            rows.forEach(([style, text]) => {
+                const row = document.createElement('div');
+                row.className = `coding-menu-row coding-menu-${style}`;
+                if (style === 'tabs') {
+                    const active = document.createElement('span');
+                    active.className = 'coding-menu-selected';
+                    active.textContent = 'Coding sessions               ';
+                    row.append(active, '  Supervised sessions');
+                } else {
+                    row.textContent = text || ' ';
+                }
+                container.appendChild(row);
+            });
+        }
+
         function showDemo(name) {
             const lines = demos[name];
             activeDemoTimers.forEach(timer => clearTimeout(timer));
@@ -453,6 +477,10 @@ ploinky start explorer</code></pre>
                     const div = document.createElement('div');
                     div.className = `terminal-line ${line.type}`;
                     div.textContent = line.text;
+                    if (line.type === 'menu') {
+                        terminalContent.lastElementChild?.remove();
+                        renderCodingMenu(div);
+                    }
                     div.style.opacity = '0';
                     terminalContent.appendChild(div);
                     
@@ -462,7 +490,7 @@ ploinky start explorer</code></pre>
                         terminalContent.scrollTop = terminalContent.scrollHeight;
                     }, 50);
                     activeDemoTimers.push(fadeTimer);
-                }, index * 100); // Stagger the appearance
+                }, line.type === 'menu' ? 1400 : index * 100); // Stagger the appearance
                 activeDemoTimers.push(timer);
             });
         }
