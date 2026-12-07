@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { browserCodingSessions, validateCodingSessionRequest, codingSessionReadiness } from '../../cli/server/webtty/codingSessions.mjs';
+import { CodingSessionMetadata, conversationKey } from '../../cli/server/webtty/codingSessionMetadata.mjs';
 import { readStore, storePath } from '../../cli/utils/supervisedSessions.mjs';
 
 function fixture(t) {
@@ -31,6 +32,7 @@ function fixture(t) {
             if (operation === 'launch') return { ok: true, profile: `${body.robot}.default.${body.codingAgent}`, nativeSessionId: body.resume };
             return { ok: true };
         } },
+        authorize: async (_req, _route, id) => sessions.get(id),
         listLiveSessions: async () => ({ sessions: [...sessions.values()] }),
         discoverTargets: async options => { calls.push(['discover', options]); return { id: 'discovery', targets: [
             { kind: 'agent', access: 'rw', detail: 'repo/provider', launch: 'l'.repeat(32) },
@@ -213,7 +215,7 @@ test('slow catalog reads do not hold the launch mutation queue', async t => {
     const f = fixture(t);
     let release;
     const original = f.manager.homeProfiles.callCodingSession;
-    f.manager.homeProfiles.callCodingSession = args => args.operation === 'history'
+    f.manager.homeProfiles.callCodingSession = async args => args.operation === 'history'
         ? new Promise(resolve => { release = () => resolve({ sessions: [] }); }) : original(args);
     const history = f.call('sessions', { robot: 'default', codingAgent: 'vibe' });
     await new Promise(resolve => setImmediate(resolve));
@@ -402,4 +404,110 @@ test('saved conversation timers can be edited without launching and are restored
     f.manager.authorize = async () => row;
     await f.call('set-timer', { ...target, timer: { ...settings, intervalMinutes: 120 } });
     assert.equal(f.manager.codingTimers.snapshot(row).intervalMinutes, 120);
+});
+
+
+test('archiving a saved conversation is durable, folder scoped and reversible without launching', async t => {
+    const f = fixture(t);
+    const entry = { id: 'native', robotId: 'default', codingAgent: 'vibe', title: 'Saved work' };
+    const original = f.manager.homeProfiles.callCodingSession;
+    f.manager.homeProfiles.callCodingSession = async args => args.operation === 'index' ? { sessions: [entry] } : original(args);
+    const metadata = new CodingSessionMetadata(f.workspaceRoot);
+    metadata.put(conversationKey('provider', 'project', entry), { lastUsedBy: 'Ana Popescu', lastUsedAt: 123 });
+    await f.call('archive', { id: entry.id, robot: 'default', codingAgent: 'vibe' });
+    assert.deepEqual((await f.call('overview')).sessions, []);
+    const archived = (await f.call('archived')).sessions;
+    assert.equal(archived.length, 1);
+    assert.equal(archived[0].title, 'Saved work');
+    assert.equal(archived[0].lastUsedBy, 'Ana Popescu');
+    assert.equal(new CodingSessionMetadata(f.workspaceRoot).read()[archived[0].archiveId].archivedAt > 0, true);
+    assert.deepEqual((await browserCodingSessions(f.manager, {}, f.routePlan, { action: 'archived', dir: '' })).sessions, []);
+    await assert.rejects(browserCodingSessions(f.manager, {}, f.routePlan, { action: 'restore', dir: '', id: archived[0].archiveId }), /unavailable/);
+    await assert.rejects(f.call('launch', { robot: 'default', codingAgent: 'vibe', resume: 'native' }), /Restore/);
+    await f.call('restore', { id: archived[0].archiveId });
+    assert.equal((await f.call('overview')).sessions[0].lastUsedBy, 'Ana Popescu');
+    assert.equal((await f.call('archived')).sessions.length, 0);
+    assert.equal(f.sessions.size, 0);
+    assert.equal(f.calls.some(([op]) => op === 'launch'), false);
+});
+
+test('archiving a running conversation stops all matching processes and preserves other sessions', async t => {
+    const f = fixture(t);
+    const entry = { id: 'native', robotId: 'default', codingAgent: 'vibe', title: 'Running work' };
+    const original = f.manager.homeProfiles.callCodingSession;
+    f.manager.homeProfiles.callCodingSession = async args => args.operation === 'index' ? { sessions: [entry] } : original(args);
+    for (const [prefix, native] of [['a', 'native'], ['b', 'native'], ['c', 'other']]) {
+        const id = prefix.repeat(32);
+        f.sessions.set(id, { id, status: 'running', cwd: 'project', profileProvider: 'provider', profileId: `default.default.vibe.r-${native}` });
+    }
+    await f.call('archive', { id: 'a'.repeat(32) });
+    assert.deepEqual([...f.sessions.keys()], ['c'.repeat(32)]);
+    assert.equal((await f.call('archived')).sessions[0].id, 'native');
+    assert.equal((await f.call('overview')).sessions.length, 0);
+    assert.equal(f.calls.filter(([op]) => op === 'sync-history').length, 4);
+});
+
+test('failed authorization or unproven cleanup cannot mark a running session archived', async t => {
+    for (const denied of [true, false]) {
+        const f = fixture(t), id = 'a'.repeat(32);
+        const session = { id, status: 'running', cwd: 'project', profileProvider: 'provider', profileId: 'default.default.vibe.r-native' };
+        f.sessions.set(id, session);
+        if (denied) f.manager.authorize = async () => null;
+        else f.manager.closeAuthorized = async () => { session.tombstone = { closure: 'unproven' }; f.sessions.delete(id); };
+        await assert.rejects(f.call('archive', { id }), denied ? /unavailable/ : /cleanup/);
+        assert.equal((await f.call('archived')).sessions.length, 0);
+        if (denied) assert.equal(f.sessions.size, 1);
+    }
+});
+
+test('an unidentified running conversation keeps an archive snapshot without guessing a native ID', async t => {
+    const f = fixture(t), id = 'a'.repeat(32);
+    f.sessions.set(id, { id, status: 'running', cwd: 'project', profileProvider: 'provider', profileId: 'default.default.vibe.p-launch' });
+    await f.call('archive', { id });
+    assert.equal(f.sessions.size, 0);
+    assert.equal((await f.call('archived')).sessions[0].resumable, false);
+});
+
+test('archived supervised pairs leave both active lists and restore without starting roles', async t => {
+    const f = fixture(t);
+    await f.call('create-pair', { supervisor: { robotId: 'default', codingAgent: 'vibe' }, worker: { robotId: 'default', codingAgent: 'vibe' } });
+    const pair = readStore(storePath(f.workspaceRoot)).sessions[0];
+    for (const role of ['supervisor', 'worker']) Object.assign(f.sessions.get(pair[role].terminalId), {
+        profileProvider: 'provider', profileId: 'default.default.vibe',
+    });
+    await f.call('archive-pair', { id: pair.id });
+    assert.equal(f.sessions.size, 0);
+    assert.equal((await f.call('pairs')).pairs.length, 0);
+    assert.ok(readStore(storePath(f.workspaceRoot)).sessions[0].archivedAt);
+    const [archived] = (await f.call('archived')).sessions;
+    assert.equal(archived.kind, 'pair');
+    assert.ok(archived.roles.every(role => !role.running));
+    assert.equal(JSON.stringify(archived).includes('controlId'), false);
+    await f.call('restore', { id: archived.archiveId });
+    assert.equal((await f.call('pairs')).pairs.length, 1);
+    assert.equal(f.sessions.size, 0);
+});
+
+test('archive requests reject injected actors, partial saved identities and invalid IDs', () => {
+    for (const body of [
+        { action: 'archive', dir: '', id: 'native', robot: 'r' },
+        { action: 'archive', dir: '', id: '../x' },
+        { action: 'archive', dir: '', id: 'native', user: 'someone' },
+        { action: 'restore', dir: '', id: '' },
+    ]) assert.equal(validateCodingSessionRequest(body), false);
+});
+
+
+test('archiving resolves a newly saved native ID before stopping its matching processes', async t => {
+    const f = fixture(t), id = 'a'.repeat(32);
+    const row = { id, status: 'running', cwd: 'project', profileProvider: 'provider', profileId: 'default.default.vibe.p-launch' };
+    f.sessions.set(id, row);
+    const record = { session: row, nativeId: null };
+    f.manager.codingTimers.records = new Map([[id, record]]);
+    f.manager.codingTimers.remember = async value => { value.nativeId = 'new-native'; };
+    await f.call('archive', { id });
+    const [archived] = (await f.call('archived')).sessions;
+    assert.equal(f.sessions.size, 0);
+    assert.equal(archived.id, 'new-native');
+    assert.equal(archived.resumable, true);
 });

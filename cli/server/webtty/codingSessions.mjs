@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import { CodingSessionMetadata, conversationKey, pairMetadataKey } from './codingSessionMetadata.mjs';
+import { archiveConversation } from './codingSessionArchive.mjs';
 import { DEFAULT_TIMER_SETTINGS, timerSettings } from '../../utils/codingSessionTimer.mjs';
 import { timerKey } from './codingTimerStore.mjs';
 import path from 'node:path';
@@ -16,6 +18,7 @@ const plan = value => value && Object.keys(value).sort().join(',') === 'codingAg
     && identifier(value.robotId) && identifier(value.codingAgent);
 const shapes = {
     'get-timer': ['id'], 'set-timer': ['id', 'timer'], 'register-timer': ['id', 'launch'],
+    archive: ['id'], 'archive-pair': ['id'], 'restore-pair': ['id'], archived: [], restore: ['id'],
     kill: ['id'], overview: [], robots: [], agents: ['robot'], sessions: ['robot', 'codingAgent'],
     launch: ['robot', 'codingAgent', 'resume'], pairs: [],
     'kill-pair': ['id'], 'delete-pair': ['id'], 'create-pair': ['supervisor', 'worker'], 'open-role': ['id', 'role'],
@@ -24,9 +27,9 @@ export function validateCodingSessionRequest(body) {
     if (!body || !Object.hasOwn(shapes, body.action) || typeof body.dir !== 'string'
         || body.dir.length > 4096 || /[\u0000-\u001f\u007f\\]/u.test(body.dir)
         || body.dir.startsWith('/') || body.dir.split('/').some(part => part === '.' || part === '..')) return false;
-    const savedTimer = ['get-timer', 'set-timer'].includes(body.action) && ('robot' in body || 'codingAgent' in body);
+    const savedIdentity = ['get-timer', 'set-timer', 'archive'].includes(body.action) && ('robot' in body || 'codingAgent' in body);
     const creationTimer = (body.action === 'create-pair' || body.action === 'launch' && body.resume === null) && Object.hasOwn(body, 'timer');
-    if (Object.keys(body).sort().join(',') !== ['action', 'dir', ...shapes[body.action], ...(savedTimer ? ['robot', 'codingAgent'] : []), ...(creationTimer ? ['timer'] : [])].sort().join(',')) return false;
+    if (Object.keys(body).sort().join(',') !== ['action', 'dir', ...shapes[body.action], ...(savedIdentity ? ['robot', 'codingAgent'] : []), ...(creationTimer ? ['timer'] : [])].sort().join(',')) return false;
     if (['get-timer', 'set-timer', 'register-timer'].includes(body.action) && !identifier(body.id)) return false;
     if (body.action === 'set-timer' || creationTimer) { try { timerSettings(body.timer); } catch { return false; } }
     if (body.action === 'register-timer' && (!body.launch || !['historyBefore,nativeSessionId', 'historyBefore,interruptInput,nativeSessionId'].includes(Object.keys(body.launch).sort().join(','))
@@ -39,7 +42,7 @@ export function validateCodingSessionRequest(body) {
     if ('resume' in body && body.resume !== null && !identifier(body.resume)) return false;
     if (body.action === 'create-pair' && (!plan(body.supervisor) || !plan(body.worker))) return false;
     if (body.action === 'kill' && (typeof body.id !== 'string' || !/^[A-Za-z0-9_-]{32}$/u.test(body.id))) return false;
-    if (['kill-pair', 'delete-pair'].includes(body.action) && !identifier(body.id)) return false;
+    if (['archive', 'restore', 'archive-pair', 'restore-pair', 'kill-pair', 'delete-pair'].includes(body.action) && !identifier(body.id)) return false;
     if (body.action === 'open-role' && (!identifier(body.id) || !['supervisor', 'worker'].includes(body.role))) return false;
     return true;
 }
@@ -65,7 +68,7 @@ export async function codingSessionReadiness(manager, req, routePlan) {
 // Both browser and CLI use the same pair store and launch/resume implementation. This endpoint
 // is admitted by the administrator-only WebTTY handler, including browser mutation proof.
 export function browserCodingSessions(manager, req, routePlan, body) {
-    if (['overview', 'robots', 'agents', 'sessions'].includes(body?.action)) return execute(manager, req, routePlan, body);
+    if (['overview', 'archived', 'robots', 'agents', 'sessions'].includes(body?.action)) return execute(manager, req, routePlan, body);
     const pending = (manager.codingSessionQueue || Promise.resolve()).then(() => execute(manager, req, routePlan, body));
     manager.codingSessionQueue = pending.catch(() => {});
     return pending;
@@ -85,6 +88,30 @@ async function execute(manager, req, routePlan, body) {
     const api = (operation, input) => manager.homeProfiles.callCodingSession({ req, routePlan,
         providerName: candidates[0][0], operation, body: input });
     const live = async () => (await manager.listLiveSessions({ req, routePlan })).sessions.filter(row => row.status !== 'exited');
+    const metadata = manager.codingMetadata || new CodingSessionMetadata(manager.workspaceRoot);
+    const keyOf = entry => conversationKey(candidates[0][0], dir, entry);
+    const meta = metadata.read();
+    const withUser = entry => ({ ...entry, lastUsedBy: meta[keyOf(entry)]?.lastUsedBy || '' });
+    if (body.action === 'archived') return { ok: true, sessions: Object.entries(meta)
+        .filter(([, entry]) => entry.archivedAt && entry.provider === candidates[0][0] && entry.directory === dir && !entry.parentPairId)
+        .map(([archiveId, entry]) => ({ ...entry.snapshot, kind: entry.kind, archiveId, archivedAt: entry.archivedAt,
+            lastUsedBy: entry.lastUsedBy || entry.snapshot?.lastUsedBy || '' }))
+        .sort((a, b) => b.archivedAt - a.archivedAt) };
+    if (body.action === 'restore') {
+        const entry = meta[body.id];
+        if (!entry?.archivedAt || entry.provider !== candidates[0][0] || entry.directory !== dir) throw fail('Archived session is unavailable.');
+        if (entry.snapshot?.resumable === false) throw fail('This process has no identified saved conversation to restore. Its archive record is kept.');
+        if (entry.kind === 'pair') return execute(manager, req, routePlan, { action: 'restore-pair', dir, id: entry.snapshot.id });
+        metadata.update(entries => {
+            delete entries[body.id].archivedAt;
+            delete entries[body.id].parentPairId;
+        });
+        return { ok: true };
+    }
+    if (body.action === 'archive') return archiveConversation({ manager, req, routePlan, body, dir,
+        provider: candidates[0][0], api, live, metadata,
+        kill: id => execute(manager, req, routePlan, { action: 'kill', dir, id }),
+    });
     if (['get-timer', 'set-timer', 'register-timer'].includes(body.action)) {
         if ('robot' in body) {
             const index = await api('index', { directory: dir });
@@ -146,29 +173,31 @@ async function execute(manager, req, routePlan, body) {
         const [index, { robots = [] }] = await Promise.all([api('index', { directory: dir }), api('robots', {})]);
         const robotNames = new Map(robots.map(robot => [robot.id, robot.name]));
         const running = (await live()).filter(row => row.cwd === dir && row.profileProvider === candidates[0][0]);
-        const sessions = (index.sessions || []).filter(entry => !running.some(row =>
+        const sessions = (index.sessions || []).filter(entry => !meta[keyOf(entry)]?.archivedAt && !running.some(row =>
             row.profileId?.startsWith(`${entry.robotId}.default.${entry.codingAgent}.`)
             && (row.nativeSessionId === entry.id || ['r', 'n'].some(prefix => row.profileId.endsWith(`.${prefix}-${entry.id}`)))));
-        const savedTimers = manager.codingTimers.store.read();
-        const timerClosures = Object.values(savedTimers).filter(entry => entry.directory === dir
+        const savedIdentitys = manager.codingTimers.store.read();
+        const timerClosures = Object.values(savedIdentitys).filter(entry => entry.directory === dir
             && entry.provider === candidates[0][0] && ['closed', 'cleanup_failed'].includes(entry.state) && entry.reason)
             .sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 5).map(({ sessionId, state, reason, updatedAt }) => ({ sessionId, state, reason, updatedAt }));
-        return { ok: true, timerClosures, sessions: sessions.map(entry => ({ ...entry, robotName: robotNames.get(entry.robotId) || entry.robotName || entry.robotId,
-            timer: timerSummary(savedTimers[timerKey(candidates[0][0], dir, entry.robotId, entry.codingAgent, entry.id)]?.settings) })), refreshing: index.refreshing === true, errors: index.errors || [],
+        return { ok: true, timerClosures, sessions: sessions.map(entry => ({ ...withUser(entry), robotName: robotNames.get(entry.robotId) || entry.robotName || entry.robotId,
+            timer: timerSummary(savedIdentitys[timerKey(candidates[0][0], dir, entry.robotId, entry.codingAgent, entry.id)]?.settings) })), refreshing: index.refreshing === true, errors: index.errors || [],
             running: running.filter(row => row.profileId?.split('.').length >= 3).map(row => {
                 const [robotId, , codingAgent] = row.profileId.split('.');
                 const conversation = index.sessions?.find(entry => entry.robotId === robotId && entry.codingAgent === codingAgent
                     && (row.nativeSessionId === entry.id || ['r', 'n'].some(prefix => row.profileId.endsWith(`.${prefix}-${entry.id}`))));
                 const title = conversation?.title !== conversation?.id ? conversation?.title || '' : '';
                 const createdAt = conversation?.createdAt || row.startedAt || row.createdAt;
-                return { ...row, timer: timerSummary(row.timer), title, createdAt, robotId, robotName: robotNames.get(robotId) || index.sessions?.find(entry => entry.robotId === robotId)?.robotName || robotId, codingAgent };
+                const session = manager.sessions.get(row.id);
+                const lastUsedBy = session?.lastUsedBy || meta[keyOf({ id: conversation?.id || row.nativeSessionId || row.id, robotId, codingAgent })]?.lastUsedBy || row.ownerLabel || '';
+                return { ...row, lastUsedBy, timer: timerSummary(row.timer), title, createdAt, robotId, robotName: robotNames.get(robotId) || index.sessions?.find(entry => entry.robotId === robotId)?.robotName || robotId, codingAgent };
             }) };
     }
     if (body.action === 'sessions') {
         const history = await api('history', { robot: body.robot, codingAgent: body.codingAgent, directory: dir });
         const running = (await live()).filter(row => row.cwd === dir && row.profileProvider === candidates[0][0]
             && row.profileId?.split('.')[0] === body.robot && row.profileId?.split('.')[2] === body.codingAgent);
-        return { ok: true, running, sessions: (history.sessions || []).filter(entry => !running.some(row =>
+        return { ok: true, running, sessions: (history.sessions || []).filter(entry => !meta[keyOf({ ...entry, robotId: body.robot, codingAgent: body.codingAgent })]?.archivedAt && !running.some(row =>
             (row.nativeSessionId === entry.id || ['r', 'n'].some(prefix => row.profileId.endsWith(`.${prefix}-${entry.id}`))))) };
     }
     if (body.action === 'kill') {
@@ -191,6 +220,7 @@ async function execute(manager, req, routePlan, body) {
     }
     if (body.action === 'launch') {
         if (body.resume) {
+            if (meta[keyOf({ id: body.resume, robotId: body.robot, codingAgent: body.codingAgent })]?.archivedAt) throw fail('Restore this archived session before opening it.');
             const existing = (await live()).filter(row => row.cwd === dir && row.profileProvider === candidates[0][0]
                 && row.profileId?.startsWith(`${body.robot}.default.${body.codingAgent}.`)
                 && (row.nativeSessionId === body.resume || ['r', 'n'].some(prefix => row.profileId.endsWith(`.${prefix}-${body.resume}`))));
@@ -219,10 +249,12 @@ async function execute(manager, req, routePlan, body) {
     if (body.action === 'pairs') {
         const [{ robots = [] }, index] = await Promise.all([api('robots', {}), api('index', { directory: dir })]);
         const robotNames = new Map(robots.map(robot => [robot.id, robot.name]));
-        return { ok: true, pairs: pairs.map(pair => ({ id: pair.id, createdAt: pair.createdAt, updatedAt: pair.updatedAt,
+        return { ok: true, pairs: pairs.filter(pair => !pair.archivedAt).map(pair => ({ id: pair.id, createdAt: pair.createdAt, updatedAt: pair.updatedAt,
             timer: timerSummary(manager.codingTimers.snapshot(manager.sessions.get(pair.worker.terminalId)) || manager.codingTimers.store.get(timerKey('pair', pair.id))?.settings),
             roles: ['supervisor', 'worker'].map(role => ({ role, robotId: pair[role].robotId, robotName: robotNames.get(pair[role].robotId) || pair[role].robotName || pair[role].robotId,
                 codingAgent: pair[role].codingAgent, terminalId: pair[role].terminalId,
+                lastUsedBy: manager.sessions.get(pair[role].terminalId)?.lastUsedBy || meta[keyOf({ id: pair[role].nativeSessionId, robotId: pair[role].robotId, codingAgent: pair[role].codingAgent })]?.lastUsedBy
+                    || meta[keyOf({ id: pair[role].terminalId, robotId: pair[role].robotId, codingAgent: pair[role].codingAgent })]?.lastUsedBy || '',
                 createdAt: pair.createdAt,
                 title: index.sessions?.find(entry => entry.robotId === pair[role].robotId && entry.codingAgent === pair[role].codingAgent
                     && entry.id === pair[role].nativeSessionId && entry.title !== entry.id)?.title || '',
@@ -257,6 +289,44 @@ async function execute(manager, req, routePlan, body) {
     }
     const pair = pairs.find(value => value.id === body.id);
     if (!pair) throw fail('The supervised session no longer exists.');
+    if (body.action === 'restore-pair') {
+        const key = pairMetadataKey(candidates[0][0], dir, pair.id);
+        metadata.update(entries => {
+            for (const [id, entry] of Object.entries(entries)) if (id === key || entry.parentPairId === pair.id
+                && entry.provider === candidates[0][0] && entry.directory === dir) {
+                delete entry.archivedAt; delete entry.parentPairId;
+            }
+        });
+        delete pair.archivedAt;
+        save(pair);
+        return { ok: true };
+    }
+    if (body.action === 'archive-pair') {
+        const listed = await execute(manager, req, routePlan, { action: 'pairs', dir });
+        const summary = listed.pairs.find(entry => entry.id === pair.id);
+        if (!summary) throw fail('This supervised session is already archived.');
+        const patch = await rememberRoleConversations({ api, session: pair, directory: dir }).catch(() => ({}));
+        Object.assign(pair, patch);
+        save(pair);
+        const processes = ['supervisor', 'worker'].map(role => manager.sessions.get(pair[role].terminalId)).filter(Boolean);
+        const result = await execute(manager, req, routePlan, { action: 'kill-pair', dir, id: pair.id });
+        if (processes.some(session => manager.sessions.has(session.id) || session.tombstone && session.tombstone.closure !== 'proven')) throw fail('Session cleanup could not be confirmed. Refresh and retry.');
+        Object.assign(pair, await rememberRoleConversations({ api, session: pair, directory: dir }).catch(() => ({})));
+        pair.archivedAt = Date.now();
+        const key = pairMetadataKey(candidates[0][0], dir, pair.id);
+        metadata.put(key, { provider: candidates[0][0], directory: dir, kind: 'pair', archivedAt: pair.archivedAt,
+            snapshot: { ...summary, roles: summary.roles.map(role => ({ ...role, running: false })) } });
+        for (const role of ['supervisor', 'worker']) {
+            const entry = pair[role];
+            if (entry.nativeSessionId) metadata.put(keyOf({ ...entry, id: entry.nativeSessionId }), {
+                provider: candidates[0][0], directory: dir, kind: 'session', archivedAt: pair.archivedAt,
+                parentPairId: pair.id, snapshot: { id: entry.nativeSessionId, robotId: entry.robotId, codingAgent: entry.codingAgent },
+            });
+        }
+        save(pair);
+        return result;
+    }
+    if (pair.archivedAt) throw fail('Restore this archived pair before opening it.');
     if (body.action === 'delete-pair') {
         await manager.supervisedPairs.remove(req, routePlan, pair.id);
         writeStore(file, removeSession(readStore(file), pair.id));

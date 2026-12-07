@@ -2,6 +2,9 @@ import '../helpers/isolatedWorkspaceRoot.mjs';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import test from 'node:test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 import { buildShellEnvironment } from '../../core-services/webtty/environment.mjs';
 import { WebttySessionManager } from '../../cli/server/webtty/sessionManager.mjs';
@@ -5061,4 +5064,27 @@ test('worker output clock excludes input, resize and empty output', async t => {
     assert.equal(session.lastOutputAt, 3001);
     assert.equal(session.lastActivityAt, clock);
     assert.equal(manager.displayRow(session, session.owner.principal).lastOutputAt, 3001);
+});
+
+
+test('coding session attachments persist the latest authenticated name without changing the owner', async t => {
+    const f = await closePolicyFixture(t, { closePolicy: 'keep' });
+    const { CodingSessionMetadata } = await import('../../cli/server/webtty/codingSessionMetadata.mjs');
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'coding-user-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    f.manager.codingMetadata = new CodingSessionMetadata(root);
+    f.session.profile = { provider: 'provider', id: 'robot.default.claude.r-native' };
+    f.session.codingTimer = { snapshot: () => ({}) };
+    const owner = f.session.owner;
+    await f.attach({ ...f.owner, user: { name: 'Ana Popescu', username: 'ana' } });
+    assert.equal(f.session.lastUsedBy, 'Ana Popescu');
+    await f.attach({ lease: lease('other-device'), user: { name: 'Maria Ionescu', username: 'maria' } });
+    assert.equal(f.session.lastUsedBy, 'Maria Ionescu');
+    assert.equal(f.session.owner, owner);
+    const key = f.manager.codingMetadata.sessionKey(f.session);
+    assert.equal(new CodingSessionMetadata(root).read()[key].lastUsedBy, 'Maria Ionescu');
+    await f.manager.input(f.session, 'hello', { user: { name: 'Ana Popescu' } });
+    assert.equal(new CodingSessionMetadata(root).read()[key].lastUsedBy, 'Ana Popescu');
+    await f.manager.listLiveSessions({ req: f.owner, routePlan: f.plan });
+    assert.equal(f.session.lastUsedBy, 'Ana Popescu');
 });

@@ -1,10 +1,11 @@
 import fs from 'node:fs';
+import { chooseSessionOption } from './codingSessionOptions.mjs';
 import { editCodingTimer } from './codingTimerScreen.mjs';
 import path from 'node:path';
 
 import { listCodingSessionProviders } from '../utils/codingSessionProviders.mjs';
 import { ListMenu } from '../utils/codingSessionsMenu.mjs';
-import { RELAY_EXIT_REASONS, relayStatus, supervisionTabs } from '../utils/supervisionFlow.mjs';
+import { RELAY_EXIT_REASONS, relayStatus, supervisionTabs, nextSessionTab } from '../utils/supervisionFlow.mjs';
 import { storePath } from '../utils/supervisedSessions.mjs';
 import {
     LocalRouterClient, RELAY_KEY_LABELS, RouterRequestError, TerminalRelay, terminalDimensions,
@@ -259,6 +260,30 @@ export async function runCodingSessionsCommand({
                 if (outcome.quit) return 0;
                 continue;
             }
+            if (mode === 'archived') {
+                const header = { ...supervisionTabs(mode), title: [`Archived sessions — ${folder}`] };
+                let items = [];
+                try {
+                    const result = await menu.busy(header, () => client.json('POST', '/webtty/coding-sessions', { action: 'archived', dir: directory }));
+                    items = result.sessions.map(entry => ({ entry,
+                        label: entry.kind === 'pair' ? entry.roles.map(role => `${role.role}: ${role.robotName || role.robotId} · ${role.codingAgent}`).join(' → ') : codingSessionTitle(entry),
+                        detail: entry.kind === 'pair' ? 'Supervised session' : `${entry.robotName || entry.robotId} · ${entry.codingAgent}` }));
+                } catch (error) { status = failure(error); }
+                const choice = await menu.select({ ...header, items, status,
+                    help: '↑/↓ select · Enter options · o options · r refresh · Shift+Tab coding · q quit' }, { actions: { o: 'options', r: 'refresh' } });
+                status = '';
+                if (choice.action === 'tab') { mode = nextSessionTab(mode, choice.direction); level = 'sessions'; continue; }
+                if (['quit', 'back'].includes(choice.action)) return 0;
+                if (!['enter', 'options'].includes(choice.action) || !items[choice.index]) continue;
+                const item = items[choice.index];
+                const option = await chooseSessionOption(menu, item.label, { archived: true });
+                if (option === 'quit') return 0;
+                if (option === 'restore') {
+                    try { await client.json('POST', '/webtty/coding-sessions', { action: 'restore', dir: directory, id: item.entry.archiveId }); status = 'Session restored. Open it from its session tab.'; }
+                    catch (error) { status = failure(error); }
+                }
+                continue;
+            }
             if (level === 'robots') {
                 const header = { ...supervisionTabs(mode), title: [`Coding sessions — ${folder}`, 'Choose a robot'] };
                 let robots;
@@ -271,7 +296,7 @@ export async function runCodingSessionsCommand({
                 const choice = await menu.select({ ...header, items, status,
                     help: '↑/↓ select · Enter choose · Backspace sessions · Shift+Tab supervised · q quit' }, { selected });
                 status = '';
-                if (choice.action === 'tab') { mode = 'supervised'; supervisedState.level = 'pairs'; continue; }
+                if (choice.action === 'tab') { mode = nextSessionTab(mode, choice.direction); supervisedState.level = 'pairs'; continue; }
                 if (choice.action === 'back') { level = 'sessions'; continue; }
                 if (choice.action !== 'enter') return 0;
                 robot = items[choice.index].entry;
@@ -293,7 +318,7 @@ export async function runCodingSessionsCommand({
                     help: '↑/↓ select · Enter choose · Backspace robots · Shift+Tab supervised · q quit' },
                 { selected: Math.max(0, names.indexOf(preferred)) });
                 status = '';
-                if (choice.action === 'tab') { mode = 'supervised'; supervisedState.level = 'pairs'; continue; }
+                if (choice.action === 'tab') { mode = nextSessionTab(mode, choice.direction); supervisedState.level = 'pairs'; continue; }
                 if (choice.action === 'quit') return 0;
                 if (choice.action === 'back') { level = 'robots'; continue; }
                 codingAgent = names[choice.index];
@@ -312,14 +337,28 @@ export async function runCodingSessionsCommand({
                     if (recent && !status) status = `Last timer stop: ${recent.reason.replaceAll('_', ' ')}${recent.state === 'cleanup_failed' ? '; cleanup could not be confirmed' : ''}.`;
                 } catch (error) { status = failure(error); items = [{ kind: 'new', label: '+ New session' }]; }
                 const view = { ...header, items, status,
-                    help: `↑/↓ select · Enter open · n new · t timer · k kill · r refresh · Shift+Tab supervised · q quit · in a session: ${keyHelp}` };
-                const choice = await menu.select(view, { selected: remembered.sessions, actions: { n: 'new', t: 'timer', k: 'kill', delete: 'kill', r: 'refresh' } });
+                    help: `↑/↓ select · Enter open · n new · o options · r refresh · Shift+Tab supervised · q quit · in a session: ${keyHelp}` };
+                const choice = await menu.select(view, { selected: remembered.sessions, actions: { n: 'new', o: 'options', t: 'timer', k: 'kill', delete: 'kill', r: 'refresh' } });
                 status = '';
                 remembered.sessions = choice.index;
-                if (choice.action === 'tab') { mode = 'supervised'; supervisedState.level = 'pairs'; continue; }
+                if (choice.action === 'tab') { mode = nextSessionTab(mode, choice.direction); supervisedState.level = 'pairs'; continue; }
                 if (choice.action === 'quit' || choice.action === 'back') return 0;
                 if (choice.action === 'refresh') continue;
                 item = choice.action === 'new' ? items[0] : items[choice.index];
+                if (choice.action === 'options') {
+                    if (!['live', 'history'].includes(item?.kind)) { status = 'Select a session to see its options.'; continue; }
+                    choice.action = await chooseSessionOption(menu, item.label, { running: item.kind === 'live' });
+                    if (choice.action === 'quit') return 0;
+                    if (!['timer', 'kill', 'archive'].includes(choice.action)) continue;
+                }
+                if (choice.action === 'archive') {
+                    if (!await menu.confirm({ ...view, selected: choice.index }, 'Archive this session? Its running process will stop.')) continue;
+                    const target = item.kind === 'live' ? { id: item.row.id }
+                        : { id: item.session.id, robot: item.session.robotId, codingAgent: item.session.codingAgent };
+                    try { await client.json('POST', '/webtty/coding-sessions', { action: 'archive', dir: directory, ...target }); status = 'Session archived.'; }
+                    catch (error) { status = failure(error); }
+                    continue;
+                }
                 if (choice.action === 'timer') {
                     if (!['live', 'history'].includes(item?.kind)) { status = 'Select a coding session to configure its timer.'; continue; }
                     const target = item.kind === 'live' ? { id: item.row.id }
@@ -331,7 +370,7 @@ export async function runCodingSessionsCommand({
                 if (choice.action === 'kill') {
                     if (item.kind !== 'live') { status = 'Only a running session can be killed.'; continue; }
                     if (!await menu.confirm({ ...view, selected: choice.index }, `Kill ${item.label.slice(2)}? Its conversation stays resumable.`)) continue;
-                    try { await client.json('DELETE', `/webtty/sessions/${encodeURIComponent(item.row.id)}`); status = 'Session killed.'; }
+                    try { await client.json('POST', '/webtty/coding-sessions', { action: 'kill', dir: directory, id: item.row.id }); status = 'Session killed.'; }
                     catch (error) { status = failure(error); }
                     continue;
                 }

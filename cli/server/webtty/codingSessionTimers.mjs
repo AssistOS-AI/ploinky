@@ -97,6 +97,7 @@ export class CodingSessionTimers {
         if (record.nativeId) this.bind(record, record.nativeId);
     }
     bind(record, nativeId, restore = true) {
+        this.manager.codingMetadata?.bind(record.session, nativeId);
         if (record.pairId) { record.nativeId = nativeId; return; }
         const key = this.key(record.session, nativeId);
         if (key === record.key) return;

@@ -1,3 +1,4 @@
+import { CodingSessionMetadata } from './codingSessionMetadata.mjs';
 import { CodingSessionTimers } from './codingSessionTimers.mjs';
 import { SupervisedPairs } from './supervisedPairs.mjs';
 import { createTerminalQueryStripper } from '../../../core-services/webtty/terminal-queries.mjs';
@@ -191,6 +192,7 @@ export class WebttySessionManager {
         this.sessions = new Map();
         this.supervisedPairs = new SupervisedPairs(this);
         this.codingTimers = new CodingSessionTimers(this);
+        this.codingMetadata = new CodingSessionMetadata(this.workspaceRoot);
         this.pendingCreations = new Map();
         this.tombstones = new Map();
         this.userCounts = new Map();
@@ -998,6 +1000,7 @@ export class WebttySessionManager {
             this.broadcastSize(session);
         }
         this.applyRecoveryClaim(session, principal, view, record.supersedes || null);
+        if (session.codingTimer) this.codingMetadata.used(session, req, this.codingTimers.records.get(session.id)?.nativeId);
         this.touch(session);
         // The handler lifts `view` to the top level of its response.
         return { ...this.sessionDescription(session, principal), view: { id: view.id } };
@@ -1423,6 +1426,7 @@ export class WebttySessionManager {
             }
             this.scheduleDetachedClose(session, 'stream_never_attached');
             this.codingTimers.register(session, req, routePlan);
+            if (session.codingTimer) this.codingMetadata.used(session, req);
             // Startup admission remains cancellable until readiness is durable.
             // Thereafter browser authority belongs to individual viewers.
             try { session.unsubscribeAuth?.(); } catch (_) { }
@@ -1568,7 +1572,7 @@ export class WebttySessionManager {
         session.lastActivityAt = this.now();
     }
 
-    async input(session, data) {
+    async input(session, data, req = null) {
         if (!session || session.closed || session.closing) throw errorWithCode('WEBTTY_SESSION_NOT_FOUND');
         const bytes = Buffer.byteLength(data, 'utf8');
         if (!bytes || bytes > WEBTTY_PROTOCOL_LIMITS.maxInputBytes) throw errorWithCode('WEBTTY_INPUT_INVALID');
@@ -1583,6 +1587,7 @@ export class WebttySessionManager {
         }
         session.inputWindowBytes += bytes;
         await session.worker.input(data);
+        if (req && session.codingTimer) this.codingMetadata.used(session, req, this.codingTimers.records.get(session.id)?.nativeId, false);
         this.touch(session);
     }
 

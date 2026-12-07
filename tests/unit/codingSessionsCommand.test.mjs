@@ -304,7 +304,7 @@ test('the command kills a running session after confirmation and exits when the 
     assert.equal(code, 0);
     const selects = menu.views.filter(entry => entry[0] === 'select');
     assert.match(selects[1][1].status, /Only a running session can be killed/);
-    assert.equal(client.calls.filter(call => call[0] === 'DELETE').length, 1);
+    assert.equal(client.calls.filter(call => call[2]?.action === 'kill').length, 1);
     assert.match(selects[3][1].status, /Session killed/);
 });
 
@@ -498,4 +498,37 @@ test('typing takes the size back after another window took it', async () => {
     await running;
     assert.equal(claims().length, before + 1, 'one claim for a burst of keys');
     assert.deepEqual(claims().at(-1)[2], { cols: 100, rows: 30, claim: true, view: 'v'.repeat(32) });
+});
+
+
+test('o opens session options and Archived restores through the shared Router', async t => {
+    const root = workspace(t, { robots: { agent: 'robots', repo: 'Repo' } }, { robots: MANIFEST });
+    fs.mkdirSync(path.join(root, 'project'));
+    const calls = [];
+    let archived = false;
+    const entry = { id: 'native', robotId: 'default', codingAgent: 'claude', title: 'My task', archiveId: 'a'.repeat(64) };
+    const client = { close() {}, json: async (method, url, body) => {
+        calls.push(body);
+        if (body.action === 'archive') archived = true;
+        if (body.action === 'restore') archived = false;
+        return { ok: true, running: [], sessions: body.action === 'archived' ? archived ? [entry] : [] : archived ? [] : [entry] };
+    } };
+    const menu = scriptedMenu([
+        { action: 'options', index: 1 }, { action: 'enter', index: 1 },
+        { action: 'tab', index: 0, direction: -1 },
+        { action: 'options', index: 0 }, { action: 'enter', index: 0 },
+        { action: 'quit', index: 0 },
+    ], [true]);
+    const tty = { isTTY: true, write() {} };
+    await runCodingSessionsCommand({ env: { PLOINKY_WORKSPACE_ROOT: root, PLOINKY_SKILL_SCOPE: path.join(root, 'project') },
+        input: tty, output: tty, errorOutput: tty, routerPort: 8080, mintSessionToken: () => 'jwt',
+        createClient: () => client, createMenu: menu.factory });
+    const views = menu.views.filter(([kind]) => kind === 'select');
+    assert.equal(views[0][2].actions.o, 'options');
+    assert.deepEqual(views[1][1].items.map(item => item.label), ['Configure timer', 'Archive']);
+    assert.equal(views[3][1].activeTab, 2);
+    assert.deepEqual(views[3][1].tabs, ['Coding sessions', 'Supervised sessions', 'Archived']);
+    assert.deepEqual(calls.find(body => body.action === 'archive'), { action: 'archive', dir: 'project', id: 'native', robot: 'default', codingAgent: 'claude' });
+    assert.equal(calls.find(body => body.action === 'restore').id, entry.archiveId);
+    assert.equal(archived, false);
 });

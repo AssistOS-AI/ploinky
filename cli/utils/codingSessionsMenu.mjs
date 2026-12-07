@@ -65,7 +65,7 @@ function pad(text, width) {
     return fitted + ' '.repeat(Math.max(0, width - Array.from(fitted).length));
 }
 
-// The tab line names the two menus of this command; the active one is inverted.
+// The tab line names the menus of this command; the active one is inverted.
 function renderTabs(tabs, activeTab, width) {
     const each = Math.max(6, Math.floor((width - 2 * (tabs.length - 1)) / Math.max(1, tabs.length)));
     return tabs.map((label, index) => {
@@ -191,10 +191,9 @@ export class ListMenu {
                 for (const key of readKeys(chunk)) {
                     if (key === 'quit' || key === 'q') return finish({ action: 'quit', index });
                     if (key === 'back') return finish({ action: 'back', index });
-                    // The two menus of this command sit on one line: either Shift+Tab
-                    // or a horizontal arrow moves between them.
+                    // Shift+Tab cycles forward; horizontal arrows follow their direction.
                     if ((key === 'tab' || key === 'left' || key === 'right') && current.tabs) {
-                        return finish({ action: 'tab', index });
+                        return finish({ action: 'tab', index, direction: key === 'left' ? -1 : 1 });
                     }
                     if (key === 'enter' && current.items.length) return finish({ action: 'enter', index });
                     if (actions[key]) return finish({ action: actions[key], index });

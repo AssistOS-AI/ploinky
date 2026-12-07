@@ -57,6 +57,7 @@ function sanitizeSession(value) {
         createdAt: count(value.createdAt),
         updatedAt: count(value.updatedAt) || count(value.createdAt),
         phase: value.phase === 'ended' ? 'ended' : 'running',
+        ...(count(value.archivedAt) ? { archivedAt: count(value.archivedAt) } : {}),
         supervisor,
         worker,
     };

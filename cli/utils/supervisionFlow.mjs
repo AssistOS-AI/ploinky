@@ -8,7 +8,7 @@ import { prepareSupervisedFolder } from './supervisionWorkspace.mjs';
 // Helpers for the supervised half of `ploinky cs`. The command owns the screens
 // and terminal attachment; this module owns what a pair is, what a pair looks like in a
 // list, and how its two terminals are opened, attached and closed.
-export const SUPERVISION_TABS = Object.freeze(['Coding sessions', 'Supervised sessions']);
+export const SUPERVISION_TABS = Object.freeze(['Coding sessions', 'Supervised sessions', 'Archived']);
 
 // A relay that ends this way ends the command; anything else returns to the menu
 // because the terminal keeps running.
@@ -32,9 +32,14 @@ export function relativeAge(timestamp, now = Date.now()) {
     return `${Math.round(seconds / 86400)}d ago`;
 }
 
-// The two tabs of the menu, drawn above every screen.
+// The three tabs of the menu, drawn above every screen.
 export function supervisionTabs(mode) {
-    return { tabs: [...SUPERVISION_TABS], activeTab: mode === 'supervised' ? 1 : 0 };
+    return { tabs: [...SUPERVISION_TABS], activeTab: mode === 'archived' ? 2 : mode === 'supervised' ? 1 : 0 };
+}
+
+export function nextSessionTab(mode, direction = 1) {
+    const modes = ['coding', 'supervised', 'archived'];
+    return modes[(modes.indexOf(mode) + direction + modes.length) % modes.length];
 }
 
 // Running WebTTY terminals of the whole workspace; a terminal that exited or was

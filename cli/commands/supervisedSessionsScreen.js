@@ -1,7 +1,8 @@
 import {
     rememberRoleConversations, attachRole, createSupervisedPair, registerSupervisedPair, findLiveRow, killRoles, pairItems, pairRoleItems, runningTerminals,
-    RELAY_EXIT_REASONS, relayStatus, supervisionTabs,
+    RELAY_EXIT_REASONS, relayStatus, supervisionTabs, nextSessionTab,
 } from '../utils/supervisionFlow.mjs';
+import { chooseSessionOption } from './codingSessionOptions.mjs';
 import { editCodingTimer } from './codingTimerScreen.mjs';
 import { SUPERVISION_ROLE_LABELS } from '../utils/supervisionRoles.mjs';
 import {
@@ -37,7 +38,7 @@ export function createSupervisedScreen({
     // Reconcile UI records with server-owned supervision. Leaving the CLI never revokes it.
     async function sync() {
         const live = await runningTerminals(client);
-        for (let session of read().sessions.filter(value => value.folder === folderPath && value.phase === 'running').slice(0, MAX_PAIRS)) {
+        for (let session of read().sessions.filter(value => value.folder === folderPath && !value.archivedAt && value.phase === 'running').slice(0, MAX_PAIRS)) {
             try {
                 const patch = await rememberRoleConversations({ api, session, directory });
                 if (Object.keys(patch).length) {
@@ -67,7 +68,7 @@ export function createSupervisedScreen({
     async function attach(pairId, initialRole) {
         let role = initialRole;
         let session = findSession(read(), pairId);
-        if (!session) throw new Error('That supervised session is no longer saved.');
+        if (!session || session.archivedAt) throw new Error('That supervised session is no longer available.');
         const remember = async (name, record) => {
             if (record.terminalId === session[name].terminalId) return;
             mutate(store => updateSession(store, pairId, () => ({ [name]: record, phase: 'running' }), now));
@@ -105,20 +106,36 @@ export function createSupervisedScreen({
             items = await menu.busy(header, async () => {
                 await sync();
                 live = await runningTerminals(client);
-                return pairItems({ sessions: read().sessions.filter(session => session.folder === folderPath), live, now: now() });
+                return pairItems({ sessions: read().sessions.filter(session => session.folder === folderPath && !session.archivedAt), live, now: now() });
             });
         } catch (error) {
             throw new Error(failure(error));
         }
         const choice = await menu.select({ ...header, items, status,
-            help: '↑/↓ select · Enter open · n new · t timer · d forget · r refresh · Shift+Tab coding · q quit' },
-        { selected: state.remembered.pairs, actions: { n: 'new', t: 'timer', d: 'delete', delete: 'delete', r: 'refresh' } });
+            help: '↑/↓ select · Enter open · n new · o options · r refresh · Shift+Tab archived · q quit' },
+        { selected: state.remembered.pairs, actions: { n: 'new', o: 'options', t: 'timer', d: 'delete', delete: 'delete', r: 'refresh' } });
         state.remembered.pairs = choice.index;
         state.status = '';
-        if (choice.action === 'tab') return { mode: 'coding' };
+        if (choice.action === 'tab') return { mode: nextSessionTab('supervised', choice.direction) };
         if (choice.action === 'quit') return { quit: true };
         if (choice.action === 'refresh') return {};
         const item = items[choice.index];
+        if (choice.action === 'options') {
+            if (item?.kind !== 'pair') { state.status = 'Select a supervised session to see its options.'; return {}; }
+            choice.action = await chooseSessionOption(menu, item.label, { pair: true,
+                running: ['supervisor', 'worker'].some(role => findLiveRow(live, item.session[role].terminalId)) });
+            if (choice.action === 'quit') return { quit: true };
+            if (!['timer', 'kill', 'archive', 'delete'].includes(choice.action)) return {};
+        }
+        if (['kill', 'archive'].includes(choice.action)) {
+            if (item?.kind !== 'pair') return {};
+            if (!await menu.confirm({ ...header, items, selected: choice.index }, `${choice.action === 'archive' ? 'Archive' : 'Kill'} this pair? Both processes will stop.`)) return {};
+            try {
+                await client.json('POST', '/webtty/coding-sessions', { action: `${choice.action}-pair`, dir: directory, id: item.session.id });
+                state.status = choice.action === 'archive' ? 'Session archived.' : 'Both processes stopped.';
+            } catch (error) { state.status = failure(error); }
+            return {};
+        }
         if (choice.action === 'timer') {
             if (item?.kind !== 'pair') { state.status = 'Select a supervised pair to configure its timer.'; return {}; }
             try { if (await editCodingTimer({ menu, client, directory, id: item.session.id })) state.status = 'Timer settings saved.'; }
@@ -162,9 +179,9 @@ export function createSupervisedScreen({
         const previous = robots.findIndex(entry => entry.id === state.remembered[`${role}Robot`]);
         const selected = previous >= 0 ? previous : Math.max(0, robots.findIndex(entry => entry.default));
         const choice = await menu.select({ ...header, items, status,
-            help: '↑/↓ select · Enter choose · Backspace back · Shift+Tab coding · q quit' }, { selected });
+            help: '↑/↓ select · Enter choose · Backspace back · Shift+Tab archived · q quit' }, { selected });
         state.status = '';
-        if (choice.action === 'tab') return { mode: 'coding' };
+        if (choice.action === 'tab') return { mode: nextSessionTab('supervised', choice.direction) };
         if (choice.action === 'quit') return { quit: true };
         if (choice.action === 'back') {
             state.level = role === 'supervisor' ? ENTRY_LEVEL : nextLevel('supervisor', 'robot');
@@ -192,10 +209,10 @@ export function createSupervisedScreen({
         const items = names.map(name => ({ label: name, detail: name === listed.active ? 'active' : '' }));
         const preferred = names.includes(state.remembered[`${role}Agent`]) ? state.remembered[`${role}Agent`] : listed.active;
         const choice = await menu.select({ ...header, items, status,
-            help: '↑/↓ select · Enter choose · Backspace robots · Shift+Tab coding · q quit' },
+            help: '↑/↓ select · Enter choose · Backspace robots · Shift+Tab archived · q quit' },
         { selected: Math.max(0, names.indexOf(preferred)) });
         state.status = '';
-        if (choice.action === 'tab') return { mode: 'coding' };
+        if (choice.action === 'tab') return { mode: nextSessionTab('supervised', choice.direction) };
         if (choice.action === 'quit') return { quit: true };
         if (choice.action === 'back') { state.level = nextLevel(role, 'robot'); return {}; }
         state.remembered[`${role}Agent`] = names[choice.index];
@@ -236,7 +253,7 @@ export function createSupervisedScreen({
 
     async function pairScreen(state, { tabs, status }) {
         const record = findSession(read(), state.supervised);
-        if (!record) { state.level = ENTRY_LEVEL; state.status = 'That session is no longer saved.'; return {}; }
+        if (!record || record.archivedAt) { state.level = ENTRY_LEVEL; state.status = 'That session is no longer saved.'; return {}; }
         const header = { ...tabs, title: [`Supervised sessions — ${folder}`, `${record.label || record.folder} › choose a session`, ...(status ? [status] : [])] };
         const load = async () => ({
             items: pairRoleItems(record, await runningTerminals(client), now()),
@@ -247,17 +264,35 @@ export function createSupervisedScreen({
         catch (error) { state.status = failure(error); state.level = ENTRY_LEVEL; return {}; }
         const note = courierStatus.get(record.id) || '';
         const view = { ...header, items, status: [status, note].filter(Boolean).join(' · '),
-            help: '↑/↓ select · Enter attach · k kill · Backspace sessions · Shift+Tab coding · q quit · '
+            help: '↑/↓ select · Enter attach · o options · Backspace sessions · Shift+Tab archived · q quit · '
                 + `in a session: ${SESSION_KEYS}` };
         const choice = await menu.select(view, { selected: state.remembered.roles,
-            actions: { k: 'kill', delete: 'kill' }, refreshMs, load });
+            actions: { o: 'options', k: 'kill', delete: 'kill' }, refreshMs, load });
         state.status = '';
         state.remembered.roles = choice.index;
-        if (choice.action === 'tab') return { mode: 'coding' };
+        if (choice.action === 'tab') return { mode: nextSessionTab('supervised', choice.direction) };
         if (choice.action === 'quit') return { quit: true };
         if (choice.action === 'back') { state.level = ENTRY_LEVEL; return {}; }
         const item = items[choice.index];
         if (item?.kind !== 'role') { state.status = 'Choose a session to attach.'; return {}; }
+        if (choice.action === 'options') {
+            choice.action = await chooseSessionOption(menu, item.label, { running: Boolean(item.row) });
+            if (choice.action === 'quit') return { quit: true };
+            if (!['timer', 'kill', 'archive'].includes(choice.action)) return {};
+        }
+        if (choice.action === 'timer') {
+            try { if (await editCodingTimer({ menu, client, directory, id: record.id })) state.status = 'Timer settings saved.'; }
+            catch (error) { state.status = failure(error); }
+            return {};
+        }
+        if (choice.action === 'archive') {
+            if (!await menu.confirm({ ...view, selected: choice.index }, 'Archive this supervised pair? Both processes will stop.')) return {};
+            try {
+                await client.json('POST', '/webtty/coding-sessions', { action: 'archive-pair', dir: directory, id: record.id });
+                state.level = ENTRY_LEVEL; state.status = 'Session archived.';
+            } catch (error) { state.status = failure(error); }
+            return {};
+        }
         if (choice.action === 'kill') {
             if (!item.row) { state.status = 'Only a running session can be killed.'; return {}; }
             if (!await menu.confirm({ ...view, selected: choice.index },
