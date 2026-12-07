@@ -136,11 +136,14 @@ test('workspace download route: binary files, HEAD, ZIP, names, protection, and 
             const response = await request('nested/empty');
             assert.deepEqual([...unzip(Buffer.from(await response.arrayBuffer())).keys()], ['empty/']);
         });
-        await t.test('managed repository source remains downloadable, unlike runtime metadata', async () => {
-            const response = await request('nested/.ploinky/repos/project');
-            assert.equal(response.status, 200);
-            const entries = unzip(Buffer.from(await response.arrayBuffer()));
-            assert.equal(entries.get('project/source.js').toString(), 'export const value = 1;');
+        // Only the workspace's own top-level .ploinky/repos is repository source
+        // (covered in workspaceFileProtection.test.mjs); a nested .ploinky is
+        // refused like the preview refuses it.
+        await t.test('a nested .ploinky, including its repos, is refused like the preview', async () => {
+            for (const name of ['nested/.ploinky/repos/project', 'nested/.ploinky/repos/project/source.js']) {
+                assert.equal((await request(name)).status, 403, name);
+                assert.equal((await fetch(`${origin}/workspace-files/${relative}/${name}`)).status, 403, `preview ${name}`);
+            }
         });
     } finally {
         await new Promise(resolve => server.close(resolve));

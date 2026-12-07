@@ -3,17 +3,24 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { Readable } from 'node:stream';
 import { createZipStream } from './zip-stream.mjs';
+import {
+    isProtectedWorkspaceRequestPath,
+    isProtectedWorkspaceSegments,
+    isProtectedWorkspaceTarget,
+    openClassifiedWorkspaceFile
+} from '../utils/protectedWorkspacePaths.js';
 
 function within(root, candidate) {
     return candidate === root || candidate.startsWith(root + path.sep);
 }
 
-// Agent-private data and runtime metadata must not become downloadable through
-// an ancestor folder. Managed repository source is the explicit .ploinky exception.
+// A download refuses exactly what the workspace-file preview refuses (controller
+// state, agent data, Box host state and key material, in every folded
+// spelling), so neither a direct request nor an ancestor folder's ZIP can reach
+// it. Repository source under the workspace's own `.ploinky/repos` stays
+// downloadable.
 export function isPrivateDownloadPath(relativePath) {
-    const parts = relativePath.split(/[\\/]/).filter(Boolean);
-    return parts.some(part => part === '.data' || part === '.secrets' || part.endsWith('.secrets'))
-        || parts.some((part, index) => part === '.ploinky' && parts[index + 1] !== 'repos');
+    return isProtectedWorkspaceSegments(relativePath.split(/[\\/]/).filter(Boolean));
 }
 
 function denied() {
@@ -22,6 +29,9 @@ function denied() {
 
 async function inspect(root, candidate) {
     if (!within(root, candidate) || isPrivateDownloadPath(path.relative(root, candidate))) throw denied();
+    // Refuses a symlink into a protected entry, a dangling link and a top-level
+    // alias of a protected root before the path is resolved.
+    if (await isProtectedWorkspaceTarget(root, candidate)) throw denied();
     const real = await fs.promises.realpath(candidate);
     if (!within(root, real) || isPrivateDownloadPath(path.relative(root, real))) throw denied();
     const stat = await fs.promises.lstat(real);
@@ -36,7 +46,12 @@ async function verifyEntry(root, entry) {
 
 async function openEntry(root, entry) {
     await verifyEntry(root, entry);
-    const handle = await fs.promises.open(entry.real, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    // The preview's open: bound to the classified canonical path in every
+    // component, so a folder on the path swapped for a symlink after
+    // classification cannot redirect it (path lookups can be raced; O_NOFOLLOW
+    // covers only the last component).
+    const handle = await openClassifiedWorkspaceFile(entry.real);
+    if (!handle) throw denied();
     try {
         const stat = await handle.stat();
         await verifyEntry(root, entry);
@@ -92,6 +107,9 @@ export async function serveWorkspaceDownload(req, res, relativePath, workspaceRo
         }
         if (!relativePath || relativePath.includes('\0') || relativePath.includes('\\')
             || relativePath.split('/').some(part => part === '.' || part === '..')) throw denied();
+        // A protected path is refused whether or not it exists, so the status
+        // cannot reveal private file names.
+        if (isProtectedWorkspaceRequestPath(relativePath)) throw denied();
         const root = await fs.promises.realpath(workspaceRoot);
         const candidate = path.resolve(root, relativePath);
         if (candidate === root) throw denied();

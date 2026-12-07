@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
+import zlib from 'node:zlib';
 
 // config.js fixes the workspace root when it is first imported, so the
 // fixture workspace is selected before the Router modules load.
@@ -57,7 +58,7 @@ link('docs/ghost-link', '../.data/userPersistoAgent/missing.json');
 link('docs/repo-link', '../.ploinky/repos/repo');
 link('.ploinky/repos/escape', '../data');
 
-function streamingResponse() {
+function streamingResponse({ binary = false } = {}) {
     const res = new PassThrough();
     res.statusCode = null;
     res.headers = null;
@@ -67,8 +68,12 @@ function streamingResponse() {
         res.headersSent = true;
     };
     res.bodyText = '';
-    res.setEncoding('utf8');
-    res.on('data', (chunk) => { res.bodyText += chunk; });
+    res.chunks = [];
+    if (!binary) res.setEncoding('utf8');
+    res.on('data', (chunk) => {
+        if (binary) res.chunks.push(chunk);
+        else res.bodyText += chunk;
+    });
     res.done = new Promise((resolve, reject) => {
         res.on('end', resolve);
         res.on('error', reject);
@@ -76,19 +81,27 @@ function streamingResponse() {
     return res;
 }
 
-async function request(url, method = 'GET') {
+async function request(url, method = 'GET', options = {}) {
     const req = { method, url, headers: { host: '127.0.0.1:8080' } };
-    const res = streamingResponse();
+    const res = streamingResponse(options);
     assert.equal(await serveWorkspaceFileRequest(req, res), true, url);
     await res.done;
     return res;
 }
 
+function withDownload(url) {
+    return `${url}${url.includes('?') ? '&' : '?'}download=1`;
+}
+
+// Explorer's Download action (`?download=1`) must refuse exactly what the
+// preview refuses, so every denial is checked on both surfaces.
 async function assertDenied(url, method = 'GET') {
-    const res = await request(url, method);
-    assert.equal(res.statusCode, 403, `${method} ${url}`);
-    assert.equal(res.bodyText, 'Access denied', `${method} ${url}`);
-    assert.ok(!res.bodyText.includes(SENTINEL), `${method} ${url} leaked protected bytes`);
+    for (const target of [url, withDownload(url)]) {
+        const res = await request(target, method);
+        assert.equal(res.statusCode, 403, `${method} ${target}`);
+        assert.equal(res.bodyText, 'Access denied', `${method} ${target}`);
+        assert.ok(!res.bodyText.includes(SENTINEL), `${method} ${target} leaked protected bytes`);
+    }
 }
 
 async function assertServed(url, body) {
@@ -97,11 +110,22 @@ async function assertServed(url, body) {
     assert.equal(res.bodyText, body, url);
 }
 
+async function assertDownloaded(url, body) {
+    const res = await request(withDownload(url));
+    assert.equal(res.statusCode, 200, url);
+    assert.match(res.headers['Content-Disposition'], /^attachment;/, url);
+    assert.equal(res.bodyText, body, url);
+}
+
 // Every protected class is checked next to the two surfaces that must keep
-// working: an ordinary workspace file and an agent asset under .ploinky/repos.
+// working, on preview and download: an ordinary workspace file and an agent
+// asset under .ploinky/repos.
 async function assertPositiveControls() {
     await assertServed('/workspace-files/docs/readme.md', '# Ordinary\n');
     await assertServed('/workspace-files/.ploinky/repos/repo/agent/IDE-plugins/plugin/main.js',
+        'export const plugin = true;\n');
+    await assertDownloaded('/workspace-files/docs/readme.md', '# Ordinary\n');
+    await assertDownloaded('/workspace-files/.ploinky/repos/repo/agent/IDE-plugins/plugin/main.js',
         'export const plugin = true;\n');
 }
 
@@ -392,5 +416,105 @@ test('long-s spellings of protected names are refused outside the controller roo
         '/workspace-files/docs/app.%C5%BFecrets',
     ]) {
         await t.test(url, () => assertDenied(url));
+    }
+});
+
+// A folder download is a ZIP of the folder's ordinary entries: no protected
+// entry below it, in any spelling, and no symlink is followed. ZIP entry names
+// are stored uncompressed, so the archive bytes name every entry it holds.
+test('folder downloads leave out every protected entry and keep repository source', async (t) => {
+    await assertPositiveControls();
+    write('projects/site/page.html', 'page\n');
+    write('projects/site/Master-Key');
+    write('projects/site/.ploinky-box/x');
+    write('projects/site/.Data/cache.json');
+    t.after(() => {
+        for (const entry of ['projects/site/page.html', 'projects/site/Master-Key', 'projects/site/.ploinky-box', 'projects/site/.Data']) {
+            fs.rmSync(path.join(workspace, entry), { recursive: true, force: true });
+        }
+    });
+    for (const [folder, kept, refused] of [
+        ['.ploinky/repos/repo',
+            ['repo/README.md', 'repo/agent/manifest.json', 'repo/agent/IDE-plugins/plugin/main.js'],
+            ['deploy.secrets', 'master-key', '.data', 'state.json']],
+        ['docs',
+            ['docs/readme.md'],
+            ['app.secrets', 'master-key', 'key-link', 'state-link', 'data-link', 'site-link', 'repo-link', 'router-key']],
+        ['projects',
+            ['projects/site/page.html'],
+            ['.env', '.data', '.Data', '.ploinky', 'Master-Key', 'master-key', 'cache.json', 'state.json']],
+    ]) {
+        await t.test(folder, async () => {
+            const res = await request(withDownload(`/workspace-files/${folder}`), 'GET', { binary: true });
+            assert.equal(res.statusCode, 200, folder);
+            assert.equal(res.headers['Content-Type'], 'application/zip', folder);
+            const archive = Buffer.concat(res.chunks);
+            for (const name of kept) assert.ok(archive.includes(Buffer.from(name)), `${folder} keeps ${name}`);
+            for (const name of refused) assert.ok(!archive.includes(Buffer.from(name)), `${folder} leaves out ${name}`);
+        });
+    }
+});
+
+// A writer that swaps a folder on the path in step with the Router: realpath
+// sees the real folder, lstat and open see a symlink into `.ploinky/data`.
+// Neither a download nor a folder ZIP may return the protected bytes; only an
+// open bound to the classified path in every component holds.
+test('a folder on the path swapped for a symlink cannot leak through a download or a folder ZIP', async (t) => {
+    await assertPositiveControls();
+    const folder = path.join(workspace, 'docs', 'flipdir');
+    const parked = path.join(workspace, 'docs', 'flipdir.real');
+    fs.mkdirSync(folder);
+    fs.writeFileSync(path.join(folder, 'router-key'), 'benign\n');
+    const toFolder = () => {
+        if (fs.lstatSync(folder).isSymbolicLink()) {
+            fs.unlinkSync(folder);
+            fs.renameSync(parked, folder);
+        }
+    };
+    const toLink = () => {
+        if (!fs.lstatSync(folder).isSymbolicLink()) {
+            fs.renameSync(folder, parked);
+            fs.symlinkSync(path.join(workspace, '.ploinky', 'data'), folder);
+        }
+    };
+    const below = (value) => typeof value === 'string' && value.startsWith(folder + path.sep);
+    const original = { realpath: fs.promises.realpath, lstat: fs.promises.lstat, open: fs.promises.open };
+    let armed = false;
+    fs.promises.realpath = async (value, ...rest) => { if (armed && below(value)) toFolder(); return original.realpath(value, ...rest); };
+    fs.promises.lstat = async (value, ...rest) => { if (armed && below(value)) toLink(); return original.lstat(value, ...rest); };
+    fs.promises.open = async (value, ...rest) => { if (armed && below(value)) toLink(); return original.open(value, ...rest); };
+    t.after(() => {
+        armed = false;
+        Object.assign(fs.promises, original);
+        toFolder();
+        fs.rmSync(folder, { recursive: true, force: true });
+        fs.rmSync(parked, { recursive: true, force: true });
+    });
+    // Positive control: unarmed, the same requests serve the benign file.
+    await assertDownloaded('/workspace-files/docs/flipdir/router-key', 'benign\n');
+    armed = true;
+    try {
+        await assertDenied('/workspace-files/docs/flipdir/router-key');
+        toFolder();
+        const res = streamingResponse({ binary: true });
+        assert.equal(await serveWorkspaceFileRequest({ method: 'GET', url: '/workspace-files/docs/flipdir?download=1',
+            headers: { host: '127.0.0.1:8080' } }, res), true);
+        const outcome = await res.done.then(() => 'complete', () => 'aborted');
+        const archive = Buffer.concat(res.chunks);
+        // Inflate every deflated local entry: the protected bytes are never in the archive.
+        for (let offset = 0; offset + 30 < archive.length; offset += 1) {
+            if (archive.readUInt32LE(offset) !== 0x04034b50 || archive.readUInt16LE(offset + 8) !== 8) continue;
+            const data = offset + 30 + archive.readUInt16LE(offset + 26) + archive.readUInt16LE(offset + 28);
+            let body = '';
+            try {
+                body = zlib.inflateRawSync(archive.subarray(data), { finishFlush: zlib.constants.Z_SYNC_FLUSH }).toString();
+            } catch (_) { }
+            assert.ok(!body.includes(SENTINEL), 'the folder ZIP leaked protected bytes');
+        }
+        assert.ok(!archive.includes(Buffer.from(SENTINEL)), 'the folder ZIP leaked protected bytes');
+        assert.equal(outcome, 'aborted', 'the folder ZIP must fail rather than complete through the swapped folder');
+    } finally {
+        armed = false;
+        toFolder();
     }
 });
