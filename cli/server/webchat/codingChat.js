@@ -7,6 +7,7 @@ import { createComposerAutocomplete } from './composerAutocomplete.js';
 import { createCodingModelsProvider } from './autocompleteProviders/codingModels.js';
 import { createCodingModelPicker } from './codingModelPicker.js';
 import { createCodingModelStatus } from './codingModelStatus.js';
+import { createCodingUsage, renderWeeklyUsage } from './codingUsage.js';
 import { codingChatLink, codingChatOpenRequest, codingChatUrl, codingChatLinkFromUrl } from './codingChatLink.js';
 
 const el = id => document.getElementById(id);
@@ -96,13 +97,21 @@ async function request(url, body, retryProof = true, timeout = 20000) {
     return result;
 }
 const api = (action, values = {}) => request('/webtty/coding-sessions', { action, dir, id: sessionId, ...values });
+const usageLabel = document.createElement('span');
+usageLabel.id = 'codingWeeklyUsage';
+usageLabel.className = 'coding-weekly-usage';
+usageLabel.hidden = true;
+el('runtimeModel').after(usageLabel);
+const usage = createCodingUsage({ api, onState: result => renderWeeklyUsage(usageLabel, result) });
+let usageModel;
 const modelStatus = createCodingModelStatus({ api, onState: state => {
+    if (usageModel !== state.current) { usageModel = state.current; usage.invalidate(); }
     el('runtimeModel').textContent = state.current || '';
     el('runtimeModel').hidden = !state.current;
     modelPicker.setState(state);
 } });
 const modelProvider = createCodingModelsProvider({ api });
-const autocomplete = createComposerAutocomplete({ cmdInput: el('cmd') }, { providers: [modelProvider], positionStrategy: 'viewport' });
+const autocomplete = createComposerAutocomplete({ cmdInput: el('cmd') }, { providers: [modelProvider, usage.provider], positionStrategy: 'viewport' });
 const modelPicker = createCodingModelPicker({
     composer: document.querySelector('.wa-composer-main'), input: el('cmd'), provider: modelProvider,
     onSelect: changeModel, onLogin: openLogin, onOpen: () => {
@@ -166,6 +175,7 @@ async function poll() {
         composer.setReadyState(canControl && !modelChanging);
         modelPicker.setEnabled(canControl && !busy && !loginOpening);
         if (!modelChanging && !document.hidden) void modelStatus.refresh();
+        if (!document.hidden) void usage.refresh();
         composer.setProcessingState(state.busy && state.canControl !== false);
         if (state.canControl === false) notice.textContent = 'Read-only session. Only its owner can send messages.';
         if (state.busy) messages.showTypingIndicator(); else messages.hideTypingIndicator();
@@ -191,6 +201,7 @@ function showTermination({ reason, closure }) {
     canControl = false;
     modelPicker.setEnabled(false);
     modelStatus.invalidate();
+    usage.invalidate();
     composer.setProcessingState(false);
     composer.setReadyState(false);
     messages.hideTypingIndicator();
@@ -223,7 +234,7 @@ function commandHelp(text) {
     const name = text.trim().split(/\s/u)[0].slice(1);
     const command = capabilities?.commands?.find(entry => entry.name === name || entry.nativeCommand === `/${name}`);
     notice.textContent = name === 'model' || command?.name === 'model' ? 'Use /model to browse models, or /model <id> to select one.'
-        : name === 'help' ? 'Use /model to browse and select models. Open terminal for approvals and provider login.'
+        : name === 'help' ? 'Use /model to choose a model and /status to view usage limits. Open terminal for approvals and provider login.'
         : command ? `${command.name === 'login' ? 'Provider login' : 'Model selection'} uses the native interface.${command.nativeCommand ? ` Open the terminal and run ${command.nativeCommand}.` : capabilities?.terminalMode === 'simplified' ? ' Run the original agent CLI to configure it, then reopen the session.' : ' Open the terminal to configure it.'}`
             : 'Native slash commands run in the terminal. Use Open terminal; /model lists available models and /login shows setup guidance.';
 }
@@ -249,6 +260,7 @@ async function changeModel(model) {
 }
 composer.setSendHandler(async text => {
     if (!text.trim()) return false;
+    if (/^\/status\s*$/u.test(text)) { autocomplete.onInputChange(); return false; }
     const modelCommand = /^\/model(?:\s+(\S+))?\s*$/u.exec(text.trim());
     if (modelCommand) {
         if (!modelCommand[1]) { autocomplete.onInputChange(); return false; }
@@ -305,7 +317,7 @@ terminalButton.addEventListener('click', async () => {
         popup.location.replace(`/webtty/#attach=${encodeURIComponent(handoff.attach)}`);
     } catch (error) { popup.close(); notice.textContent = error.message; }
 });
-window.addEventListener('pagehide', () => { stopped = true; modelStatus.invalidate(); clearTimeout(pollTimer); });
+window.addEventListener('pagehide', () => { stopped = true; modelStatus.invalidate(); usage.invalidate(); clearTimeout(pollTimer); });
 window.addEventListener('pageshow', event => { if (event.persisted && !terminalEnded) { stopped = false; void poll(); } });
 document.addEventListener('visibilitychange', () => {
     if (!document.hidden) { if (!terminalEnded && sessionId && !modelChanging) void modelStatus.refresh(true); void poll(); }

@@ -18,7 +18,7 @@ const timerSummary = value => ({ enabled: value?.enabled ?? DEFAULT_TIMER_SETTIN
 const plan = value => value && Object.keys(value).sort().join(',') === 'codingAgent,robotId'
     && identifier(value.robotId) && identifier(value.codingAgent);
 const shapes = {
-    'chat-model-state': ['id'], 'chat-login': ['id'],
+    'chat-model-state': ['id'], 'chat-login': ['id'], 'chat-usage': ['id'],
     'chat-models': ['id', 'query', 'offset'], 'chat-model-set': ['id', 'model'],
     'chat-state': ['id'], 'chat-send': ['id', 'text'], 'chat-interrupt': ['id'],
     'get-timer': ['id'], 'set-timer': ['id', 'timer'], 'register-timer': ['id', 'launch'],
@@ -82,7 +82,7 @@ export async function codingSessionReadiness(manager, req, routePlan) {
 // Both browser and CLI use the same pair store and launch/resume implementation. This endpoint
 // is admitted by the administrator-only WebTTY handler, including browser mutation proof.
 export function browserCodingSessions(manager, req, routePlan, body) {
-    if (['chat-state', 'chat-models', 'chat-model-state', 'overview', 'archived', 'robots', 'agents', 'sessions'].includes(body?.action)) return execute(manager, req, routePlan, body);
+    if (['chat-state', 'chat-models', 'chat-model-state', 'chat-usage', 'overview', 'archived', 'robots', 'agents', 'sessions'].includes(body?.action)) return execute(manager, req, routePlan, body);
     const pending = (manager.codingSessionQueue || Promise.resolve()).then(() => execute(manager, req, routePlan, body));
     manager.codingSessionQueue = pending.catch(() => {});
     return pending;

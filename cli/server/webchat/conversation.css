@@ -82,6 +82,14 @@ body[data-page="chat"] .wa-settings-panel { right: 24px; }
 body[data-page="chat"] .wa-header-status,
 body[data-page="chat"] .wa-header-workdir,
 body[data-page="chat"] .wa-runtime-model { color: var(--wa-text-muted); }
+body[data-page="chat"] .coding-weekly-usage {
+    color: var(--wa-text-muted);
+    font-size: 0.8rem;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+    min-width: 0;
+}
+body[data-page="chat"] .wa-header-title-row:has(.coding-weekly-usage) { flex-wrap: wrap; }
 body[data-page="chat"] .wa-header .wa-icon-btn { color: var(--wa-icon-color); }
 body[data-page="chat"] .wa-header .wa-icon-btn:hover { background: var(--wa-bg-hover); color: var(--wa-text-primary); }
 body[data-page="chat"] .wa-session-btn { color: var(--wa-text-primary); border-color: var(--wa-border); background: transparent; }

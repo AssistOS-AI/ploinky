@@ -21,6 +21,30 @@ function fixture() {
     return { calls, session, manager, req, routePlan, call, reply: value => { response = value; } };
 }
 
+test('usage is a scoped read while the agent is busy and never changes chat history, input or its timer', async () => {
+    const f = fixture();
+    f.session.codingChat = { pending: prompt, messages: [{ id: 'existing', text: 'Keep me' }] };
+    const before = structuredClone(f.session.codingChat);
+    f.reply({ ok: true, usageState: 'unsupported', limits: [], fetchedAt: Date.now() });
+    assert.equal((await f.call('chat-usage')).usageState, 'unsupported');
+    assert.deepEqual(f.session.codingChat, before);
+    assert.deepEqual(f.calls.find(([operation]) => operation === 'models')[1], {
+        robot: 'robot', codingAgent: 'agent', directory: 'project',
+        observationId: '00000000-0000-0000-0000-000000000000', request: { action: 'usage' },
+    });
+    assert.ok(f.calls.filter(([name]) => name === 'authorize').every(([, mode]) => mode === 'watch'));
+    assert.ok(!f.calls.some(([name]) => ['input', 'timer'].includes(name)));
+    assert.equal(validateCodingSessionRequest({ action: 'chat-usage', id, dir: 'project' }), true);
+    assert.equal(validateCodingSessionRequest({ action: 'chat-usage', id, dir: 'project', robot: 'foreign' }), false);
+});
+
+test('usage is discarded if authorization is revoked while reading native limits', async () => {
+    const f = fixture(); let count = 0;
+    f.reply({ ok: true, usageState: 'ready', limits: [], fetchedAt: Date.now() });
+    f.manager.authorize = async () => ++count < 3 ? f.session : null;
+    await assert.rejects(f.call('chat-usage'), /unavailable/);
+});
+
 test('chat requests reject authority overrides, oversized text and terminal control injection', () => {
     const base = { action: 'chat-send', id, dir: 'project', text: 'hello\nworld\tend' };
     assert.equal(validateCodingSessionRequest(base), true);
