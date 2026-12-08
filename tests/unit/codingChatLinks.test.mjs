@@ -76,3 +76,29 @@ test('supervised links preserve the pair and role instead of relaunching an inde
         assert.deepEqual(link, { pair: 'saved-pair', role: name, dir: 'project' });
     }
 });
+
+test('an untouched session publishes its durable launch ID without waiting for a native conversation', async () => {
+    const observation = '00000000-0000-0000-0000-000000000001';
+    const pending = `pending-${observation}`;
+    const link = await resolveCodingChatLink({ manager: {}, session: {}, state: {},
+        profile: [...profile, observation], dir: 'project', events: [], api: async operation => {
+            assert.equal(operation, 'index');
+            return { sessions: [{ id: 'other', robotId: 'another-robot', codingAgent: 'agent', launchIds: [observation] },
+                { id: pending, robotId: 'robot', codingAgent: 'agent', launchIds: [observation], nativePending: true }] };
+        } });
+    assert.deepEqual(link, { ...nativeLink, conversation: pending });
+    assert.equal(codingChatOpenRequest(link).resume, pending);
+});
+
+test('a cached empty-session link still binds the native conversation after its first prompt', async () => {
+    const session = { id: 'terminal' }, record = { session };
+    const state = { link: { ...nativeLink, conversation: 'pending-launch' }, linkPending: true };
+    let bound;
+    const manager = { codingTimers: { records: new Map([[session.id, record]]), bind: (_record, id) => { bound = id; } } };
+    const result = await resolveCodingChatLink({ manager, session, state, profile, dir: 'project',
+        events: [{ type: 'prompt', sessionId: nativeLink.conversation }],
+        api: async () => ({ sessions: [{ id: nativeLink.conversation }] }) });
+    assert.deepEqual(result, nativeLink);
+    assert.equal(bound, nativeLink.conversation);
+    assert.equal(state.linkPending, false);
+});

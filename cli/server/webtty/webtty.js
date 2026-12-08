@@ -37,6 +37,7 @@
     let viewId = '';
     // The session's stored policy as the server reports it; only announced to an embedding page.
     let closePolicy = 'keep';
+    let stopOnClose = false;
     let intentSentForView = '';
     let role = 'watcher';
     // Whether this window currently sets the terminal's size; a shared
@@ -544,6 +545,7 @@
         sessionIdElement.textContent = terminalSessionId;
         viewId = result.view.id;
         closePolicy = session.closePolicy;
+        stopOnClose = session.stopOnClose === true;
         holdsSize = session.holdsSize !== false;
         setRole(session.role);
         showProfile(typeof session.profileLabel === 'string' ? session.profileLabel : '');
@@ -617,10 +619,8 @@
         await useSession(result, kind);
     }
 
-    // A best-effort signal bound to this document's view. Closing, reloading
-    // or leaving the tab always keeps the shell running, whatever policy the
-    // session stores, so the signal only ends this view. A lost or refused
-    // request stops nothing; embedded pages leave the signal to their parent.
+    // Ordinary tabs keep their shell. Explicit temporary login terminals use
+    // the server's stop policy and existing view-bound close grace period.
     function sendCloseIntent() {
         if (embedded || role !== 'owner' || !terminalSessionId || !viewId
             || shellExited || deletionStarted || intentSentForView === viewId) return;
@@ -632,7 +632,7 @@
                 cache: 'no-store',
                 keepalive: true,
                 headers: mutationHeaders(),
-                body: JSON.stringify({ view: viewId, policy: 'keep' }),
+                body: JSON.stringify({ view: viewId, policy: stopOnClose ? 'stop' : 'keep' }),
             })).catch(() => {});
         } catch (_) {}
     }

@@ -5088,3 +5088,17 @@ test('coding session attachments persist the latest authenticated name without c
     await f.manager.listLiveSessions({ req: f.owner, routePlan: f.plan });
     assert.equal(f.session.lastUsedBy, 'Ana Popescu');
 });
+
+test('temporary login terminals stop after close and signal-free disconnect, preserving reconnect grace', async t => {
+    for (const signal of [true, false]) await t.test(signal ? 'close intent' : 'lost connection', async t => {
+        const f = await closePolicyFixture(t);
+        f.session.stopOnClose = true;
+        assert.equal(f.manager.sessionDescription(f.session, f.session.owner).stopOnClose, true);
+        const stream = f.open(f.created.view.id);
+        if (signal) await f.intent(f.created.view.id);
+        else stream.drop();
+        assert.ok(f.session.pendingStop);
+        await f.tick(30001 + f.manager.limits.viewReconnectWindowMs);
+        assert.equal(f.alive(), false);
+    });
+});

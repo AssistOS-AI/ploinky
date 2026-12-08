@@ -3,6 +3,7 @@ import { createCodingSessionTimer, createSubmissionDetector, timerSettings } fro
 import { CodingTimerStore, timerKey } from './codingTimerStore.mjs';
 import { executeWorkerControlOperation, pauseAfterInterrupt } from '../../utils/workerControlRelay.mjs';
 import { prepareTimerObservation } from './codingTimerObservation.mjs';
+import { savedSessionMatchesLive } from './codingSessionMetadata.mjs';
 
 export class CodingSessionTimers {
     constructor(manager, { interruptPause = pauseAfterInterrupt, observe = prepareTimerObservation } = {}) {
@@ -12,7 +13,7 @@ export class CodingSessionTimers {
     key(session, nativeId = null) {
         const [robot, , agent, conversation = ''] = session.profile.id.split('.');
         const native = nativeId || (/^[rn]-/u.test(conversation) ? conversation.slice(2) : null);
-        return timerKey(session.profile.provider, session.cwdRelative, robot, agent, native || session.id);
+        return timerKey(session.profile.provider, session.cwdRelative, robot, agent, native || session.codingSessionId || session.id);
     }
     register(session, req, routePlan) {
         if (!session?.profile || session.profile.id.split('.').length < 3
@@ -96,21 +97,46 @@ export class CodingSessionTimers {
         record.nativeId = launched.nativeSessionId || null;
         record.baseline = Array.isArray(launched.historyBefore) ? launched.historyBefore : null;
         if (record.nativeId) this.bind(record, record.nativeId);
+        else if (session.profile.id.split('.')[3]?.startsWith('p-')) {
+            const index = await this.manager.homeProfiles.callCodingSession({ req: record.identity, routePlan: record.routePlan,
+                providerName: session.profile.provider, operation: 'index', body: { directory: session.cwdRelative } }).catch(() => null);
+            const saved = index?.sessions?.find(entry => savedSessionMatchesLive(entry, { profileId: session.profile.id }));
+            if (saved) {
+                this.manager.codingMetadata?.bind(session, saved.id);
+                session.codingSessionId = saved.id;
+                this.bindSettings(record, saved.id);
+            }
+        }
     }
     bind(record, nativeId, restore = true) {
         record.session.codingNativeSessionId = nativeId;
         this.manager.codingMetadata?.bind(record.session, nativeId);
         if (record.pairId) { record.nativeId = nativeId; return; }
-        const key = this.key(record.session, nativeId);
+        record.nativeId = nativeId;
+        this.bindSettings(record, nativeId, restore);
+    }
+    bindSettings(record, id, restore = true) {
+        const key = this.key(record.session, id);
         if (key === record.key) return;
         const saved = this.store.get(key);
-        record.key = key; record.nativeId = nativeId;
+        record.key = key;
         if (saved && restore) record.timer.configure(saved.settings);
         else this.store.put(key, { settings: timerSettings(this.settingsOf(record)) });
     }
     settingsOf(record) { const { enabled, intervalMinutes, prompt } = record.timer.snapshot(); return { enabled, intervalMinutes, prompt }; }
     async remember(record) {
-        if (record.pairId || record.nativeId || record.ambiguous || !record.baseline) return;
+        if (record.pairId || record.nativeId) return;
+        if (record.session.codingSessionId) {
+            const [robot, , codingAgent] = record.session.profile.id.split('.');
+            const call = (operation, body) => this.manager.homeProfiles.callCodingSession({ req: record.identity,
+                routePlan: record.routePlan, providerName: record.session.profile.provider, operation, body });
+            await call('sync-history', { robot, codingAgent, directory: record.session.cwdRelative });
+            const index = await call('index', { directory: record.session.cwdRelative });
+            const saved = index.sessions?.find(entry => savedSessionMatchesLive(entry, { profileId: record.session.profile.id }));
+            if (saved && saved.nativePending === false && !record.nativeId) this.bind(record, saved.id, false);
+            return;
+        }
+        if (record.ambiguous || !record.baseline) return;
         const expectedKey = record.key;
         const [robot, , codingAgent] = record.session.profile.id.split('.');
         const history = await this.manager.homeProfiles.callCodingSession({ req: record.identity, routePlan: record.routePlan,

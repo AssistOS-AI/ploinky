@@ -173,3 +173,37 @@ body[data-page="chat"] [hidden] { display: none !important; }
 body[data-page="chat"] .coding-chat-notice:empty { display: none; }
 
 body[data-runtime="native-coding"] .wa-message-time { display: none; }
+
+.coding-model-button {
+    display: flex; align-items: center; gap: 8px; flex: 0 1 auto; max-width: 200px;
+    min-width: 0; min-height: 40px; padding: 8px 12px; border: 0; border-radius: 22px;
+    background: transparent; color: var(--wa-text-secondary); font: inherit; cursor: pointer;
+}
+.coding-model-button > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.coding-model-button:hover:not(:disabled), .coding-model-button[aria-expanded="true"] { background: var(--wa-bg-hover); }
+.coding-model-button:disabled { cursor: default; color: var(--wa-text-muted); }
+.coding-model-button.is-login { color: var(--wa-accent); text-decoration: underline; text-underline-offset: 3px; }
+.coding-model-button:focus-visible { outline: 2px solid var(--wa-accent); outline-offset: 2px; }
+.coding-model-picker {
+    position: fixed; z-index: 1200; display: flex; flex-direction: column; overflow: hidden;
+    padding: 8px; border: 1px solid var(--wa-border); border-radius: 18px;
+    background: var(--wa-bg-panel); color: var(--wa-text-primary); box-shadow: 0 8px 28px #0003;
+}
+.coding-model-picker input {
+    flex-shrink: 0; width: 100%; min-width: 0; box-sizing: border-box; padding: 12px;
+    border: 1px solid var(--wa-border); border-radius: 10px; outline-color: var(--wa-accent);
+    background: var(--wa-bg-input); color: var(--wa-text-primary); font: inherit; font-size: 16px;
+}
+.coding-model-picker [role="listbox"] { overflow-y: auto; overscroll-behavior: contain; max-height: 300px; margin-top: 6px; min-height: 0; }
+.coding-model-picker [role="option"] { padding: 10px 12px; border-radius: 10px; cursor: pointer; overflow-wrap: anywhere; }
+.coding-model-picker [role="option"] small { display: block; color: var(--wa-text-muted); margin-top: 3px; }
+.coding-model-picker [role="option"][aria-selected="true"] { font-weight: 600; color: var(--wa-accent); }
+.coding-model-picker [role="option"]:hover, .coding-model-picker .is-active { background: var(--wa-bg-hover); }
+.coding-model-picker [aria-disabled="true"] { color: var(--wa-text-muted); cursor: default; }
+@media (max-width: 640px) {
+    body[data-runtime="native-coding"] .wa-composer-main { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px; }
+    body[data-runtime="native-coding"] .wa-composer-input-wrapper { grid-column: 1 / -1; }
+    body[data-runtime="native-coding"] .coding-model-button { grid-column: 1; grid-row: 2; justify-self: start; max-width: 100%; }
+    body[data-runtime="native-coding"] .wa-send-btn,
+    body[data-runtime="native-coding"] .wa-cancel-btn { grid-column: 2; grid-row: 2; }
+}

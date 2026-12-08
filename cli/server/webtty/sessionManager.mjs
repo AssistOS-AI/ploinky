@@ -570,6 +570,7 @@ export class WebttySessionManager {
     }
 
     closePolicyOf(session) {
+        if (session?.stopOnClose) return 'stop';
         if (session?.codingTimer) return 'keep';
         return session.closePolicy === 'stop' ? 'stop' : 'keep';
     }
@@ -586,6 +587,7 @@ export class WebttySessionManager {
             target: Object.fromEntries(['kind', 'label', 'detail', 'access', 'cwdDisplay']
                 .map(key => [key, session.target[key]])),
             closePolicy: this.closePolicyOf(session),
+            ...(session.stopOnClose ? { stopOnClose: true } : {}),
             pendingStopUntil: session.pendingStop?.deadline ?? null,
             profileLabel: this.profileLabel(session),
         };
@@ -893,6 +895,7 @@ export class WebttySessionManager {
         const session = await this.authorize(req, routePlan, id, 'control');
         if (!session) throw errorWithCode('WEBTTY_SESSION_NOT_FOUND');
         if (session.codingTimer) policy = 'keep';
+        if (session.stopOnClose) policy = 'stop';
         session.closePolicy = policy;
         if (policy === 'keep') {
             this.cancelPendingStop(session, 'policy_keep');
@@ -942,6 +945,7 @@ export class WebttySessionManager {
             return { pending: false, reason: 'superseded' };
         }
         // (2) The signalling document is gone.
+        if (session.stopOnClose) policy = 'stop';
         this.endViewByIntent(session, view, policy);
         // (3) Both the document's belief and the session policy must be stop.
         // Sequence numbers alone never supersede an explicit signal.
@@ -1659,6 +1663,7 @@ export class WebttySessionManager {
             if (!view.streams && !this.viewTerminal(view)) {
                 view.state = 'detached';
                 view.detachedAt = this.now();
+                if (session.stopOnClose && this.controls(session, view.principal)) this.armPendingStop(session, view.seq);
                 this.adoptSoleControllerSize(session);
             }
         }

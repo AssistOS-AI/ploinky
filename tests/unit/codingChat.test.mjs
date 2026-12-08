@@ -18,7 +18,7 @@ function fixture() {
     const api = async (operation, body) => { calls.push([operation, body]); return response; };
     const req = { user: { id: 'owner' } }, routePlan = {};
     const call = (action, extra = {}) => codingChat({ manager, req, routePlan, body: { id, action, ...extra }, dir: 'project', provider: 'provider', api });
-    return { calls, session, manager, req, call, reply: value => { response = value; } };
+    return { calls, session, manager, req, routePlan, call, reply: value => { response = value; } };
 }
 
 test('chat requests reject authority overrides, oversized text and terminal control injection', () => {
@@ -243,4 +243,57 @@ test('unavailable or malformed saved history does not prevent the live stream', 
         assert.equal(result.historyStatus, 'unavailable');
         assert.deepEqual(result.messages.map(row => row.text), ['Hello', 'Done']);
     }
+});
+
+test('model status uses the authorized session and rejects caller-supplied identities', async () => {
+    const f = fixture(); f.reply({ ok: true, current: null, modelState: 'authentication-required' });
+    assert.equal((await f.call('chat-model-state')).modelState, 'authentication-required');
+    assert.equal(f.calls[0][1], 'watch');
+    assert.deepEqual(f.calls.find(([operation]) => operation === 'models')[1].request, { action: 'status' });
+    for (const action of ['chat-login', 'chat-model-state']) {
+        const body = { action, id, dir: 'project' };
+        assert.equal(validateCodingSessionRequest(body), true);
+        assert.equal(validateCodingSessionRequest({ ...body, robot: 'foreign' }), false);
+        assert.equal(validateCodingSessionRequest({ ...body, codingAgent: 'foreign' }), false);
+    }
+});
+
+test('login opens an unobserved, temporary profile for the same robot and never starts a coding conversation', async () => {
+    const f = fixture(), loginId = 'l'.repeat(32), profile = { provider: 'provider', id: 'robot.default.codex' };
+    f.session.profile.id = f.session.profile.id.replace('.agent.', '.codex.');
+    f.reply({ ok: true, id: profile.id, root: '.data/robots/robot/terminal' });
+    f.routePlan.snapshot = { routing: { routes: { provider: { agent: 'provider', repo: 'repo', container: 'container' } } },
+        agents: { container: { type: 'agent', agentName: 'provider', repoName: 'repo' } },
+        manifests: { provider: { webtty: { homeProfiles: { version: 1,
+            resolve: '/base-agent-additional-server/provider/3001/profiles/resolve' } } } } };
+    const login = { views: new Map([['view', { seq: 1 }]]), codingTimer: {} };
+    let timerRemoved = false;
+    f.manager.codingTimers.ended = target => { assert.equal(target, login); timerRemoved = true; };
+    Object.assign(f.manager, {
+        sessions: new Map([[loginId, login]]),
+        discoverTargets: async input => {
+            assert.equal(input.directory, '.data/robots/robot/terminal'); assert.deepEqual(input.profile, profile);
+            return { id: 'discovery', directory: input.directory, profile, targets: [
+                { kind: 'agent', detail: 'repo/other-agent', access: 'rw', launch: 'other-launch' },
+                { kind: 'agent', detail: 'repo/provider', access: 'rw', launch: 'launch' },
+            ] };
+        },
+        create: async input => { assert.equal(input.launch, 'launch'); assert.equal(input.closePolicy, 'stop'); return { id: loginId, view: { id: 'view' } }; },
+        armPendingStop: (session, seq) => { assert.equal(session, login); assert.equal(seq, 1); },
+        createAttachToken: async ({ id }) => { assert.equal(id, loginId); return { attach: 't'.repeat(32) }; },
+        cancelTargetDiscovery: async () => {},
+    });
+    assert.equal((await f.call('chat-login')).terminalId, loginId);
+    assert.equal(login.stopOnClose, true);
+    assert.equal(timerRemoved, true);
+    assert.equal(login.codingTimer, undefined);
+    assert.equal(f.calls[0][1], 'input');
+    assert.deepEqual(f.calls.find(([op]) => op === 'login')[1], { robot: 'robot', codingAgent: 'codex', directory: 'project' });
+    assert.equal(f.calls.some(([op]) => ['launch', 'input', 'timer'].includes(op)), false);
+    f.reply({ ok: true, id: 'other.default.agent', root: '.data/robots/other/terminal' });
+    await assert.rejects(f.call('chat-login'), { code: 'CODING_SESSIONS_LOGIN', message: /prepare/ });
+    f.reply({ ok: true, id: profile.id, root: '.data/robots/robot/terminal' });
+    f.manager.discoverTargets = async () => { throw Object.assign(new Error('private provider error'), { code: 'WEBTTY_PROFILE_UNAVAILABLE' }); };
+    await assert.rejects(f.call('chat-login'), { code: 'CODING_SESSIONS_LOGIN', message: 'Could not open the sign-in terminal. Try Sign in required again.' });
+    assert.equal((await f.manager.authorize()).id, id, 'login failure does not invalidate the coding session');
 });

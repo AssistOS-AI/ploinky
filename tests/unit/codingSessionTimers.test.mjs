@@ -264,3 +264,47 @@ test('terminal YES is ignored; native answers reclaim normal and supervised sess
     assert.equal(normal.codingTimer.snapshot().state, 'closed');
     assert.equal(worker.codingTimer.snapshot().state, 'closed');
 });
+
+test('empty launch timer settings survive Kill and reopening before a native ID exists', async t => {
+    const f = fixture(t);
+    const pending = 'pending-first-launch';
+    const open = async id => {
+        const row = { id, profile: { provider: 'provider', id: `robot.default.omp.p-${id}` }, cwdRelative: 'project' };
+        f.manager.sessions.set(id, row);
+        f.timers.register(row, f.req, f.routePlan);
+        f.manager.homeProfiles.callCodingSession = async ({ operation }) => operation === 'index'
+            ? { sessions: [{ id: pending, robotId: 'robot', codingAgent: 'omp', launchIds: [id] }] } : { sessions: [] };
+        await f.timers.launched(row, { nativeSessionId: null, historyBefore: [] });
+        return row;
+    };
+    const first = await open('first');
+    await f.timers.configure(first, { ...DEFAULT_TIMER_SETTINGS, enabled: false, intervalMinutes: 45 });
+    await f.manager.closeSession(first, 'requested');
+    const second = await open('second');
+    assert.equal(second.codingSessionId, pending);
+    assert.equal(f.timers.records.get(second.id).nativeId, null, 'a persisted launch is not a native conversation');
+    assert.equal(f.timers.snapshot(second).enabled, false);
+    assert.equal(f.timers.snapshot(second).intervalMinutes, 45);
+    f.timers.bind(f.timers.records.get(second.id), 'omp-native', false);
+    assert.equal(f.timers.snapshot(second).intervalMinutes, 45);
+});
+
+test('native binding uses the saved launch association even with concurrent sessions of the same agent', async t => {
+    const f = fixture(t);
+    const rows = ['one', 'two'].map(id => {
+        const row = { id, profile: { provider: 'provider', id: `robot.default.omp.p-${id}` }, cwdRelative: 'project' };
+        f.manager.sessions.set(id, row); f.timers.register(row, f.req, f.routePlan);
+        row.codingSessionId = `pending-${id}`;
+        return row;
+    });
+    f.manager.homeProfiles.callCodingSession = async ({ operation }) => operation === 'index' ? { sessions: [
+        { id: 'native-two', robotId: 'robot', codingAgent: 'omp', launchIds: ['two'], nativePending: false },
+        { id: 'native-one', robotId: 'robot', codingAgent: 'omp', launchIds: ['one'], nativePending: false },
+    ] } : { ok: true };
+    for (const row of rows) {
+        const record = f.timers.records.get(row.id);
+        assert.equal(record.ambiguous, true);
+        await f.timers.remember(record);
+        assert.equal(record.nativeId, `native-${row.id}`);
+    }
+});

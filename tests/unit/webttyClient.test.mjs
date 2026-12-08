@@ -1228,3 +1228,12 @@ test('copy shortcuts preserve Ctrl+C and OSC 52 never answers clipboard reads', 
     assert.equal(osc(`c;${Buffer.from('copied ✓').toString('base64')}`), true);
     assert.deepEqual(harness.clipboardWrites, ['selected text', 'copied ✓']);
 });
+
+test('temporary login terminals send a stop intent on close; ordinary terminal policy stays unchanged', async () => {
+    const harness = createHarness({ hash: `#attach=${'b'.repeat(32)}`,
+        sessionOverride: { id: SESSION_ID, closePolicy: 'stop', stopOnClose: true } });
+    await flushTasks();
+    harness.windowListeners.get('pagehide')();
+    await flushTasks();
+    assert.equal(JSON.parse(closeIntents(harness)[0].options.body).policy, 'stop');
+});

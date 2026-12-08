@@ -49,3 +49,17 @@ test('metadata refuses symlinked state and leaves unrelated files intact', t => 
     assert.throws(() => store.put('key', {}));
     assert.equal(fs.readFileSync(path.join(outside, 'data'), 'utf8'), 'untouched');
 });
+
+test('last user survives an empty launch and moves to native history after the first prompt', t => {
+    const { store } = fixture(t);
+    const session = { id: 'terminal', cwdRelative: 'project', profile: { provider: 'provider', id: 'robot.default.omp.p-launch' } };
+    store.used(session, { user: { name: 'Ana' } });
+    store.bind(session, 'pending-launch');
+    session.codingSessionId = 'pending-launch';
+    assert.equal(store.read()[store.sessionKey(session)].lastUsedBy, 'Ana');
+    store.bind(session, 'native');
+    session.codingNativeSessionId = 'native';
+    store.used(session, { user: { name: 'Maria' } });
+    assert.equal(store.read()[store.sessionKey(session, 'native')].lastUsedBy, 'Maria');
+    assert.equal(store.read()[store.sessionKey(session)], undefined);
+});

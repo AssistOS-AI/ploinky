@@ -5,6 +5,8 @@ import { createHeaderMenu, createResponsiveHeaderActions } from './headerMenu.js
 import { initMessageToolbar } from './messageToolbar.js';
 import { createComposerAutocomplete } from './composerAutocomplete.js';
 import { createCodingModelsProvider } from './autocompleteProviders/codingModels.js';
+import { createCodingModelPicker } from './codingModelPicker.js';
+import { createCodingModelStatus } from './codingModelStatus.js';
 import { codingChatLink, codingChatOpenRequest, codingChatUrl, codingChatLinkFromUrl } from './codingChatLink.js';
 
 const el = id => document.getElementById(id);
@@ -22,6 +24,9 @@ let capabilities = null;
 let polling = false;
 let pollTimer;
 let busy = false;
+let canControl = false;
+let modelChanging = false;
+let loginOpening = false;
 const shown = new Map();
 let defaultNotice = 'Connecting to the coding session…';
 
@@ -82,19 +87,32 @@ async function request(url, body, retryProof = true, timeout = 20000) {
     }
     if (!response.ok || result.ok === false) {
         const error = new Error(result.message || (response.status === 401 ? 'Sign in again, then reopen this coding session.'
-            : response.status === 403 ? 'You no longer have permission to use this session.' : 'The session is unavailable. Reopen it from Coding sessions.'));
+            : response.status === 403 ? 'You no longer have permission to use this session.'
+                : body?.action === 'chat-login' ? 'Could not open the sign-in terminal. Try Sign in required again.'
+                    : 'The session is unavailable. Reopen it from Coding sessions.'));
         error.status = response.status;
         throw error;
     }
     return result;
 }
 const api = (action, values = {}) => request('/webtty/coding-sessions', { action, dir, id: sessionId, ...values });
-const showModel = model => {
-    el('runtimeModel').textContent = model || '';
-    el('runtimeModel').hidden = !model;
-};
-const modelProvider = createCodingModelsProvider({ api, onCurrent: showModel });
+const modelStatus = createCodingModelStatus({ api, onState: state => {
+    el('runtimeModel').textContent = state.current || '';
+    el('runtimeModel').hidden = !state.current;
+    modelPicker.setState(state);
+} });
+const modelProvider = createCodingModelsProvider({ api });
 const autocomplete = createComposerAutocomplete({ cmdInput: el('cmd') }, { providers: [modelProvider], positionStrategy: 'viewport' });
+const modelPicker = createCodingModelPicker({
+    composer: document.querySelector('.wa-composer-main'), input: el('cmd'), provider: modelProvider,
+    onSelect: changeModel, onLogin: openLogin, onOpen: () => {
+        autocomplete.hide();
+        void modelStatus.refresh(true);
+        if (capabilities?.commands?.find(command => command.name === 'model')?.persistence === 'agent-default') {
+            notice.textContent = 'Choosing a model also updates this agent’s default for future sessions of this robot.';
+        }
+    },
+});
 el('cmd').addEventListener('keydown', event => autocomplete.handleKeydown(event), true);
 el('cmd').addEventListener('input', () => {
     autocomplete.onInputChange();
@@ -144,7 +162,10 @@ async function poll() {
             else messages.addServerMsg(message.text, options);
         }
         busy = state.busy;
-        composer.setReadyState(state.canControl !== false);
+        canControl = state.canControl !== false;
+        composer.setReadyState(canControl && !modelChanging);
+        modelPicker.setEnabled(canControl && !busy && !loginOpening);
+        if (!modelChanging && !document.hidden) void modelStatus.refresh();
         composer.setProcessingState(state.busy && state.canControl !== false);
         if (state.canControl === false) notice.textContent = 'Read-only session. Only its owner can send messages.';
         if (state.busy) messages.showTypingIndicator(); else messages.hideTypingIndicator();
@@ -152,6 +173,8 @@ async function poll() {
         terminalButton.disabled = false;
         el('connBanner').classList.remove('show');
     } catch (error) {
+        canControl = false;
+        modelPicker.setEnabled(false);
         composer.setReadyState(false);
         status('Disconnected', true);
         el('bannerText').textContent = error.message;
@@ -165,6 +188,9 @@ async function poll() {
 
 function showTermination({ reason, closure }) {
     busy = false;
+    canControl = false;
+    modelPicker.setEnabled(false);
+    modelStatus.invalidate();
     composer.setProcessingState(false);
     composer.setReadyState(false);
     messages.hideTypingIndicator();
@@ -201,24 +227,38 @@ function commandHelp(text) {
         : command ? `${command.name === 'login' ? 'Provider login' : 'Model selection'} uses the native interface.${command.nativeCommand ? ` Open the terminal and run ${command.nativeCommand}.` : capabilities?.terminalMode === 'simplified' ? ' Run the original agent CLI to configure it, then reopen the session.' : ' Open the terminal to configure it.'}`
             : 'Native slash commands run in the terminal. Use Open terminal; /model lists available models and /login shows setup guidance.';
 }
+async function changeModel(model) {
+    if (!canControl || busy || modelChanging) return false;
+    modelChanging = true;
+    composer.setReadyState(false);
+    // Discard catalog reads started before this mutation, including their current-model value.
+    modelProvider.refresh();
+    modelStatus.invalidate();
+    try {
+        const result = await api('chat-model-set', { model });
+        modelStatus.setModel(result.model);
+        notice.textContent = result.pending ? `Model ${result.model} will be used for the next message.` : `Model changed to ${result.model}.`;
+        if (result.persistence === 'agent-default') notice.textContent += ' The agent also saved this as its default for this robot.';
+        modelProvider.refresh(); autocomplete.hide();
+        return true;
+    } catch (error) { notice.textContent = error.message; return false; }
+    finally {
+        modelChanging = false;
+        composer.setReadyState(canControl);
+    }
+}
 composer.setSendHandler(async text => {
     if (!text.trim()) return false;
     const modelCommand = /^\/model(?:\s+(\S+))?\s*$/u.exec(text.trim());
     if (modelCommand) {
         if (!modelCommand[1]) { autocomplete.onInputChange(); return false; }
-        try {
-            const result = await api('chat-model-set', { model: modelCommand[1] });
-            showModel(result.model);
-            notice.textContent = result.pending ? `Model ${result.model} will be used for the next message.` : `Model changed to ${result.model}.`;
-            if (result.persistence === 'agent-default') notice.textContent += ' The agent also saved this as its default for this robot.';
-            modelProvider.refresh(); autocomplete.hide();
-            return true;
-        } catch (error) { notice.textContent = error.message; return false; }
+        return changeModel(modelCommand[1]);
     }
     if (text.trimStart().startsWith('/')) { commandHelp(text); return true; }
     if (new TextEncoder().encode(text).length > 12000) { notice.textContent = 'The message is too long (maximum 12 KB).'; return false; }
     try {
         await api('chat-send', { text });
+        modelPicker.setEnabled(false);
         notice.textContent = 'Message sent to the terminal. If it does not appear here, open the terminal to complete setup or respond to a prompt.';
         composer.setProcessingState(true);
         void poll();
@@ -232,6 +272,29 @@ composer.setCancelHandler(async () => {
     try { await api('chat-interrupt'); notice.textContent = 'Stop requested. Open the terminal if the agent needs attention.'; }
     catch (error) { notice.textContent = error.message; }
 });
+async function openLogin() {
+    if (!canControl || loginOpening || terminalEnded) return;
+    const popup = window.open('about:blank', '_blank');
+    if (!popup) { notice.textContent = 'Allow popups to open the login terminal.'; return; }
+    popup.opener = null;
+    popup.document.title = 'Signing in';
+    popup.document.body.textContent = 'Opening the coding agent for sign-in…';
+    loginOpening = true;
+    modelPicker.setEnabled(false);
+    try {
+        const result = await request('/webtty/coding-sessions', { action: 'chat-login', dir, id: sessionId }, true, 150000);
+        if (popup.closed) {
+            if (/^[A-Za-z0-9_-]{32}$/u.test(result.terminalId || '')) {
+                await fetch(`/webtty/live-sessions/${result.terminalId}`, { method: 'DELETE', credentials: 'same-origin' });
+            }
+            return;
+        }
+        if (!/^[A-Za-z0-9_-]{32}$/u.test(result.attach || '')) throw new Error('Invalid login terminal handoff.');
+        popup.location.replace(`/webtty/#attach=${encodeURIComponent(result.attach)}`);
+        notice.textContent = 'Sign in in the terminal, then close that tab. The login terminal will stop; this conversation stays open.';
+    } catch (error) { popup.close(); notice.textContent = error.message; }
+    finally { loginOpening = false; modelPicker.setEnabled(canControl && !busy && !terminalEnded); }
+}
 terminalButton.addEventListener('click', async () => {
     const popup = window.open('about:blank', '_blank');
     if (!popup) { notice.textContent = 'Allow popups to open the terminal.'; return; }
@@ -242,9 +305,12 @@ terminalButton.addEventListener('click', async () => {
         popup.location.replace(`/webtty/#attach=${encodeURIComponent(handoff.attach)}`);
     } catch (error) { popup.close(); notice.textContent = error.message; }
 });
-window.addEventListener('pagehide', () => { stopped = true; clearTimeout(pollTimer); });
+window.addEventListener('pagehide', () => { stopped = true; modelStatus.invalidate(); clearTimeout(pollTimer); });
 window.addEventListener('pageshow', event => { if (event.persisted && !terminalEnded) { stopped = false; void poll(); } });
-document.addEventListener('visibilitychange', () => { if (!document.hidden) void poll(); });
+document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) { if (!terminalEnded && sessionId && !modelChanging) void modelStatus.refresh(true); void poll(); }
+});
+window.addEventListener('focus', () => { if (!terminalEnded && canControl && !modelChanging) void modelStatus.refresh(true); });
 
 async function start() {
     status('Connecting');

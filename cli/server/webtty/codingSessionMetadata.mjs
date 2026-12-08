@@ -5,6 +5,13 @@ import { timerKey } from './codingTimerStore.mjs';
 
 export const conversationKey = (provider, dir, entry) => timerKey(provider, dir, entry.robotId, entry.codingAgent, entry.id);
 export const pairMetadataKey = (provider, dir, id) => timerKey('pair', provider, dir, id);
+export const savedSessionHasId = (entry, id) => entry.id === id || entry.aliases?.includes(id);
+export function savedSessionMatchesLive(entry, row) {
+    const [robot, , agent, suffix = ''] = (row.profileId || '').split('.');
+    return robot === entry.robotId && agent === entry.codingAgent
+        && (savedSessionHasId(entry, row.nativeSessionId) || /^[rn]-/u.test(suffix) && savedSessionHasId(entry, suffix.slice(2))
+            || suffix.startsWith('p-') && entry.launchIds?.includes(suffix.slice(2)));
+}
 const cleanName = value => typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f]/gu, ' ').trim().slice(0, 128) : '';
 
 // Archive snapshots survive catalog loss and Router restarts. Reads never create state.
@@ -41,7 +48,7 @@ export class CodingSessionMetadata {
     sessionKey(session, nativeId = null) {
         const [robotId, , codingAgent, suffix = ''] = session.profile.id.split('.');
         return conversationKey(session.profile.provider, session.cwdRelative, {
-            robotId, codingAgent, id: nativeId || (/^[rn]-/u.test(suffix) ? suffix.slice(2) : session.id),
+            robotId, codingAgent, id: nativeId || session.codingSessionId || (/^[rn]-/u.test(suffix) ? suffix.slice(2) : session.id),
         });
     }
     used(session, req, nativeId = null, force = true) {
@@ -50,7 +57,7 @@ export class CodingSessionMetadata {
         if (!force && session.lastUsedBy === name) return;
         session.lastUsedBy = name;
         session.lastUsedAt = Date.now();
-        this.put(this.sessionKey(session, nativeId), { lastUsedBy: name, lastUsedAt: session.lastUsedAt });
+        this.put(this.sessionKey(session, nativeId || session.codingNativeSessionId), { lastUsedBy: name, lastUsedAt: session.lastUsedAt });
     }
     bind(session, nativeId) {
         const from = this.sessionKey(session), to = this.sessionKey(session, nativeId);

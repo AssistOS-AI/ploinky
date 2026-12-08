@@ -542,3 +542,45 @@ test('archiving resolves a newly saved native ID before stopping its matching pr
     assert.equal(archived.id, 'new-native');
     assert.equal(archived.resumable, true);
 });
+
+test('an empty saved launch is deduplicated while running, survives Kill, and can be reopened or archived', async t => {
+    const f = fixture(t);
+    const observation = '00000000-0000-0000-0000-000000000001';
+    const entry = { id: `pending-${observation}`, robotId: 'default', codingAgent: 'omp', title: 'Untitled conversation',
+        createdAt: 123, updatedAt: 123, nativePending: true, launchIds: [observation] };
+    const api = f.manager.homeProfiles.callCodingSession;
+    f.manager.homeProfiles.callCodingSession = async request => request.operation === 'index'
+        ? { ok: true, sessions: [entry] } : api(request);
+    const id = 'a'.repeat(32);
+    f.sessions.set(id, { id, status: 'running', cwd: 'project', profileProvider: 'provider',
+        profileId: `default.default.omp.p-${observation}`, nativeSessionId: null });
+    assert.equal((await f.call('overview')).sessions.length, 0, 'running row appears once');
+    assert.equal((await f.call('launch', { robot: 'default', codingAgent: 'omp', resume: entry.id })).terminalId, id);
+    assert.equal(f.calls.some(([op]) => op === 'launch'), false, 'opening the saved ID reuses the process');
+    await f.call('kill', { id });
+    assert.deepEqual((await f.call('overview')).sessions.map(row => row.id), [entry.id]);
+    await f.call('archive', { id: entry.id, robot: 'default', codingAgent: 'omp' });
+    const [archived] = (await f.call('archived')).sessions;
+    assert.equal(archived.resumable, true);
+    assert.equal((await f.call('overview')).sessions.length, 0);
+    await f.call('restore', { id: archived.archiveId });
+    await f.call('launch', { robot: 'default', codingAgent: 'omp', resume: entry.id });
+    assert.equal(f.calls.find(([op]) => op === 'launch')[1].resume, entry.id);
+});
+
+test('archiving a running empty launch keeps a restorable record and stops its process', async t => {
+    const f = fixture(t);
+    const id = 'a'.repeat(32), observation = '00000000-0000-0000-0000-000000000002';
+    const entry = { id: `pending-${observation}`, robotId: 'default', codingAgent: 'omp', nativePending: true,
+        launchIds: [observation], title: 'Untitled conversation' };
+    const api = f.manager.homeProfiles.callCodingSession;
+    f.manager.homeProfiles.callCodingSession = async request => request.operation === 'index'
+        ? { ok: true, sessions: [entry] } : api(request);
+    f.sessions.set(id, { id, cwd: 'project', profileProvider: 'provider', profileId: `default.default.omp.p-${observation}` });
+    await f.call('archive', { id });
+    assert.equal(f.sessions.size, 0);
+    assert.equal((await f.call('overview')).sessions.length, 0);
+    const [archived] = (await f.call('archived')).sessions;
+    assert.equal(archived.id, entry.id);
+    assert.equal(archived.resumable, true);
+});

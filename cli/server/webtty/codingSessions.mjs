@@ -1,6 +1,6 @@
 import { codingChat } from './codingChat.mjs';
 import fs from 'node:fs';
-import { CodingSessionMetadata, conversationKey, pairMetadataKey } from './codingSessionMetadata.mjs';
+import { CodingSessionMetadata, conversationKey, pairMetadataKey, savedSessionHasId, savedSessionMatchesLive } from './codingSessionMetadata.mjs';
 import { archiveConversation } from './codingSessionArchive.mjs';
 import { DEFAULT_TIMER_SETTINGS, timerSettings } from '../../utils/codingSessionTimer.mjs';
 import { timerKey } from './codingTimerStore.mjs';
@@ -18,6 +18,7 @@ const timerSummary = value => ({ enabled: value?.enabled ?? DEFAULT_TIMER_SETTIN
 const plan = value => value && Object.keys(value).sort().join(',') === 'codingAgent,robotId'
     && identifier(value.robotId) && identifier(value.codingAgent);
 const shapes = {
+    'chat-model-state': ['id'], 'chat-login': ['id'],
     'chat-models': ['id', 'query', 'offset'], 'chat-model-set': ['id', 'model'],
     'chat-state': ['id'], 'chat-send': ['id', 'text'], 'chat-interrupt': ['id'],
     'get-timer': ['id'], 'set-timer': ['id', 'timer'], 'register-timer': ['id', 'launch'],
@@ -81,7 +82,7 @@ export async function codingSessionReadiness(manager, req, routePlan) {
 // Both browser and CLI use the same pair store and launch/resume implementation. This endpoint
 // is admitted by the administrator-only WebTTY handler, including browser mutation proof.
 export function browserCodingSessions(manager, req, routePlan, body) {
-    if (['chat-state', 'chat-models', 'overview', 'archived', 'robots', 'agents', 'sessions'].includes(body?.action)) return execute(manager, req, routePlan, body);
+    if (['chat-state', 'chat-models', 'chat-model-state', 'overview', 'archived', 'robots', 'agents', 'sessions'].includes(body?.action)) return execute(manager, req, routePlan, body);
     const pending = (manager.codingSessionQueue || Promise.resolve()).then(() => execute(manager, req, routePlan, body));
     manager.codingSessionQueue = pending.catch(() => {});
     return pending;
@@ -105,7 +106,11 @@ async function execute(manager, req, routePlan, body) {
     const metadata = manager.codingMetadata || new CodingSessionMetadata(manager.workspaceRoot);
     const keyOf = entry => conversationKey(candidates[0][0], dir, entry);
     const meta = metadata.read();
-    const withUser = entry => ({ ...entry, lastUsedBy: meta[keyOf(entry)]?.lastUsedBy || '' });
+    const metadataFor = entry => {
+        const records = [entry.id, ...(entry.aliases || [])].map(id => meta[keyOf({ ...entry, id })]).filter(Boolean);
+        return records.find(record => record.archivedAt) || records[0];
+    };
+    const withUser = entry => ({ ...entry, lastUsedBy: metadataFor(entry)?.lastUsedBy || '' });
     if (body.action === 'archived') return { ok: true, sessions: Object.entries(meta)
         .filter(([, entry]) => entry.archivedAt && entry.provider === candidates[0][0] && entry.directory === dir && !entry.parentPairId)
         .map(([archiveId, entry]) => ({ ...entry.snapshot, kind: entry.kind, archiveId, archivedAt: entry.archivedAt,
@@ -187,9 +192,8 @@ async function execute(manager, req, routePlan, body) {
         const [index, { robots = [] }] = await Promise.all([api('index', { directory: dir }), api('robots', {})]);
         const robotNames = new Map(robots.map(robot => [robot.id, robot.name]));
         const running = (await live()).filter(row => row.cwd === dir && row.profileProvider === candidates[0][0]);
-        const sessions = (index.sessions || []).filter(entry => !meta[keyOf(entry)]?.archivedAt && !running.some(row =>
-            row.profileId?.startsWith(`${entry.robotId}.default.${entry.codingAgent}.`)
-            && (row.nativeSessionId === entry.id || ['r', 'n'].some(prefix => row.profileId.endsWith(`.${prefix}-${entry.id}`)))));
+        const sessions = (index.sessions || []).filter(entry => !metadataFor(entry)?.archivedAt
+            && !running.some(row => savedSessionMatchesLive(entry, row)));
         const savedIdentitys = manager.codingTimers.store.read();
         const timerClosures = Object.values(savedIdentitys).filter(entry => entry.directory === dir
             && entry.provider === candidates[0][0] && ['closed', 'cleanup_failed'].includes(entry.state) && entry.reason)
@@ -198,8 +202,7 @@ async function execute(manager, req, routePlan, body) {
             timer: timerSummary(savedIdentitys[timerKey(candidates[0][0], dir, entry.robotId, entry.codingAgent, entry.id)]?.settings) })), refreshing: index.refreshing === true, errors: index.errors || [],
             running: running.filter(row => row.profileId?.split('.').length >= 3).map(row => {
                 const [robotId, , codingAgent] = row.profileId.split('.');
-                const conversation = index.sessions?.find(entry => entry.robotId === robotId && entry.codingAgent === codingAgent
-                    && (row.nativeSessionId === entry.id || ['r', 'n'].some(prefix => row.profileId.endsWith(`.${prefix}-${entry.id}`))));
+                const conversation = index.sessions?.find(entry => savedSessionMatchesLive(entry, row));
                 const title = conversation?.title !== conversation?.id ? conversation?.title || '' : '';
                 const createdAt = conversation?.createdAt || row.startedAt || row.createdAt;
                 const session = manager.sessions.get(row.id);
@@ -234,10 +237,12 @@ async function execute(manager, req, routePlan, body) {
     }
     if (body.action === 'launch') {
         if (body.resume) {
-            if (meta[keyOf({ id: body.resume, robotId: body.robot, codingAgent: body.codingAgent })]?.archivedAt) throw fail('Restore this archived session before opening it.');
+            const index = await api('index', { directory: dir });
+            const entry = index.sessions?.find(row => row.robotId === body.robot && row.codingAgent === body.codingAgent
+                && savedSessionHasId(row, body.resume)) || { id: body.resume, robotId: body.robot, codingAgent: body.codingAgent };
+            if (metadataFor(entry)?.archivedAt) throw fail('Restore this archived session before opening it.');
             const existing = (await live()).filter(row => row.cwd === dir && row.profileProvider === candidates[0][0]
-                && row.profileId?.startsWith(`${body.robot}.default.${body.codingAgent}.`)
-                && (row.nativeSessionId === body.resume || ['r', 'n'].some(prefix => row.profileId.endsWith(`.${prefix}-${body.resume}`))));
+                && savedSessionMatchesLive(entry, row));
             if (existing.length === 1) return handoff(existing[0].id);
             if (existing.length > 1) throw fail('Several terminals use this conversation. Choose a running terminal.');
         }

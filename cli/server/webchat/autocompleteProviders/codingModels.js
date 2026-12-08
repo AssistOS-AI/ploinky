@@ -35,8 +35,9 @@ export function createCodingModelsProvider({ api, onCurrent = () => {} }) {
         },
         async requestMore(value) {
             const query = queryFor(value), target = state;
-            if (target?.query !== query || target.next === null || target.loading || target.error) return;
-            return load(target, target.next);
+            if (target?.query !== query || target.next === null || target.loading || target.error) return false;
+            await load(target, target.next);
+            return true;
         },
         getSuggestions(value) {
             const query = queryFor(value);
@@ -46,7 +47,7 @@ export function createCodingModelsProvider({ api, onCurrent = () => {} }) {
             }));
             const target = state?.query === query ? state : null;
             const rows = (target?.rows || []).map(model => ({ label: model.label || model.id,
-                description: model.id, insertText: `/model ${model.id} `, keepMenuOpen: false }));
+                description: model.id, modelId: model.id, insertText: `/model ${model.id} `, keepMenuOpen: false }));
             if (target?.error) rows.push({ label: target.error, disabled: true });
             else if (!target?.loaded || target.loading) rows.push({ label: 'Loading models…', disabled: true, loading: true });
             else if (!rows.length) rows.push({ label: 'No matching models', disabled: true });

@@ -1,5 +1,6 @@
 import { browserPrincipal } from './authLease.mjs';
 import { resolveCodingChatLink } from './codingChatLink.mjs';
+import { openCodingLogin } from './codingChatLogin.mjs';
 
 const fail = message => Object.assign(new Error(message), { code: 'CODING_SESSIONS_CHAT' });
 const validId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/u.test(value);
@@ -64,21 +65,22 @@ export async function codingChat({ manager, req, routePlan, body, dir, provider,
 
 async function activeCodingChat({ manager, req, routePlan, body, dir, provider, api }) {
     const authorize = async () => {
-        const session = await manager.authorize(req, routePlan, body.id, ['chat-state', 'chat-models'].includes(body.action) ? 'watch' : 'input');
+        const session = await manager.authorize(req, routePlan, body.id, ['chat-state', 'chat-models', 'chat-model-state'].includes(body.action) ? 'watch' : 'input');
         if (!session || session.cwdRelative !== dir || session.profile?.provider !== provider) throw fail('This coding session is unavailable. Reopen it from Coding sessions.');
         return session;
     };
     const session = await authorize();
     const profile = session.profile.id.match(/^([A-Za-z0-9_-]+)\.default\.([A-Za-z0-9_-]+)\.p-([a-f0-9-]{36})$/u);
     if (!profile) throw fail('This terminal has no chat observation channel. Reopen the saved session to use WebChat.');
+    if (body.action === 'chat-login') return openCodingLogin({ manager, req, routePlan, profile, dir, provider, api, authorize });
     const state = session.codingChat ||= { cursor: 0, pending: null, messages: [], awaitingObservation: false };
-    if (['chat-models', 'chat-model-set'].includes(body.action)) {
+    if (['chat-models', 'chat-model-set', 'chat-model-state'].includes(body.action)) {
         if (body.action === 'chat-model-set' && (state.pending || state.awaitingObservation)) {
             throw fail('Wait for the current turn to finish before changing model.');
         }
         await authorize();
         const result = await api('models', { robot: profile[1], codingAgent: profile[2], directory: dir,
-            observationId: profile[3], request: body.action === 'chat-models'
+            observationId: profile[3], request: body.action === 'chat-model-state' ? { action: 'status' } : body.action === 'chat-models'
                 ? { action: 'list', query: body.query, offset: body.offset } : { action: 'set', model: body.model } });
         await authorize();
         if (result.ok !== true) throw fail(result.message || 'The agent could not complete the model request.');
