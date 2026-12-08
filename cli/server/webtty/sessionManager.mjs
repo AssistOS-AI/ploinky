@@ -614,7 +614,7 @@ export class WebttySessionManager {
             profileProvider: displayText(session.profile?.provider, 128) || null,
             profileId: displayText(session.profile?.id, 128) || null,
             ...(session.codingTimer ? { timer: this.codingTimers.snapshot(session),
-                nativeSessionId: this.codingTimers.records.get(session.id)?.nativeId || null } : {}),
+                nativeSessionId: this.codingTimers.records.get(session.id)?.nativeId || session.codingNativeSessionId || null } : {}),
             cwd: session.cwdRelative || '',
             capabilities: { watch: true, input: isOwner, stop: true, message: false },
             attach: { mode: 'webtty' },

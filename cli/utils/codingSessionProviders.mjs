@@ -14,6 +14,7 @@ import { AGENT_PORT_ROUTE, parseAgentPortSelector } from '../server/agentPortCon
 //   }
 //
 // Every route is a POST with an exact JSON body below that base:
+//   readiness {}                                    -> {ok: true, ready: boolean, phase: 'preparing'|'failed'|'ready'}
 //   robots   {}                                       -> {robots: [{id, name, default}]}
 //   agents   {robot}                                  -> {robot: {id, name}, active, codingAgents: [name]}
 //   history  {robot, codingAgent, directory}          -> {sessions: [{id, title, createdAt, updatedAt}]}

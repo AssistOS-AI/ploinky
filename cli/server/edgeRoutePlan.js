@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import net from 'node:net';
 import { domainToASCII } from 'node:url';
 
+import { isCodingChatPage } from './webtty/codingChatRoute.mjs';
 import { captureEdgeRoutingLease, captureEdgeRoutingObservationLease, edgeHostServiceRoutes } from '../sandbox/edgeGeneration.js';
 import { observeEdgeActivation } from './edgeActivationClock.js';
 import { selectedRouterHostPort } from '../sandbox/routerPort.js';
@@ -1025,7 +1026,11 @@ export function planForCapturedLease({ req, parsedUrl, listener, transport, leas
     }
 
     if (hostSelection.kind === 'agent-root') {
-        const surface = surfaceForPath(
+        const codingChat = isCodingChatPage(url);
+        if (codingChat && !snapshot.compiled.surfaces?.[host]?.includes('webtty')) {
+            return deny(404, 'ROUTE_SURFACE_DENIED', { lease, hostSelection });
+        }
+        const surface = codingChat ? { name: 'webtty', routerOwned: true } : surfaceForPath(
             pathname,
             snapshot.compiled.surfaces?.[host] || [],
             edgeHostServiceRoutes(snapshot, host).agentMcpRoutes,
@@ -1131,7 +1136,7 @@ export function planForCapturedLease({ req, parsedUrl, listener, transport, leas
         });
     }
 
-    if (hostSelection.kind === 'control' && isRouteMount(pathname, '/webtty')) {
+    if (hostSelection.kind === 'control' && (isRouteMount(pathname, '/webtty') || isCodingChatPage(url))) {
         return routerSurfacePlan({
             hostSelection,
             host,

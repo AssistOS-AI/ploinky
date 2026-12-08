@@ -1483,7 +1483,8 @@ test('WebTTY is a selected, reserved Router surface and never falls through to a
     assert.equal(wrongListener.status, 404);
     assert.equal(wrongListener.code, 'ROUTE_SURFACE_DENIED');
 
-    for (const pathname of ['/webtty', '/webtty/', '/webtty/assets/xterm.js', '/webtty/sessions/id/stream']) {
+    for (const pathname of ['/webtty', '/webtty/', '/webtty/assets/xterm.js', '/webtty/sessions/id/stream',
+        '/webchat?mode=coding&dir=project&sessionId=native&codingAgent=agent&robot=robot']) {
         const plan = resolveEdgeRoutePlan({
             req: { method: 'GET', url: pathname, headers: { host: 'explorer.example.test' } },
             listener: 'public',

@@ -366,7 +366,7 @@ export class WebttyHomeProfileProvider {
 
     async callCodingSession({ req, routePlan, providerName, operation, body }) {
         if (!isAdminUser(req?.user)) throw profileError('administrator');
-        if (!['robots', 'agents', 'history', 'sync-history', 'launch', 'index', 'observe', 'control-create', 'control-close'].includes(operation)) {
+        if (!['readiness', 'robots', 'agents', 'history', 'sync-history', 'launch', 'index', 'observe', 'chat', 'models', 'control-create', 'control-close'].includes(operation)) {
             throw profileError('coding_operation');
         }
         const snapshot = currentSnapshot(routePlan);
@@ -376,8 +376,18 @@ export class WebttyHomeProfileProvider {
         return this.callProvider({ req, routePlan, snapshot, provider,
             control: { path: `${declaration.api}/${operation}`, body },
             // Native history runs a confined helper; it is not a cheap home-path lookup.
-            ...(['history', 'sync-history', 'observe'].includes(operation) ? { deadlineMs: 15_000 } : {}),
-            ...(operation === 'index' ? { responseBytes: 8 * 1024 * 1024 } : {}) });
+            ...(['history', 'sync-history', 'observe', 'chat'].includes(operation) ? { deadlineMs: 15_000 } : {}),
+            // A cold launch prepares the coding environment and shell tools before returning a profile.
+            ...(operation === 'launch' ? { deadlineMs: 120_000 } : {}),
+            ...(operation === 'models' ? { deadlineMs: 20_000, responseBytes: 65536 } : {}),
+            ...(operation === 'chat' ? { responseBytes: 2 * 1024 * 1024 } : {}),
+            ...(operation === 'index' ? { responseBytes: 8 * 1024 * 1024 } : {}) }).catch(error => {
+                if (operation === 'launch' && error.code === 'WEBTTY_PROFILE_UNAVAILABLE' && error.category === 'timeout') {
+                    throw Object.assign(new Error('The coding environment is still preparing. Wait a moment, then try opening the session again.'),
+                        { code: 'CODING_SESSIONS_PREPARATION_TIMEOUT' });
+                }
+                throw error;
+            });
     }
 
     async callControl({ req, routePlan, providerName, expectedProvider, operation, body }) {

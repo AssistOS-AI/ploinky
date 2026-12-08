@@ -105,7 +105,7 @@ function manager(overrides = {}) {
 }
 
 test('Live Sessions routes enforce administrator admission and exact body-only attach payloads', async () => {
-    for (const url of ['/webtty/live-sessions', '/webtty/attachments', `/webtty/live-sessions/${'a'.repeat(32)}/attach-tokens`]) {
+    for (const url of ['/webchat?mode=coding&sessionId=saved', '/webtty/chat/', '/webtty/assets/chat/codingChat.js', '/webtty/live-sessions', '/webtty/attachments', `/webtty/live-sessions/${'a'.repeat(32)}/attach-tokens`]) {
         const res = new MockResponse();
         await handleWebtty({ method: 'GET', user: { id: 'user', roles: ['user'] } }, res, new URL(url, 'https://app.example.test'),
             { manager: manager(), routePlan: plan() });
@@ -286,6 +286,35 @@ test('selected WebTTY surface binds authentication to its host owner and generat
     assert.equal(context.boundHostRouteKey, 'explorer');
     assert.equal(context.boundGeneration, 'generation-a');
     assert.equal(context.serviceRouteKey, 'webtty');
+});
+
+test('localhost coding WebChat uses the same workspace authentication as WebTTY, without a host owner', () => {
+    for (const configured of [true, false]) {
+        const snapshot = {
+            generation: 'generation-local',
+            routing: {
+                static: configured ? { agent: 'explorer' } : {},
+                routes: { explorer: { container: 'explorer-container', repo: 'basic', agent: 'explorer' } },
+            },
+            agents: { 'explorer-container': {
+                type: 'agent', repoName: 'basic', agentName: 'explorer', auth: { mode: 'sso' },
+            } },
+        };
+        const routePlan = { kind: 'router-surface', surface: 'webtty', host: 'localhost',
+            hostSelection: { kind: 'control', host: 'localhost' }, snapshot,
+            lease: { id: 'generation-local', snapshot } };
+        const terminal = resolveAuthContextForRoutePlan(new URL('http://localhost:8080/webtty'), routePlan);
+        for (const url of [
+            '/webchat?mode=coding&dir=project&sessionId=saved&robot=robot&codingAgent=agent',
+            '/webchat?mode=coding&agent=untrusted&sessionId=saved',
+        ]) {
+            const chat = resolveAuthContextForRoutePlan(new URL(url, 'http://localhost:8080'), routePlan);
+            assert.deepEqual(chat, terminal, url);
+            assert.equal(chat.surfaceOwnerUnconfigured, undefined);
+            assert.equal(chat.webchatBinding, undefined);
+            assert.equal(chat.mode, configured ? 'sso' : 'none');
+        }
+    }
 });
 
 test('local CLI administrator mutations require direct browser proof before body consumption', async () => {
@@ -658,7 +687,8 @@ test('page, asset, and stream GETs never allocate and assets use a fixed allowli
         async create() { allocations += 1; },
         async authorize() { ownershipChecks += 1; return null; },
     });
-    for (const pathname of ['/webtty', '/webtty/', '/webtty/assets/webtty-bootstrap.js', '/webtty/assets/xterm.js']) {
+    for (const pathname of ['/webtty', '/webtty/', '/webtty/assets/webtty-bootstrap.js', '/webtty/assets/xterm.js', '/webtty/chat/', '/webchat?mode=coding&sessionId=saved',
+        '/webtty/assets/chat/codingChat.js', '/webtty/assets/chat/conversation.css', '/webtty/assets/chat/logMarkdown.css']) {
         const req = {
             method: 'GET',
             headers: {},
@@ -672,6 +702,13 @@ test('page, asset, and stream GETs never allocate and assets use a fixed allowli
         assert.equal(res.statusCode, 200, pathname);
         assert.equal(res.headers['Cache-Control'], 'no-store', pathname);
         assert.match(res.headers['Content-Security-Policy'], /default-src 'none'/, pathname);
+        if (pathname === '/webtty/chat/' || pathname.startsWith('/webchat?')) {
+            assert.match(res.headers['Content-Security-Policy'], /frame-src 'self' http: https:/);
+            assert.match(res.headers['Content-Security-Policy'], /frame-ancestors 'none'/);
+            assert.equal(res.headers['X-Frame-Options'], 'DENY');
+        } else {
+            assert.doesNotMatch(res.headers['Content-Security-Policy'], /frame-src/);
+        }
     }
     const unknownRes = new MockResponse();
     await handleWebtty({

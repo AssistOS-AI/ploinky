@@ -1,3 +1,4 @@
+import { codingChat } from './codingChat.mjs';
 import fs from 'node:fs';
 import { CodingSessionMetadata, conversationKey, pairMetadataKey } from './codingSessionMetadata.mjs';
 import { archiveConversation } from './codingSessionArchive.mjs';
@@ -17,6 +18,8 @@ const timerSummary = value => ({ enabled: value?.enabled ?? DEFAULT_TIMER_SETTIN
 const plan = value => value && Object.keys(value).sort().join(',') === 'codingAgent,robotId'
     && identifier(value.robotId) && identifier(value.codingAgent);
 const shapes = {
+    'chat-models': ['id', 'query', 'offset'], 'chat-model-set': ['id', 'model'],
+    'chat-state': ['id'], 'chat-send': ['id', 'text'], 'chat-interrupt': ['id'],
     'get-timer': ['id'], 'set-timer': ['id', 'timer'], 'register-timer': ['id', 'launch'],
     archive: ['id'], 'archive-pair': ['id'], 'restore-pair': ['id'], archived: [], restore: ['id'],
     kill: ['id'], overview: [], robots: [], agents: ['robot'], sessions: ['robot', 'codingAgent'],
@@ -27,6 +30,13 @@ export function validateCodingSessionRequest(body) {
     if (!body || !Object.hasOwn(shapes, body.action) || typeof body.dir !== 'string'
         || body.dir.length > 4096 || /[\u0000-\u001f\u007f\\]/u.test(body.dir)
         || body.dir.startsWith('/') || body.dir.split('/').some(part => part === '.' || part === '..')) return false;
+    if (body.action.startsWith('chat-') && (typeof body.id !== 'string' || !/^[A-Za-z0-9_-]{32}$/u.test(body.id))) return false;
+    if (body.action === 'chat-send' && (typeof body.text !== 'string' || !body.text.trim()
+        || Buffer.byteLength(body.text) > 12000 || /[\u0000-\u0008\u000b-\u001f\u007f]/u.test(body.text))) return false;
+    if (body.action === 'chat-models' && (typeof body.query !== 'string' || body.query.length > 128
+        || /[\u0000-\u001f\u007f]/u.test(body.query) || !Number.isSafeInteger(body.offset) || body.offset < 0 || body.offset > 10000)) return false;
+    if (body.action === 'chat-model-set' && (typeof body.model !== 'string' || !body.model || body.model.length > 256
+        || /[\s\u0000-\u001f\u007f]/u.test(body.model))) return false;
     const savedIdentity = ['get-timer', 'set-timer', 'archive'].includes(body.action) && ('robot' in body || 'codingAgent' in body);
     const creationTimer = (body.action === 'create-pair' || body.action === 'launch' && body.resume === null) && Object.hasOwn(body, 'timer');
     if (Object.keys(body).sort().join(',') !== ['action', 'dir', ...shapes[body.action], ...(savedIdentity ? ['robot', 'codingAgent'] : []), ...(creationTimer ? ['timer'] : [])].sort().join(',')) return false;
@@ -57,8 +67,11 @@ export async function codingSessionReadiness(manager, req, routePlan) {
         codingSessionDeclaration(manifest, key) && findHomeProfileProvider(routePlan.snapshot, key));
     if (candidates.length !== 1) return { ok: true, ready: false, message: 'Waiting for the coding-session provider…' };
     try {
-        await manager.homeProfiles.callCodingSession({ req, routePlan, providerName: candidates[0][0], operation: 'robots', body: {} });
-        return { ok: true, ready: true };
+        const result = await manager.homeProfiles.callCodingSession({ req, routePlan, providerName: candidates[0][0], operation: 'readiness', body: {} });
+        if (result?.ok === true && result.ready === true) return { ok: true, ready: true };
+        return { ok: true, ready: false, message: result?.phase === 'failed'
+            ? 'Coding environment preparation failed. Retrying automatically…'
+            : 'Preparing coding agents and their environment…' };
     } catch (error) {
         if (['WEBTTY_AUTH_INVALID', 'WEBTTY_ADMIN_REQUIRED', 'WEBTTY_AUTH_SESSION_REQUIRED'].includes(error.code)) throw error;
         return { ok: true, ready: false, message: 'Waiting for coding-session services…' };
@@ -68,7 +81,7 @@ export async function codingSessionReadiness(manager, req, routePlan) {
 // Both browser and CLI use the same pair store and launch/resume implementation. This endpoint
 // is admitted by the administrator-only WebTTY handler, including browser mutation proof.
 export function browserCodingSessions(manager, req, routePlan, body) {
-    if (['overview', 'archived', 'robots', 'agents', 'sessions'].includes(body?.action)) return execute(manager, req, routePlan, body);
+    if (['chat-state', 'chat-models', 'overview', 'archived', 'robots', 'agents', 'sessions'].includes(body?.action)) return execute(manager, req, routePlan, body);
     const pending = (manager.codingSessionQueue || Promise.resolve()).then(() => execute(manager, req, routePlan, body));
     manager.codingSessionQueue = pending.catch(() => {});
     return pending;
@@ -87,6 +100,7 @@ async function execute(manager, req, routePlan, body) {
     const provider = findHomeProfileProvider(routePlan.snapshot, candidates[0][0]);
     const api = (operation, input) => manager.homeProfiles.callCodingSession({ req, routePlan,
         providerName: candidates[0][0], operation, body: input });
+    if (body.action.startsWith('chat-')) return codingChat({ manager, req, routePlan, body, dir, provider: candidates[0][0], api });
     const live = async () => (await manager.listLiveSessions({ req, routePlan })).sessions.filter(row => row.status !== 'exited');
     const metadata = manager.codingMetadata || new CodingSessionMetadata(manager.workspaceRoot);
     const keyOf = entry => conversationKey(candidates[0][0], dir, entry);

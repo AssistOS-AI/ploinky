@@ -189,6 +189,25 @@ export function createComposerAutocomplete({ cmdInput }, {
     let renderedSuggestionCount = MENU_RENDER_BATCH;
     let renderingMenu = false;
     let requestGeneration = 0;
+    let loadingMore = false;
+
+    async function loadMoreSuggestions() {
+        if (loadingMore) return;
+        const triggerInfo = activeTrigger();
+        if (!triggerInfo) return;
+        const generation = requestGeneration;
+        const providers = providerList.filter(provider => provider.trigger === triggerInfo.trigger && provider.requestMore);
+        if (!providers.length) return;
+        loadingMore = true;
+        try {
+            await Promise.all(providers.map(provider => provider.requestMore(cmdInput.value || '', triggerInfo)));
+            if (active && generation === requestGeneration) {
+                renderedSuggestionCount += MENU_RENDER_BATCH;
+                renderMenu({ preserveScrollTop: menuEl?.scrollTop ?? 0, ensureSelectedVisible: false });
+            }
+        } catch (error) { dlog?.('ComposerAutocomplete: next page failed', error?.message); }
+        finally { loadingMore = false; }
+    }
 
     function ensureMenuElement() {
         if (menuEl) return menuEl;
@@ -198,9 +217,10 @@ export function createComposerAutocomplete({ cmdInput }, {
         menuEl.setAttribute('aria-label', 'Composer suggestions');
         menuEl.addEventListener('pointerdown', (e) => { e.preventDefault(); });
         menuEl.addEventListener('scroll', () => {
-            if (!active || renderingMenu || renderedSuggestionCount >= suggestionsCache.length) return;
+            if (!active || renderingMenu) return;
             const remaining = menuEl.scrollHeight - menuEl.clientHeight - menuEl.scrollTop;
             if (remaining > MENU_LOAD_THRESHOLD_PX) return;
+            if (renderedSuggestionCount >= suggestionsCache.length) { void loadMoreSuggestions(); return; }
             const scrollTop = menuEl.scrollTop;
             renderedSuggestionCount = nextAutocompleteRenderCount(
                 renderedSuggestionCount,
@@ -210,6 +230,7 @@ export function createComposerAutocomplete({ cmdInput }, {
                 preserveScrollTop: scrollTop,
                 ensureSelectedVisible: false,
             });
+            if (renderedSuggestionCount >= suggestionsCache.length) void loadMoreSuggestions();
         });
         document.body.appendChild(menuEl);
         return menuEl;
@@ -508,6 +529,7 @@ export function createComposerAutocomplete({ cmdInput }, {
         const length = suggestionsCache.length;
         if (event.key === 'ArrowDown') {
             event.preventDefault();
+            if (selectedIndex >= length - 1) void loadMoreSuggestions();
             moveSelection(Math.min(selectedIndex + 1, length - 1));
             return true;
         }

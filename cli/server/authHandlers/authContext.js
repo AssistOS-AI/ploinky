@@ -656,6 +656,13 @@ export function resolveAuthContextForRoutePlan(parsedUrl, routePlan, { browserAu
             serviceRouteKey: 'webtty',
         };
     }
+    if (routePlan?.kind === 'router-surface' && routePlan?.surface === 'webtty'
+        && routePlan?.hostSelection?.kind === 'control') {
+        // The control host has no selected host owner. Coding WebChat aliases
+        // inherit the terminal's workspace authentication, not Copilot's target
+        // selection. The WebTTY handler still requires an administrator.
+        return resolveAuthContext(new URL('/webtty', parsedUrl.origin), { snapshot, routerSurfaceResolved: true });
+    }
     if (!browserAuth) {
         const surfaceContext = resolveRouterSurfaceAuthContext(parsedUrl, routePlan, { snapshot, routePlan });
         if (surfaceContext) return surfaceContext;

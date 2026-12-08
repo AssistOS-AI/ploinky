@@ -89,6 +89,7 @@ export class CodingSessionTimers {
         });
     }
     async launched(session, launched) {
+        session.codingNativeSessionId = launched.nativeSessionId || null;
         const record = this.records.get(session.id);
         if (!record) return;
         session.codingInterruptInput = launched.interruptInput === '\u001b' ? launched.interruptInput : null;
@@ -97,6 +98,7 @@ export class CodingSessionTimers {
         if (record.nativeId) this.bind(record, record.nativeId);
     }
     bind(record, nativeId, restore = true) {
+        record.session.codingNativeSessionId = nativeId;
         this.manager.codingMetadata?.bind(record.session, nativeId);
         if (record.pairId) { record.nativeId = nativeId; return; }
         const key = this.key(record.session, nativeId);

@@ -280,6 +280,29 @@ function webttyManager() {
     return manager;
 }
 
+test('localhost coding WebChat passes the real authentication gate and keeps administrator admission', async () => {
+    const url = new URL('/webchat?mode=coding&dir=project&sessionId=saved&robot=robot&codingAgent=agent', 'http://localhost:8080');
+    const routePlan = { ...controlPlan(), ok: true, kind: 'router-surface', surface: 'webtty' };
+    for (const roles of [['user', 'admin'], ['user']]) {
+        const sessionId = await login();
+        provider(providerSession => described(providerSession, roles));
+        const req = request({ url: `${url.pathname}${url.search}`, cookie: `ploinky_sso=${sessionId}` });
+        const res = new MockResponse();
+        const admitted = await authHandlers.ensureAuthenticated(req, res, url, { routePlan });
+        assert.equal(admitted.ok, true, res.body);
+        await handleWebtty(req, res, url, { routePlan, manager: { availability: () => ({ ok: true }) } });
+        assert.equal(res.statusCode, roles.includes('admin') ? 200 : 403);
+        if (roles.includes('admin')) assert.match(res.body, /codingChat\.js/);
+        else assert.equal(JSON.parse(res.body).error, 'administrator_required');
+    }
+    const anonymous = request({ url: `${url.pathname}${url.search}` });
+    const denied = new MockResponse();
+    const result = await authHandlers.ensureAuthenticated(anonymous, denied, url, { routePlan });
+    assert.equal(result.ok, false);
+    assert.equal(denied.statusCode, 401);
+    assert.doesNotMatch(denied.body, /router_surface_owner_unconfigured/);
+});
+
 async function admitWebtty({ method, url, body, sessionId, routePlan }) {
     const req = request({
         method, url, body, cookie: `ploinky_sso=${sessionId}`, host: 'app.example.test',

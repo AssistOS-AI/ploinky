@@ -17,6 +17,7 @@ export const WEBCHAT_MODULE_PRELOADS = Object.freeze([
     'logMarkdown.js',
     'markdown.js',
     'messages.js',
+    'messageToolbar.js',
     'network.js',
     'sessionSettings.js',
     'sessions.js',

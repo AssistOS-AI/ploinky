@@ -66,6 +66,24 @@ test('normal coding launch uses writable provider terminal and returns Live Sess
     assert.equal(f.calls.find(([operation]) => operation === 'discover')[1].directory, 'project');
 });
 
+test('concurrent direct conversation links reuse one process and resume the same native ID after stopping', async t => {
+    const f = fixture(t);
+    f.manager.codingTimers.launched = async (session, launched) => {
+        session.nativeSessionId = launched.nativeSessionId;
+        session.profileId = 'default.default.vibe.p-observation';
+        session.profileProvider = 'provider';
+    };
+    const selection = { robot: 'default', codingAgent: 'vibe', resume: 'saved-native-id' };
+    const results = await Promise.all([f.call('launch', selection), f.call('launch', selection)]);
+    assert.equal(results[0].terminalId, results[1].terminalId);
+    assert.equal(f.sessions.size, 1);
+    assert.equal(f.calls.filter(([operation]) => operation === 'launch').length, 1);
+    f.sessions.clear();
+    await f.call('launch', selection);
+    assert.deepEqual(f.calls.filter(([operation]) => operation === 'launch').map(([, body]) => body.resume),
+        ['saved-native-id', 'saved-native-id']);
+});
+
 test('browser pair starts both roles, persists CLI-compatible history and opens supervisor first', async t => {
     const f = fixture(t);
     const config = { supervisor: { robotId: 'default', codingAgent: 'vibe' }, worker: { robotId: 'default', codingAgent: 'vibe' } };
@@ -260,14 +278,27 @@ test('catalog failure does not prevent Kill and cannot target another folder', a
 });
 
 
-test('readiness waits for terminal and provider services without reading histories', async t => {
+test('readiness waits for provider preparation without listing robots or launching sessions', async t => {
     const f = fixture(t);
     f.manager.availability = () => ({ ok: false });
     assert.equal((await codingSessionReadiness(f.manager, {}, f.routePlan)).ready, false);
     assert.equal(f.calls.length, 0);
     f.manager.availability = () => ({ ok: true });
+    let result = { ok: true, robots: [] };
+    f.manager.homeProfiles.callCodingSession = async ({ operation, body }) => {
+        assert.equal(operation, 'readiness'); assert.deepEqual(body, {}); return result;
+    };
+    assert.equal((await codingSessionReadiness(f.manager, {}, f.routePlan)).ready, false);
+    for (const phase of ['preparing', 'failed']) {
+        result = { ok: true, ready: false, phase, message: 'private error' };
+        const waiting = await codingSessionReadiness(f.manager, {}, f.routePlan);
+        assert.equal(waiting.ready, false);
+        assert.doesNotMatch(waiting.message, /private error/);
+    }
+    result = { ok: true, ready: true, phase: 'ready' };
     assert.equal((await codingSessionReadiness(f.manager, {}, f.routePlan)).ready, true);
-    assert.deepEqual(f.calls.map(([operation]) => operation), ['robots']);
+    result = { ready: true };
+    assert.equal((await codingSessionReadiness(f.manager, {}, f.routePlan)).ready, false);
     f.manager.homeProfiles.callCodingSession = async () => { throw new Error('Starting'); };
     assert.equal((await codingSessionReadiness(f.manager, {}, f.routePlan)).ready, false);
     f.manager.validatedLease = async () => { throw new Error('Unauthorized'); };

@@ -1,3 +1,5 @@
+import { CODING_CHAT_ASSETS, renderCodingChatPage } from '../webtty/codingChatPage.mjs';
+import { isCodingChatPage } from '../webtty/codingChatRoute.mjs';
 import { browserCodingSessions, validateCodingSessionRequest, codingSessionReadiness } from '../webtty/codingSessions.mjs';
 import { workerOutput } from '../webtty/supervisedPairs.mjs';
 import fs from 'node:fs';
@@ -13,6 +15,7 @@ import { validateHomeProfileRequest } from '../webtty/homeProfileProvider.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEBTTY_ROOT = path.resolve(__dirname, '../webtty');
 const ASSETS = Object.freeze({
+    ...CODING_CHAT_ASSETS,
     'webtty.css': { path: path.join(WEBTTY_ROOT, 'webtty.css'), type: 'text/css; charset=utf-8' },
     'webtty-bootstrap.js': { path: path.join(WEBTTY_ROOT, 'webtty-bootstrap.js'), type: 'application/javascript; charset=utf-8' },
     'webtty.js': { path: path.join(WEBTTY_ROOT, 'webtty.js'), type: 'application/javascript; charset=utf-8' },
@@ -210,7 +213,7 @@ export async function handleWebtty(req, res, parsedUrl, {
     routePlan,
 } = {}) {
     const pathname = parsedUrl.pathname || '/';
-    if (!(pathname === '/webtty' || pathname.startsWith('/webtty/'))) return false;
+    if (!(pathname === '/webtty' || pathname.startsWith('/webtty/') || isCodingChatPage(parsedUrl))) return false;
     if (!requireAdministrator(req, res)) return true;
     const method = String(req.method || 'GET').toUpperCase();
 
@@ -296,6 +299,20 @@ export async function handleWebtty(req, res, parsedUrl, {
                 sendJson(res, 200, { ok: true, session, view });
             }
         } catch (error) { mapOperationError(res, error); }
+        return true;
+    }
+
+    if ((pathname === '/webtty/chat' || pathname === '/webtty/chat/' || isCodingChatPage(parsedUrl)) && method === 'GET') {
+        const body = Buffer.from(await renderCodingChatPage());
+        res.writeHead(200, {
+            ...SECURITY_HEADERS,
+            // Message links use the shared WebChat side panel. Allow web pages
+            // inside it while retaining the terminal's other restrictions.
+            'Content-Security-Policy': `${SECURITY_HEADERS['Content-Security-Policy']}; frame-src 'self' http: https:`,
+            'Content-Type': 'text/html; charset=utf-8',
+            'Content-Length': body.length,
+        });
+        res.end(body);
         return true;
     }
 

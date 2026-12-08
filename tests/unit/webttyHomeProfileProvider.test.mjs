@@ -974,7 +974,7 @@ test('browser coding session calls use only declared routes and verified adminis
     assert.equal(server.received.length, 1);
 });
 
-test('native history gets a bounded helper deadline without extending ordinary profile calls', async t => {
+test('native history and cold launches get bounded deadlines without extending ordinary profile calls', async t => {
     const manifest = keeperManifest();
     manifest.webtty.codingSessions = { version: 1, api: '/base-agent-additional-server/keeper/7001/api/coding-sessions' };
     const fx = workspaceFixture(t, manifest);
@@ -986,6 +986,36 @@ test('native history gets a bounded helper deadline without extending ordinary p
     };
     const options = { req: ADMIN_REQ, routePlan: fx.webttyPlan(), providerName: 'keeper', body: {} };
     await client.callCodingSession({ ...options, operation: 'history' });
+    await client.callCodingSession({ ...options, operation: 'launch' });
     await client.callCodingSession({ ...options, operation: 'robots' });
-    assert.deepEqual(deadlines, [15000, client.limits.deadlineMs]);
+    assert.deepEqual(deadlines, [15000, 120000, client.limits.deadlineMs]);
+    client.exchange = async () => {
+        throw Object.assign(new Error('private transport detail'), { code: 'WEBTTY_PROFILE_UNAVAILABLE', category: 'timeout' });
+    };
+    await assert.rejects(client.callCodingSession({ ...options, operation: 'launch' }), error => {
+        assert.equal(error.code, 'CODING_SESSIONS_PREPARATION_TIMEOUT');
+        assert.match(error.message, /environment is still preparing/);
+        assert.doesNotMatch(error.message, /private transport detail/);
+        return true;
+    });
+    await assert.rejects(client.callCodingSession({ ...options, operation: 'robots' }), { code: 'WEBTTY_PROFILE_UNAVAILABLE' });
+});
+
+
+test('a cold coding launch survives preparation longer than the ordinary profile timeout', async t => {
+    const manifest = keeperManifest();
+    manifest.webtty.codingSessions = { version: 1, api: '/base-agent-additional-server/keeper/7001/api/coding-sessions' };
+    const fx = workspaceFixture(t, manifest);
+    const server = await providerServer(t, async ({ req, res }) => {
+        assert.equal(req.url, '/api/coding-sessions/launch');
+        await new Promise(resolve => setTimeout(resolve, 2200));
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, profile: 'robot.default.agent.p-launch' }));
+        return true;
+    });
+    const client = provider(fx, tcpRelayManager(server.port));
+    const result = await client.callCodingSession({ req: ADMIN_REQ, routePlan: fx.webttyPlan(),
+        providerName: 'keeper', operation: 'launch', body: { robot: 'robot', codingAgent: 'agent', directory: '', resume: 'saved' } });
+    assert.equal(result.profile, 'robot.default.agent.p-launch');
+    assert.equal(server.received.length, 1);
 });

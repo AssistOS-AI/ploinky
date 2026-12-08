@@ -14,6 +14,7 @@ import { hardwareAvailabilityLatcher } from './hardwareAvailabilityLatcher.mjs';
 import { executeWorkspaceLogOperation } from './workspaceLogFiles.js';
 import { handleBlobs, handleWorkspaceUpload } from './handlers/blobs.js';
 import { handleWebtty } from './handlers/webtty.js';
+import { isCodingChatPage } from './webtty/codingChatRoute.mjs';
 import * as staticSrv from './static/index.js';
 import { resolveBrowserEntryPath } from './browserEntryPath.js';
 
@@ -742,7 +743,7 @@ async function dispatchPlannedRequest(req, res, requestedUrl, routePlan, readGua
         return;
     }
 
-    if (isRouteMount(pathname, '/webtty')) {
+    if (isRouteMount(pathname, '/webtty') || isCodingChatPage(parsedUrl)) {
         await handleWebtty(req, res, parsedUrl, {
             manager: webttySessionManager,
             routePlan,

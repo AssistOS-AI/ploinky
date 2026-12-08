@@ -1439,6 +1439,18 @@ export function createMessages({
         return true;
     }
 
+    // Native streaming supplies complete display snapshots after merging ordered deltas.
+    // Updating by identity keeps one bubble, its toolbar and the user's scroll position.
+    function replaceServerMsg(messageId, text) {
+        const wrapper = Array.from(chatList.children).find(node => node.dataset?.messageId === messageId);
+        const bubble = wrapper?.classList.contains('in') ? wrapper.querySelector('.wa-message-bubble') : null;
+        if (!bubble || typeof text !== 'string') return false;
+        updateBubbleContent(bubble, text);
+        if (lastServerMsg.bubble === bubble) lastServerMsg.fullText = text;
+        scrollToBottomIfLocked();
+        return true;
+    }
+
     function formatStoredMessageText(message) {
         const parts = [typeof message?.text === 'string' ? message.text : ''];
         if (Array.isArray(message?.attachments)) {
@@ -1529,6 +1541,7 @@ export function createMessages({
         addClientMsg,
         addClientAttachment,
         addServerMsg,
+        replaceServerMsg,
         clearMessages,
         renderHistory,
         refreshWorkspaceFileLinks,
