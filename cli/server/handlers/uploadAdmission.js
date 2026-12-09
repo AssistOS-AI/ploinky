@@ -472,7 +472,7 @@ async function removePartial(filePath) {
 
 export async function streamAdmittedUpload(req, {
     storageRoot, targetPath, policy, replaceExisting = false, includeEntry, includeDirectory,
-    timers = {}, prepare, finalize, onSuccess, onFailure, res,
+    timers = {}, prepare, beforeCommit, finalize, onSuccess, onFailure, res,
 } = {}) {
     let reservation;
     let handle;
@@ -548,6 +548,7 @@ export async function streamAdmittedUpload(req, {
                     check();
                     if (!streamFinished) throw uploadError(500, 'upload_write_failed');
                     await verifyFinalQuota(reservation, size, check);
+                    await beforeCommit?.();
                     check();
                     // From this point, a timeout/reset cannot race the atomic commit.
                     committing = true;

@@ -1,3 +1,5 @@
+import { modelEffortSuggestions } from './autocompleteProviders/codingModels.js';
+
 // Shares the native catalog and pagination contract with /model, without editing the draft.
 export function createCodingModelPicker({ composer, input, provider, onSelect, onOpen, onLogin }) {
     const button = document.createElement('button');
@@ -10,6 +12,7 @@ export function createCodingModelPicker({ composer, input, provider, onSelect, o
     button.setAttribute('aria-controls', 'codingModelPicker');
     const label = document.createElement('span');
     const arrow = document.createElement('span');
+    arrow.className = 'coding-model-arrow';
     arrow.textContent = '⌄';
     arrow.setAttribute('aria-hidden', 'true');
     button.append(label, arrow);
@@ -33,21 +36,28 @@ export function createCodingModelPicker({ composer, input, provider, onSelect, o
     list.setAttribute('role', 'listbox');
     list.setAttribute('aria-label', 'Coding agent models');
     panel.append(search, list);
+    const back = document.createElement('button');
+    back.type = 'button'; back.className = 'coding-model-back'; back.textContent = '← Models'; back.hidden = true;
+    panel.prepend(back);
     document.body.append(panel);
     let current = '', rows = [], active = -1, generation = 0, selecting = false, allowed = false, loading = false;
     let authenticationRequired = false;
+    let effortModel = null, currentEffort = null;
     const query = () => `/model ${search.value.trim()}`;
 
-    function setState({ current: model, modelState }) {
+    function setState({ current: model, effort = null, modelState, refreshing = false }) {
+        const waiting = refreshing || modelState === 'loading';
         current = modelState === 'ready' ? model : '';
+        currentEffort = effort;
         authenticationRequired = modelState === 'authentication-required';
         const labels = { 'agent-default': 'Agent default', loading: 'Loading model…',
             unavailable: 'Model unavailable', 'authentication-required': 'Sign in required' };
-        label.textContent = current || labels[modelState] || labels.unavailable;
+        label.textContent = current ? `${current}${effort ? ` · ${effort}` : ''}` : labels[modelState] || labels.unavailable;
         button.title = authenticationRequired ? 'Sign in required. Open a temporary login terminal'
-            : current ? `Current model: ${current}. Change model` : label.textContent;
+            : current ? `Current model: ${label.textContent}. Change model` : label.textContent;
         button.setAttribute('aria-label', button.title);
         button.classList.toggle('is-login', authenticationRequired);
+        button.setAttribute('aria-busy', String(waiting));
         arrow.hidden = authenticationRequired;
         if (authenticationRequired) { close(); button.removeAttribute('aria-haspopup'); }
         else button.setAttribute('aria-haspopup', 'dialog');
@@ -80,13 +90,19 @@ export function createCodingModelPicker({ composer, input, provider, onSelect, o
     }
     async function select(row) {
         if (row.disabled || selecting || !allowed) return;
+        if (!effortModel && row.efforts?.length) {
+            effortModel = { id: row.modelId, efforts: row.efforts };
+            back.hidden = false;
+            search.value = ''; search.placeholder = 'Choose effort'; search.setAttribute('aria-label', 'Choose effort');
+            active = -1; render(); search.focus(); return;
+        }
         selecting = true;
         button.disabled = true;
         search.disabled = true;
         list.setAttribute('aria-busy', 'true');
         let selected = false;
         try {
-            selected = await onSelect(row.modelId);
+            selected = await onSelect(row.modelId, row.effort);
             if (selected) close();
         }
         finally {
@@ -100,12 +116,14 @@ export function createCodingModelPicker({ composer, input, provider, onSelect, o
     }
     function render() {
         const scroll = list.scrollTop;
-        rows = provider.getSuggestions(query());
+        rows = effortModel ? modelEffortSuggestions(effortModel, search.value).map(row => ({ ...row,
+            label: row.effort || 'Default effort' })) : provider.getSuggestions(query());
         list.replaceChildren(...rows.map((row, index) => {
             const option = document.createElement('div');
             option.id = `codingModelOption-${index}`;
             option.setAttribute('role', 'option');
-            option.setAttribute('aria-selected', String(Boolean(current && row.modelId === current)));
+            option.setAttribute('aria-selected', String(Boolean(current && row.modelId === current
+                && (!effortModel || row.effort === currentEffort))));
             option.setAttribute('aria-disabled', String(Boolean(row.disabled)));
             const name = document.createElement('span');
             name.textContent = row.label;
@@ -123,6 +141,7 @@ export function createCodingModelPicker({ composer, input, provider, onSelect, o
         highlight(false);
     }
     async function load(more = false) {
+        if (effortModel) { render(); return; }
         if (more && (loading || panel.hidden || selecting)) return;
         const version = ++generation;
         loading = true;
@@ -139,6 +158,8 @@ export function createCodingModelPicker({ composer, input, provider, onSelect, o
         if (!panel.hidden) { close(); return; }
         onOpen();
         provider.refresh();
+        effortModel = null; back.hidden = true;
+        search.placeholder = 'Search models'; search.setAttribute('aria-label', 'Search models');
         search.value = '';
         active = -1;
         panel.hidden = false;
@@ -148,6 +169,11 @@ export function createCodingModelPicker({ composer, input, provider, onSelect, o
         void load();
     });
     search.addEventListener('input', () => { active = -1; list.scrollTop = 0; void load(); });
+    back.addEventListener('click', () => {
+        effortModel = null; back.hidden = true; active = -1; search.value = '';
+        search.placeholder = 'Search models'; search.setAttribute('aria-label', 'Search models');
+        search.focus(); void load();
+    });
     search.addEventListener('keydown', event => {
         if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
             event.preventDefault();

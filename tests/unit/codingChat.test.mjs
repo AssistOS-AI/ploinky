@@ -67,6 +67,24 @@ test('read uses only the authorized terminal identity and survives repeated read
     assert.equal(f.calls.some(([operation]) => operation === 'input'), false);
 });
 
+test('chat header uses the matching saved session and robot name, caches reads and refreshes titles', async () => {
+    const f = fixture();
+    const saved = { id: 'native', robotId: 'robot', codingAgent: 'agent',
+        launchIds: ['00000000-0000-0000-0000-000000000000'], title: 'Review project' };
+    f.reply({ cursor: 100, events: [], robots: [{ id: 'robot', name: 'My robot' }], sessions: [
+        { ...saved, robotId: 'other', title: 'Wrong robot' },
+        { ...saved, codingAgent: 'other', title: 'Wrong agent' }, saved,
+    ] });
+    const first = await f.call('chat-state');
+    assert.equal(first.robotName, 'My robot');
+    assert.equal(first.title, 'Review project');
+    await f.call('chat-state');
+    assert.equal(f.calls.filter(([operation]) => operation === 'robots').length, 1);
+    f.session.codingChat.nextHeaderRead = 0;
+    saved.title = 'Updated title';
+    assert.equal((await f.call('chat-state')).title, 'Updated title');
+});
+
 test('messages target the same process, record the user and reset its timer; no duplicate retry', async () => {
     const f = fixture();
     await f.call('chat-state');
@@ -215,6 +233,10 @@ test('model pages and changes use the authorized launch and never write prompt t
     await f.call('chat-model-set', { model: 'vendor/model' });
     assert.ok(f.calls.some(([operation, mode]) => operation === 'authorize' && mode === 'input'));
     assert.equal(f.calls.some(([operation]) => operation === 'input' || operation === 'timer'), false);
+    f.reply({ ok: true, model: 'vendor/model', effort: 'high' });
+    await f.call('chat-model-set', { model: 'vendor/model', effort: 'high' });
+    assert.deepEqual(f.calls.filter(([operation]) => operation === 'models').at(-1)[1].request,
+        { action: 'set', model: 'vendor/model', effort: 'high' });
 });
 
 test('model changes reject a busy session, lost ownership and missing native confirmation', async () => {
@@ -239,6 +261,8 @@ test('model request schemas reject control characters, oversized searches and au
     }
     const change = { action: 'chat-model-set', dir: 'project', id, model: 'vendor/model' };
     assert.equal(validateCodingSessionRequest(change), true);
+    for (const effort of [null, 'high']) assert.equal(validateCodingSessionRequest({ ...change, effort }), true);
+    for (const effort of ['', 'bad value', {}, 3, 'a'.repeat(33)]) assert.equal(validateCodingSessionRequest({ ...change, effort }), false);
     for (const model of ['', 'a b', '\x1b', 'x'.repeat(257)]) assert.equal(validateCodingSessionRequest({ ...change, model }), false);
 });
 

@@ -2486,8 +2486,9 @@ body {
 }
 
 .wa-slash-menu-item.is-disabled {
-    cursor: wait;
-    opacity: 0.72;
+    cursor: default;
+    color: var(--wa-text-primary, #111b21);
+    opacity: 1;
 }
 
 .wa-slash-menu-item.is-disabled:hover,
@@ -2496,6 +2497,7 @@ body {
 }
 
 .wa-slash-menu-item.is-loading {
+    cursor: wait;
     min-height: 112px;
     flex-direction: column;
     justify-content: center;
@@ -2522,23 +2524,6 @@ body {
 .wa-slash-menu-item.is-loading .wa-slash-menu-label {
     font-family: inherit;
     font-weight: 600;
-}
-
-.wa-slash-menu-item.is-disabled.is-loading .wa-slash-menu-label::before {
-    display: none;
-}
-
-.wa-slash-menu-item.is-disabled .wa-slash-menu-label::before {
-    display: inline-block;
-    width: 10px;
-    height: 10px;
-    margin-right: 8px;
-    border: 2px solid currentColor;
-    border-right-color: transparent;
-    border-radius: 50%;
-    content: '';
-    vertical-align: -1px;
-    animation: wa-spin 0.8s linear infinite;
 }
 
 @keyframes wa-spin {

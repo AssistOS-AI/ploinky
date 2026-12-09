@@ -38,9 +38,11 @@ export function validateCodingSessionRequest(body) {
         || /[\u0000-\u001f\u007f]/u.test(body.query) || !Number.isSafeInteger(body.offset) || body.offset < 0 || body.offset > 10000)) return false;
     if (body.action === 'chat-model-set' && (typeof body.model !== 'string' || !body.model || body.model.length > 256
         || /[\s\u0000-\u001f\u007f]/u.test(body.model))) return false;
+    const modelEffort = body.action === 'chat-model-set' && Object.hasOwn(body, 'effort');
+    if (modelEffort && body.effort !== null && (typeof body.effort !== 'string' || !/^[A-Za-z0-9_-]{1,32}$/u.test(body.effort))) return false;
     const savedIdentity = ['get-timer', 'set-timer', 'archive'].includes(body.action) && ('robot' in body || 'codingAgent' in body);
     const creationTimer = (body.action === 'create-pair' || body.action === 'launch' && body.resume === null) && Object.hasOwn(body, 'timer');
-    if (Object.keys(body).sort().join(',') !== ['action', 'dir', ...shapes[body.action], ...(savedIdentity ? ['robot', 'codingAgent'] : []), ...(creationTimer ? ['timer'] : [])].sort().join(',')) return false;
+    if (Object.keys(body).sort().join(',') !== ['action', 'dir', ...shapes[body.action], ...(savedIdentity ? ['robot', 'codingAgent'] : []), ...(creationTimer ? ['timer'] : []), ...(modelEffort ? ['effort'] : [])].sort().join(',')) return false;
     if (['get-timer', 'set-timer', 'register-timer'].includes(body.action) && !identifier(body.id)) return false;
     if (body.action === 'set-timer' || creationTimer) { try { timerSettings(body.timer); } catch { return false; } }
     if (body.action === 'register-timer' && (!body.launch || !['historyBefore,nativeSessionId', 'historyBefore,interruptInput,nativeSessionId'].includes(Object.keys(body.launch).sort().join(','))

@@ -160,6 +160,7 @@ export function createWorkspacePathsProvider({ basePath, toEndpoint, state, dlog
         trigger: '@',
         groupLabel: 'Files and folders',
         getSuggestions,
-        requestSuggestions
+        requestSuggestions,
+        refresh() { itemsByKey.clear(); }
     };
 }

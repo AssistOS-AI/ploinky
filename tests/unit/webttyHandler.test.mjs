@@ -1304,6 +1304,18 @@ test('browser coding-session endpoint refuses non-admins, missing mutation proof
     }
 });
 
+test('coding uploads refuse missing mutation proof before reading bytes or authorizing a session', async () => {
+    const routePlan = plan();
+    const url = `/webtty/coding-sessions/${'s'.repeat(32)}/uploads`;
+    const input = request({ routePlan, url, body: {}, csrf: false });
+    const res = new MockResponse();
+    await handleWebtty(input.req, res, new URL(`https://app.example.test${url}`), {
+        routePlan, manager: manager({ authorize: () => { throw new Error('must not authorize'); } }),
+    });
+    assert.equal(res.statusCode, 403);
+    assert.equal(input.wasConsumed(), false);
+});
+
 test('coding readiness returns a normal waiting response during startup and remains admin-only', async () => {
     const routePlan = plan();
     const url = '/webtty/coding-sessions/readiness';

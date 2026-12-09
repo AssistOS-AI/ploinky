@@ -1,6 +1,7 @@
 import { browserPrincipal } from './authLease.mjs';
 import { resolveCodingChatLink } from './codingChatLink.mjs';
 import { openCodingLogin } from './codingChatLogin.mjs';
+import { resolveCodingChatHeader } from './codingChatHeader.mjs';
 
 const fail = message => Object.assign(new Error(message), { code: 'CODING_SESSIONS_CHAT' });
 const validId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/u.test(value);
@@ -81,7 +82,8 @@ async function activeCodingChat({ manager, req, routePlan, body, dir, provider, 
         await authorize();
         const result = await api('models', { robot: profile[1], codingAgent: profile[2], directory: dir,
             observationId: profile[3], request: body.action === 'chat-usage' ? { action: 'usage' } : body.action === 'chat-model-state' ? { action: 'status' } : body.action === 'chat-models'
-                ? { action: 'list', query: body.query, offset: body.offset } : { action: 'set', model: body.model } });
+                ? { action: 'list', query: body.query, offset: body.offset } : { action: 'set', model: body.model,
+                    ...(Object.hasOwn(body, 'effort') ? { effort: body.effort } : {}) } });
         await authorize();
         if (result.ok !== true) throw fail(result.message || 'The agent could not complete the model request.');
         if (body.action === 'chat-model-set' && result.model !== body.model) throw fail('Model change was not confirmed.');
@@ -111,6 +113,7 @@ async function activeCodingChat({ manager, req, routePlan, body, dir, provider, 
             state.capabilities = result.capabilities;
             state.initialized = true;
             state.link = await resolveCodingChatLink({ manager, session, state, profile, dir, api, events: result.events });
+            await resolveCodingChatHeader({ session, state, profile, dir, api });
         })().finally(() => { state.reading = null; });
         await state.reading;
         await authorize();
@@ -118,7 +121,8 @@ async function activeCodingChat({ manager, req, routePlan, body, dir, provider, 
         const canControl = manager.controls(session, browserPrincipal(lease.mode, lease.userId));
         return { ok: true, canControl, messages: state.messages, busy: Boolean(state.pending || state.awaitingObservation),
             awaitingObservation: state.awaitingObservation, truncated: state.truncated === true,
-            codingAgent: profile[2], robot: profile[1], capabilities: state.capabilities, historyStatus: state.historyStatus,
+            codingAgent: profile[2], robot: profile[1], robotName: state.robotName, title: state.title || '',
+            capabilities: state.capabilities, historyStatus: state.historyStatus,
             link: state.link };
     }
     if (body.action === 'chat-interrupt') {

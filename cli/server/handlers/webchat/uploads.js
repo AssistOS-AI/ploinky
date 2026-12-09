@@ -110,6 +110,8 @@ export async function handleWebchatUploadPost(req, res, parsedUrl, context, { po
     return await streamAdmittedUpload(req, {
         res,
         prepare: async check => {
+            await context.authorize?.();
+            check();
             const inspect = async () => {
                 const existing = await inspectExistingTarget(target.absolutePath);
                 check();
@@ -140,6 +142,7 @@ export async function handleWebchatUploadPost(req, res, parsedUrl, context, { po
         targetPath: target.absolutePath,
         policy: policy || UPLOAD_ROUTE_POLICIES.webchat,
         timers,
+        beforeCommit: context.authorize,
         replaceExisting: overwrite,
         includeEntry: isAdmissibleWorkspaceEntry,
         includeDirectory: isAdmissibleWorkspaceEntry,

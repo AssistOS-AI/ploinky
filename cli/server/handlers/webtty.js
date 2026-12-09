@@ -1,5 +1,6 @@
 import { CODING_CHAT_ASSETS, renderCodingChatPage } from '../webtty/codingChatPage.mjs';
 import { isCodingChatPage } from '../webtty/codingChatRoute.mjs';
+import { codingChatFiles } from '../webtty/codingChatFiles.mjs';
 import { browserCodingSessions, validateCodingSessionRequest, codingSessionReadiness } from '../webtty/codingSessions.mjs';
 import { workerOutput } from '../webtty/supervisedPairs.mjs';
 import fs from 'node:fs';
@@ -237,6 +238,21 @@ export async function handleWebtty(req, res, parsedUrl, {
 
     if (!requireAvailable(manager, res)) return true;
 
+    const codingFiles = pathname.match(/^\/webtty\/coding-sessions\/([A-Za-z0-9_-]{32})\/(files|uploads)$/u);
+    if (codingFiles) {
+        const operation = codingFiles[2];
+        if (method !== (operation === 'uploads' ? 'POST' : 'GET')) {
+            sendError(res, 405, 'method_not_allowed'); return true;
+        }
+        if (operation === 'uploads' && !verifyMutationBeforeBody(req, res, routePlan)) return true;
+        try { await codingChatFiles({ manager, req, res, routePlan, url: parsedUrl, id: codingFiles[1], operation }); }
+        catch (error) {
+            if (error.status) sendError(res, error.status, error.code || 'file_operation_failed');
+            else mapOperationError(res, error);
+        }
+        return true;
+    }
+
     if (pathname === '/webtty/coding-sessions' && method === 'POST') {
         if (!verifyMutationBeforeBody(req, res, routePlan)) return true;
         try {
@@ -308,7 +324,7 @@ export async function handleWebtty(req, res, parsedUrl, {
             ...SECURITY_HEADERS,
             // Message links use the shared WebChat side panel. Allow web pages
             // inside it while retaining the terminal's other restrictions.
-            'Content-Security-Policy': `${SECURITY_HEADERS['Content-Security-Policy']}; frame-src 'self' http: https:`,
+            'Content-Security-Policy': `${SECURITY_HEADERS['Content-Security-Policy'].replace("img-src 'self'", "img-src 'self' data: blob:")}; frame-src 'self' http: https:`,
             'Content-Type': 'text/html; charset=utf-8',
             'Content-Length': body.length,
         });

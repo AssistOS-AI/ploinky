@@ -578,6 +578,9 @@ export function createComposerAutocomplete({ cmdInput }, {
         onInputChange,
         handleKeydown,
         refresh,
+        renderSuggestions: () => {
+            if (active) renderMenu({ preserveScrollTop: menuEl?.scrollTop ?? 0, ensureSelectedVisible: false });
+        },
         hide: () => hideMenu({ invalidatePending: true }),
         destroy,
         get isActive() { return active; }

@@ -7,7 +7,8 @@ import { createComposerAutocomplete } from './composerAutocomplete.js';
 import { createCodingModelsProvider } from './autocompleteProviders/codingModels.js';
 import { createCodingModelPicker } from './codingModelPicker.js';
 import { createCodingModelStatus } from './codingModelStatus.js';
-import { createCodingUsage, renderWeeklyUsage } from './codingUsage.js';
+import { createCodingUsage, renderHeaderUsage } from './codingUsage.js';
+import { createCodingFiles } from './codingFiles.js';
 import { codingChatLink, codingChatOpenRequest, codingChatUrl, codingChatLinkFromUrl } from './codingChatLink.js';
 
 const el = id => document.getElementById(id);
@@ -37,12 +38,24 @@ notice.setAttribute('role', 'status');
 notice.textContent = defaultNotice;
 el('chatArea').prepend(notice);
 el('titleBar').textContent = 'Coding session';
+document.body.dataset.chatMode = 'coding';
+const header = document.querySelector('.wa-header');
+const robotLabel = document.createElement('span');
+robotLabel.id = 'codingRobot'; robotLabel.className = 'coding-header-label'; robotLabel.hidden = true;
+const agentLabel = document.createElement('span');
+agentLabel.id = 'codingAgent'; agentLabel.className = 'coding-header-label'; agentLabel.hidden = true;
+const runtimeDetails = document.createElement('div');
+runtimeDetails.className = 'coding-header-runtime';
+runtimeDetails.append(el('runtimeModel'));
+document.querySelector('.wa-header-info').replaceChildren(robotLabel, agentLabel, el('titleBar'), document.querySelector('.wa-header-location'));
+header.insertBefore(runtimeDetails, document.querySelector('.wa-header-presence'));
+runtimeDetails.append(document.querySelector('.wa-header-presence'));
+new ResizeObserver(() => document.body.style.setProperty('--wa-header-height', `${header.getBoundingClientRect().height}px`)).observe(header);
 el('headerWorkdir').textContent = dir || 'Workspace root';
 el('headerWorkdir').title = `Working folder: ${dir || 'Workspace root'}`;
 el('headerWorkdir').setAttribute('aria-label', el('headerWorkdir').title);
 el('headerWorkdir').href = `/#file-exp/${dir.split('/').map(encodeURIComponent).join('/')}`;
 el('logoutBtn').hidden = true;
-el('attachmentBtn').closest('.wa-attachment-container').hidden = true;
 el('cmd').placeholder = 'Message the coding agent';
 el('cmd').setAttribute('aria-label', 'Message the coding agent');
 const terminalButton = el('sessionsBtn');
@@ -63,8 +76,9 @@ createResponsiveHeaderActions({
     actions: [terminalButton], desktopContainer: el('headerActions'),
     mobileContainer: el('settingsActionSlot'), mobileSection: el('settingsMobileActions'),
 });
+let codingFiles;
 const composer = createComposer({ cmdInput: el('cmd'), sendBtn: el('send'), cancelBtn: el('cancelBtn') },
-    { purgeTriggerRe: /$a/u });
+    { purgeTriggerRe: /$a/u, onAvailabilityChange: available => codingFiles?.setEnabled(available) });
 const sidePanel = createSidePanel({
     chatContainer: el('chatContainer'), chatArea: el('chatArea'), sidePanel: el('sidePanel'),
     sidePanelContent: el('sidePanelContent'), sidePanelClose: el('sidePanelClose'),
@@ -98,20 +112,48 @@ async function request(url, body, retryProof = true, timeout = 20000) {
 }
 const api = (action, values = {}) => request('/webtty/coding-sessions', { action, dir, id: sessionId, ...values });
 const usageLabel = document.createElement('span');
-usageLabel.id = 'codingWeeklyUsage';
-usageLabel.className = 'coding-weekly-usage';
+usageLabel.id = 'codingUsageSummary';
+usageLabel.className = 'coding-usage-summary';
 usageLabel.hidden = true;
 el('runtimeModel').after(usageLabel);
-const usage = createCodingUsage({ api, onState: result => renderWeeklyUsage(usageLabel, result) });
+const mobileDetails = document.createElement('div');
+mobileDetails.className = 'coding-header-mobile-details';
+const mobileUsage = document.createElement('div');
+mobileUsage.className = 'coding-header-mobile-usage';
+header.append(mobileDetails, mobileUsage);
+const headerLocation = document.querySelector('.wa-header-location');
+const headerPresence = document.querySelector('.wa-header-presence');
+const mobileHeader = matchMedia('(max-width: 640px)');
+function arrangeHeader() {
+    if (mobileHeader.matches) {
+        mobileDetails.append(headerLocation, el('runtimeModel'));
+        mobileUsage.append(usageLabel, headerPresence);
+    } else {
+        document.querySelector('.wa-header-info').append(headerLocation);
+        runtimeDetails.append(el('runtimeModel'), usageLabel, headerPresence);
+    }
+}
+mobileHeader.addEventListener('change', arrangeHeader);
+arrangeHeader();
+const usage = createCodingUsage({ api, onState: result => {
+    renderHeaderUsage(usageLabel, result);
+    if (/^\/status\s*$/u.test(el('cmd').value)) autocomplete.renderSuggestions();
+} });
 let usageModel;
 const modelStatus = createCodingModelStatus({ api, onState: state => {
     if (usageModel !== state.current) { usageModel = state.current; usage.invalidate(); }
-    el('runtimeModel').textContent = state.current || '';
+    el('runtimeModel').textContent = state.current ? `${state.current}${state.effort ? ` · ${state.effort}` : ''}` : '';
+    el('runtimeModel').title = el('runtimeModel').textContent;
     el('runtimeModel').hidden = !state.current;
     modelPicker.setState(state);
 } });
 const modelProvider = createCodingModelsProvider({ api });
-const autocomplete = createComposerAutocomplete({ cmdInput: el('cmd') }, { providers: [modelProvider, usage.provider], positionStrategy: 'viewport' });
+codingFiles = createCodingFiles({ composer, input: el('cmd'), sessionId: () => sessionId,
+    refreshProof: () => request('/webtty/live-sessions', null, false) });
+const autocomplete = createComposerAutocomplete({ cmdInput: el('cmd') }, {
+    providers: [modelProvider, usage.provider, codingFiles.provider], positionStrategy: 'viewport',
+    onSelectionApplied: codingFiles.onSelectionApplied,
+});
 const modelPicker = createCodingModelPicker({
     composer: document.querySelector('.wa-composer-main'), input: el('cmd'), provider: modelProvider,
     onSelect: changeModel, onLogin: openLogin, onOpen: () => {
@@ -124,6 +166,7 @@ const modelPicker = createCodingModelPicker({
 });
 el('cmd').addEventListener('keydown', event => autocomplete.handleKeydown(event), true);
 el('cmd').addEventListener('input', () => {
+    codingFiles.onInputChange();
     autocomplete.onInputChange();
     if (/^\/model(?:\s|$)/u.test(el('cmd').value)
         && capabilities?.commands?.find(command => command.name === 'model')?.persistence === 'agent-default') {
@@ -157,7 +200,12 @@ async function poll() {
                 if (!retained.has(node.dataset.messageId)) { shown.delete(node.dataset.messageId); node.remove(); }
             });
         }
-        el('titleBar').textContent = `${state.codingAgent} · Coding session`;
+        robotLabel.textContent = state.robotName || state.robot || savedLink?.robot || '';
+        robotLabel.title = robotLabel.textContent; robotLabel.hidden = !robotLabel.textContent;
+        agentLabel.textContent = state.codingAgent || '';
+        agentLabel.title = agentLabel.textContent; agentLabel.hidden = !agentLabel.textContent;
+        el('titleBar').textContent = state.title || 'New session';
+        el('titleBar').title = el('titleBar').textContent;
         for (const message of state.messages) {
             if (shown.get(message.id) === message.text) continue;
             if (shown.has(message.id) && message.role === 'assistant') {
@@ -233,12 +281,12 @@ function showTermination({ reason, closure }) {
 function commandHelp(text) {
     const name = text.trim().split(/\s/u)[0].slice(1);
     const command = capabilities?.commands?.find(entry => entry.name === name || entry.nativeCommand === `/${name}`);
-    notice.textContent = name === 'model' || command?.name === 'model' ? 'Use /model to browse models, or /model <id> to select one.'
+    notice.textContent = name === 'model' || command?.name === 'model' ? 'Use /model to browse models, or /model <id> [effort|default] to select one.'
         : name === 'help' ? 'Use /model to choose a model and /status to view usage limits. Open terminal for approvals and provider login.'
         : command ? `${command.name === 'login' ? 'Provider login' : 'Model selection'} uses the native interface.${command.nativeCommand ? ` Open the terminal and run ${command.nativeCommand}.` : capabilities?.terminalMode === 'simplified' ? ' Run the original agent CLI to configure it, then reopen the session.' : ' Open the terminal to configure it.'}`
             : 'Native slash commands run in the terminal. Use Open terminal; /model lists available models and /login shows setup guidance.';
 }
-async function changeModel(model) {
+async function changeModel(model, effort) {
     if (!canControl || busy || modelChanging) return false;
     modelChanging = true;
     composer.setReadyState(false);
@@ -246,9 +294,10 @@ async function changeModel(model) {
     modelProvider.refresh();
     modelStatus.invalidate();
     try {
-        const result = await api('chat-model-set', { model });
-        modelStatus.setModel(result.model);
+        const result = await api('chat-model-set', { model, ...(effort !== undefined ? { effort } : {}) });
+        modelStatus.setModel(result.model, result.effort);
         notice.textContent = result.pending ? `Model ${result.model} will be used for the next message.` : `Model changed to ${result.model}.`;
+        if (result.effort) notice.textContent += ` Effort: ${result.effort}.`;
         if (result.persistence === 'agent-default') notice.textContent += ' The agent also saved this as its default for this robot.';
         modelProvider.refresh(); autocomplete.hide();
         return true;
@@ -259,17 +308,34 @@ async function changeModel(model) {
     }
 }
 composer.setSendHandler(async text => {
-    if (!text.trim()) return false;
+    if (!text.trim() && !codingFiles.hasFiles()) return false;
+    if (text.trimStart().startsWith('/') && codingFiles.hasFiles()) {
+        notice.textContent = 'Send the attachments with a message, or remove them before using a command.'; return false;
+    }
     if (/^\/status\s*$/u.test(text)) { autocomplete.onInputChange(); return false; }
-    const modelCommand = /^\/model(?:\s+(\S+))?\s*$/u.exec(text.trim());
+    const modelCommand = /^\/model(?:\s+(\S+)(?:\s+([A-Za-z0-9_-]+))?)?\s*$/u.exec(text.trim());
     if (modelCommand) {
         if (!modelCommand[1]) { autocomplete.onInputChange(); return false; }
-        return changeModel(modelCommand[1]);
+        const [, model, effort] = modelCommand;
+        if (!effort) {
+            await modelProvider.requestSuggestions(`/model ${model} `);
+            if (modelProvider.findModel(model)?.efforts?.length) {
+                composer.setValue(`/model ${model} `); autocomplete.onInputChange(); return false;
+            }
+        }
+        return changeModel(model, effort === 'default' ? null : effort);
     }
     if (text.trimStart().startsWith('/')) { commandHelp(text); return true; }
     if (new TextEncoder().encode(text).length > 12000) { notice.textContent = 'The message is too long (maximum 12 KB).'; return false; }
+    let prepared;
+    try { prepared = await codingFiles.prepare(text); }
+    catch (error) { notice.textContent = error.message; return false; }
+    if (new TextEncoder().encode(prepared.text).length > 12000) {
+        notice.textContent = 'The message and file references are too long (maximum 12 KB).'; return false;
+    }
     try {
-        await api('chat-send', { text });
+        await api('chat-send', { text: prepared.text });
+        prepared.accept();
         modelPicker.setEnabled(false);
         notice.textContent = 'Message sent to the terminal. If it does not appear here, open the terminal to complete setup or respond to a prompt.';
         composer.setProcessingState(true);

@@ -511,7 +511,7 @@ export function createUploader({
     folderUploadInput,
     filePreviewContainer,
     attachmentContainer,
-}, { composer, toEndpoint }) {
+}, { composer, toEndpoint, fixedDestination }) {
 
     const selections = [];
     let cameraOverlay;
@@ -670,7 +670,9 @@ export function createUploader({
         const summary = mode === 'folder'
             ? `Folder: ${roots[0]?.name || 'selected folder'}`
             : `${pending.length} file${pending.length === 1 ? '' : 's'} selected`;
-        const destination = await destinationDialog.open({ roots, summary });
+        const destination = typeof fixedDestination === 'string'
+            ? { destinationPath: fixedDestination, overwriteRoots: [] }
+            : await destinationDialog.open({ roots, summary });
         if (!destination) return;
         const overwriteRoots = new Set(destination.overwriteRoots || []);
         pending.forEach((selection) => {
@@ -784,6 +786,7 @@ export function createUploader({
     });
 
     return {
+        hasFiles: () => selections.length > 0,
         getSelectedFiles: () => {
             if (!selections.length) {
                 return [];

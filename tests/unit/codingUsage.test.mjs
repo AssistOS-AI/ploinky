@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createCodingUsage, weeklyUsage, resetDescription } from '../../cli/server/webchat/codingUsage.js';
+import { createCodingUsage, headerUsage, renderHeaderUsage, resetDescription } from '../../cli/server/webchat/codingUsage.js';
 
 const now = Date.parse('2027-01-01T10:00:00Z');
 const row = { label: 'Weekly', remainingPercent: 52, remaining: null, period: 'weekly', headerEligible: true, resetsAt: now + 86400000 };
@@ -24,14 +24,27 @@ test('/status opens informational autocomplete rows and fetches only the read-on
     assert.deepEqual(calls, ['chat-usage']);
 });
 
-test('header shows weekly data only; expired, stale, ambiguous, missing and monthly limits remain hidden', () => {
-    assert.equal(weeklyUsage(ready, now).remainingPercent, 52);
-    for (const change of [{ period: 'other' }, { period: 'monthly' }, { headerEligible: false }, { remainingPercent: null }, { resetsAt: now - 1 }]) {
-        assert.equal(weeklyUsage({ ...ready, limits: [{ ...row, ...change }] }, now), null);
+test('header hides short, expired, stale, ambiguous and missing limits', () => {
+    assert.equal(headerUsage(ready, now).remainingPercent, 52);
+    for (const change of [{ period: 'other' }, { headerEligible: false }, { remainingPercent: null }, { resetsAt: now - 1 }]) {
+        assert.equal(headerUsage({ ...ready, limits: [{ ...row, ...change }] }, now), null);
     }
-    assert.equal(weeklyUsage({ ...ready, fetchedAt: now - 120001 }, now), null);
-    assert.equal(weeklyUsage(null, now), null);
+    assert.equal(headerUsage({ ...ready, fetchedAt: now - 120001 }, now), null);
+    assert.equal(headerUsage(null, now), null);
     assert.match(resetDescription(null, now), /unavailable/);
+});
+
+test('header prefers weekly limits and falls back to explicitly labeled monthly limits', () => {
+    const monthly = { ...row, label: 'Monthly Vibe allowance', period: 'monthly', remainingPercent: 23.8 };
+    assert.equal(headerUsage({ ...ready, limits: [monthly, row] }, now).period, 'weekly');
+    const result = { ...ready, limits: [monthly, { ...row, period: 'other', remainingPercent: 1 }] };
+    assert.equal(headerUsage(result, now).period, 'monthly');
+    const element = {};
+    renderHeaderUsage(element, { ...result, fetchedAt: Date.now(), limits: [{ ...monthly, resetsAt: Date.now() + 86400000 }] });
+    assert.equal(element.hidden, false);
+    assert.match(element.textContent, /^Monthly: 23.8% left/);
+    assert.match(element.title, /Monthly Vibe allowance/);
+    assert.equal(headerUsage({ ...ready, limits: [monthly, { ...row, remainingPercent: null }] }, now), null);
 });
 
 test('stale requests cannot restore the previous model limits, and native failures stay in the contextual menu', async () => {

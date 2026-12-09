@@ -11,9 +11,10 @@ export function resetDescription(resetsAt, now = Date.now()) {
     return `Resets in ${duration}`;
 }
 
-export function weeklyUsage(result, now = Date.now()) {
+export function headerUsage(result, now = Date.now()) {
     if (result?.usageState !== 'ready' || !finite(result.fetchedAt) || now - result.fetchedAt > 120000) return null;
-    return result.limits.filter(row => row.period === 'weekly' && row.headerEligible === true
+    const period = result.limits.some(row => row.period === 'weekly' && row.headerEligible === true) ? 'weekly' : 'monthly';
+    return result.limits.filter(row => row.period === period && row.headerEligible === true
         && finite(row.remainingPercent) && (row.resetsAt === null || row.resetsAt > now))
         .sort((a, b) => a.remainingPercent - b.remainingPercent)[0] || null;
 }
@@ -64,9 +65,9 @@ export function createCodingUsage({ api, onState = () => {}, now = Date.now }) {
     return { refresh, invalidate, provider };
 }
 
-export function renderWeeklyUsage(element, result) {
-    const row = weeklyUsage(result);
+export function renderHeaderUsage(element, result) {
+    const row = headerUsage(result);
     element.hidden = !row;
-    element.textContent = row ? `Weekly: ${percent(row.remainingPercent)} · ${resetDescription(row.resetsAt)}` : '';
+    element.textContent = row ? `${row.period === 'weekly' ? 'Weekly' : 'Monthly'}: ${percent(row.remainingPercent)} · ${resetDescription(row.resetsAt)}` : '';
     element.title = row ? `${row.label}. Use /status for all limits.` : '';
 }

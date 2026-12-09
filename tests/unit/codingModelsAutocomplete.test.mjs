@@ -1,6 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createCodingModelsProvider } from '../../cli/server/webchat/autocompleteProviders/codingModels.js';
+import { createCodingModelsProvider, modelEffortSuggestions } from '../../cli/server/webchat/autocompleteProviders/codingModels.js';
+
+test('model completions reuse the Copilot argument menu only for supported efforts', async () => {
+    const models = [{ id: 'vendor/reasoner', efforts: ['low', 'high'] }, { id: 'vendor/plain' }];
+    const provider = createCodingModelsProvider({ api: async (_action, { query }) => ({
+        models: models.filter(row => row.id.includes(query)), nextOffset: null }) });
+    await provider.requestSuggestions('/model');
+    const [reasoning, plain] = provider.getSuggestions('/model');
+    assert.equal(reasoning.keepMenuOpen, true);
+    assert.equal(plain.keepMenuOpen, false);
+    assert.deepEqual(provider.getSuggestions('/model vendor/reasoner ').map(row => row.effort), [null, 'low', 'high']);
+    assert.equal(provider.getSuggestions('/model vendor/reasoner h')[0].insertText, '/model vendor/reasoner high ');
+    assert.deepEqual(provider.getSuggestions('/model vendor/plain '), []);
+    provider.refresh();
+    await provider.requestSuggestions('/model vendor/reasoner ');
+    assert.equal(provider.getSuggestions('/model vendor/reasoner ').length, 3);
+    assert.equal(modelEffortSuggestions(models[0])[0].effort, null);
+});
 
 test('typing coalesces catalog requests, appends pages, and ignores stale search replies', async () => {
     const calls = [], pending = new Map();
