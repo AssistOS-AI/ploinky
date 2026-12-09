@@ -70,7 +70,8 @@ test('read uses only the authorized terminal identity and survives repeated read
 test('chat header uses the matching saved session and robot name, caches reads and refreshes titles', async () => {
     const f = fixture();
     const saved = { id: 'native', robotId: 'robot', codingAgent: 'agent',
-        launchIds: ['00000000-0000-0000-0000-000000000000'], title: 'Review project' };
+        launchIds: ['00000000-0000-0000-0000-000000000000'], title: 'Review project', createdAt: 1800000000000 };
+    f.session.createdAt = saved.createdAt + 86400000;
     f.reply({ cursor: 100, events: [], robots: [{ id: 'robot', name: 'My robot' }], sessions: [
         { ...saved, robotId: 'other', title: 'Wrong robot' },
         { ...saved, codingAgent: 'other', title: 'Wrong agent' }, saved,
@@ -78,11 +79,24 @@ test('chat header uses the matching saved session and robot name, caches reads a
     const first = await f.call('chat-state');
     assert.equal(first.robotName, 'My robot');
     assert.equal(first.title, 'Review project');
+    assert.equal(first.createdAt, saved.createdAt, 'use the indexed conversation creation time, not the resumed process time');
     await f.call('chat-state');
     assert.equal(f.calls.filter(([operation]) => operation === 'robots').length, 1);
     f.session.codingChat.nextHeaderRead = 0;
     saved.title = 'Updated title';
     assert.equal((await f.call('chat-state')).title, 'Updated title');
+});
+
+test('chat header supplies a stable creation time before a native title exists', async () => {
+    const f = fixture();
+    f.session.createdAt = 1800000000000;
+    assert.equal((await f.call('chat-state')).createdAt, f.session.createdAt);
+    f.session.codingChat.nextHeaderRead = 0;
+    f.reply({ cursor: 100, events: [], sessions: [{ id: 'native', robotId: 'robot', codingAgent: 'agent',
+        launchIds: ['00000000-0000-0000-0000-000000000000'], title: 'Untitled conversation', createdAt: 1700000000000 }] });
+    const state = await f.call('chat-state');
+    assert.equal(state.createdAt, 1700000000000);
+    assert.equal(state.title, 'Untitled conversation');
 });
 
 test('messages target the same process, record the user and reset its timer; no duplicate retry', async () => {
@@ -163,6 +177,87 @@ test('slash commands cannot become prompts or credentials; interrupt does not cl
     assert.equal(f.calls.some(([operation]) => operation === 'input'), false);
     assert.deepEqual(await f.call('chat-interrupt'), { ok: true, interruptRequested: true, stoppedConfirmed: false });
     assert.equal(f.calls.find(([operation]) => operation === 'input')[2], '\x1b');
+});
+
+test('native controls send and stop the authorized conversation without terminal keystrokes', async () => {
+    const f = fixture();
+    f.reply({ cursor: 0, events: [], capabilities: { sessionControl: 'protocol' } });
+    await f.call('chat-state');
+    f.reply({ ok: true, supported: true, submitted: true });
+    assert.equal((await f.call('chat-send', { text: 'List files' })).submitted, true);
+    assert.deepEqual(f.calls.find(([operation]) => operation === 'control')[1], {
+        robot: 'robot', codingAgent: 'agent', directory: 'project',
+        observationId: '00000000-0000-0000-0000-000000000000', request: { action: 'send', text: 'List files' },
+    });
+    assert.equal(f.session.codingChat.awaitingObservation, true);
+    f.reply({ ok: true, supported: true, stoppedConfirmed: false });
+    assert.equal((await f.call('chat-interrupt')).stoppedConfirmed, false);
+    assert.equal(f.session.codingChat.awaitingObservation, true, 'acknowledgement alone is not completion');
+    f.reply({ ok: true, supported: true, stoppedConfirmed: true });
+    assert.equal((await f.call('chat-interrupt')).stoppedConfirmed, true);
+    assert.equal(f.session.codingChat.awaitingObservation, false);
+    assert.ok(!f.calls.some(([operation]) => operation === 'input'));
+    assert.equal(f.calls.filter(([operation]) => operation === 'timer').length, 1);
+});
+
+test('native input falls back only on explicit unsupported, never after an uncertain failure', async () => {
+    for (const supported of [false, undefined]) {
+        const f = fixture();
+        f.reply({ cursor: 0, events: [], capabilities: { sessionControl: 'protocol' } });
+        await f.call('chat-state');
+        f.reply(supported === false ? { ok: true, supported } : { ok: false, message: 'Delivery uncertain' });
+        if (supported === false) {
+            await f.call('chat-send', { text: 'first prompt' });
+            assert.equal(f.calls.filter(([operation]) => operation === 'input').length, 1);
+        } else {
+            await assert.rejects(f.call('chat-send', { text: 'first prompt' }), /Delivery uncertain/);
+            assert.ok(!f.calls.some(([operation]) => operation === 'input'));
+            await assert.rejects(f.call('chat-send', { text: 'retry' }), /previous message/);
+        }
+    }
+});
+
+test('native cancellation clears only its active turn and adds no error bubble', () => {
+    const state = { messages: [], pending: null };
+    mergeChatEvents(state, [prompt, { type: 'cancelled', sessionId: 'native', turnId: 'old' }]);
+    assert.equal(state.pending, prompt);
+    mergeChatEvents(state, [{ type: 'cancelled', sessionId: 'native', turnId: 'turn1' }]);
+    assert.equal(state.pending, null);
+    assert.equal(state.messages.length, 1);
+    assert.equal(state.messages[0].role, 'user');
+});
+
+test('cancellation racing native delivery waits for that session send before requesting stop', async () => {
+    const f = fixture();
+    f.session.codingChat = { initialized: true, messages: [], capabilities: { sessionControl: 'protocol' } };
+    let accept;
+    const requests = [];
+    const api = async (operation, body) => {
+        assert.equal(operation, 'control'); requests.push(body.request.action);
+        if (body.request.action === 'send') await new Promise(resolve => { accept = resolve; });
+        return { ok: true, supported: true, submitted: true, stoppedConfirmed: true };
+    };
+    const call = (action, text) => codingChat({ ...f, manager: f.manager, body: { id, action, text },
+        dir: 'project', provider: 'provider', api });
+    const sending = call('chat-send', 'hi');
+    await new Promise(resolve => setImmediate(resolve));
+    const stopping = call('chat-interrupt');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(requests, ['send']);
+    accept();
+    await sending;
+    assert.equal((await stopping).stoppedConfirmed, true);
+    assert.deepEqual(requests, ['send', 'interrupt']);
+    assert.equal(f.session.codingChat.awaitingObservation, false);
+});
+
+test('native control requires current input ownership before calling the adapter', async () => {
+    const f = fixture();
+    f.session.codingChat = { initialized: true, messages: [], capabilities: { sessionControl: 'protocol' } };
+    f.manager.authorize = async () => { throw new Error('owner required'); };
+    await assert.rejects(f.call('chat-interrupt'), /owner required/);
+    await assert.rejects(f.call('chat-send', { text: 'hi' }), /owner required/);
+    assert.ok(!f.calls.some(([operation]) => operation === 'control'));
 });
 
 test('only final native answers enter bounded history, with turn-aware completion', () => {

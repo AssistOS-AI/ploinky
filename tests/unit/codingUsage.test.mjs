@@ -39,7 +39,7 @@ test('header prefers weekly limits and falls back to explicitly labeled monthly 
     assert.equal(headerUsage({ ...ready, limits: [monthly, row] }, now).period, 'weekly');
     const result = { ...ready, limits: [monthly, { ...row, period: 'other', remainingPercent: 1 }] };
     assert.equal(headerUsage(result, now).period, 'monthly');
-    const element = {};
+    const element = { setAttribute(name, value) { this[name] = value; } };
     renderHeaderUsage(element, { ...result, fetchedAt: Date.now(), limits: [{ ...monthly, resetsAt: Date.now() + 86400000 }] });
     assert.equal(element.hidden, false);
     assert.match(element.textContent, /^Monthly: 23.8% left/);
@@ -53,7 +53,7 @@ test('stale requests cannot restore the previous model limits, and native failur
     const usage = createCodingUsage({ now: () => now, onState: state => states.push(state), api: () => new Promise(r => { resolve = r; }) });
     const pending = usage.refresh();
     usage.invalidate(); resolve(ready); await pending;
-    assert.deepEqual(states, [null]);
+    assert.deepEqual(states, [{ usageState: 'loading', limits: [], fetchedAt: now }, null]);
     const failed = createCodingUsage({ api: async () => { throw new Error('private provider response'); } });
     await failed.provider.requestSuggestions('/status');
     assert.match(failed.provider.getSuggestions('/status')[0].label, /temporarily unavailable/);

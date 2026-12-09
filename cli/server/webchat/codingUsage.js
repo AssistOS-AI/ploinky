@@ -42,6 +42,7 @@ export function createCodingUsage({ api, onState = () => {}, now = Date.now }) {
             nextRead = now() + 60000;
             onState(result);
         })();
+        if (!result) onState(empty('loading'));
         try { await pending; } finally { if (version === generation) pending = null; }
     }
     const provider = {
@@ -66,8 +67,10 @@ export function createCodingUsage({ api, onState = () => {}, now = Date.now }) {
 }
 
 export function renderHeaderUsage(element, result) {
+    const loading = result?.usageState === 'loading';
     const row = headerUsage(result);
-    element.hidden = !row;
-    element.textContent = row ? `${row.period === 'weekly' ? 'Weekly' : 'Monthly'}: ${percent(row.remainingPercent)} · ${resetDescription(row.resetsAt)}` : '';
+    element.setAttribute('aria-busy', String(loading));
+    element.hidden = !loading && !row;
+    element.textContent = loading ? 'Loading usage' : row ? `${row.period === 'weekly' ? 'Weekly' : 'Monthly'}: ${percent(row.remainingPercent)} · ${resetDescription(row.resetsAt)}` : '';
     element.title = row ? `${row.label}. Use /status for all limits.` : '';
 }

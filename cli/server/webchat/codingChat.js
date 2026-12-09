@@ -9,6 +9,7 @@ import { createCodingModelPicker } from './codingModelPicker.js';
 import { createCodingModelStatus } from './codingModelStatus.js';
 import { createCodingUsage, renderHeaderUsage } from './codingUsage.js';
 import { createCodingFiles } from './codingFiles.js';
+import { codingSessionTitle } from './codingSessionTitle.js';
 import { codingChatLink, codingChatOpenRequest, codingChatUrl, codingChatLinkFromUrl } from './codingChatLink.js';
 
 const el = id => document.getElementById(id);
@@ -26,6 +27,8 @@ let capabilities = null;
 let polling = false;
 let pollTimer;
 let busy = false;
+let agentBusy = false;
+const pendingMessages = [];
 let canControl = false;
 let modelChanging = false;
 let loginOpening = false;
@@ -92,6 +95,13 @@ function status(text, error = false) {
     el('statusText').textContent = text;
     el('headerAvatar').className = `wa-header-avatar ${error ? 'offline' : 'online'}`;
 }
+function updateActivity() {
+    if (terminalEnded || stopped) return;
+    busy = agentBusy || pendingMessages.length > 0;
+    composer.setProcessingState(busy && canControl);
+    modelPicker.setEnabled(canControl && !busy && !loginOpening);
+    if (busy) messages.showTypingIndicator(); else messages.hideTypingIndicator();
+}
 async function request(url, body, retryProof = true, timeout = 20000) {
     const response = await fetch(url, { method: body ? 'POST' : 'GET', credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(timeout),
         ...(body ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}) });
@@ -104,6 +114,7 @@ async function request(url, body, retryProof = true, timeout = 20000) {
         const error = new Error(result.message || (response.status === 401 ? 'Sign in again, then reopen this coding session.'
             : response.status === 403 ? 'You no longer have permission to use this session.'
                 : body?.action === 'chat-login' ? 'Could not open the sign-in terminal. Try Sign in required again.'
+                    : ['chat-models', 'chat-model-state', 'chat-model-set'].includes(body?.action) ? 'Model controls are temporarily unavailable. Try again shortly.'
                     : 'The session is unavailable. Reopen it from Coding sessions.'));
         error.status = response.status;
         throw error;
@@ -204,7 +215,7 @@ async function poll() {
         robotLabel.title = robotLabel.textContent; robotLabel.hidden = !robotLabel.textContent;
         agentLabel.textContent = state.codingAgent || '';
         agentLabel.title = agentLabel.textContent; agentLabel.hidden = !agentLabel.textContent;
-        el('titleBar').textContent = state.title || 'New session';
+        el('titleBar').textContent = codingSessionTitle(state);
         el('titleBar').title = el('titleBar').textContent;
         for (const message of state.messages) {
             if (shown.get(message.id) === message.text) continue;
@@ -213,21 +224,27 @@ async function poll() {
                 shown.set(message.id, message.text);
                 continue;
             }
+            if (message.role === 'user') {
+                const index = pendingMessages.findIndex(pending => pending.text.trim() === message.text.trim());
+                if (index >= 0) {
+                    const [pending] = pendingMessages.splice(index, 1);
+                    pending.observed = true;
+                    pending.delivery.remove();
+                }
+            }
             shown.set(message.id, message.text);
             const options = { messageId: message.id, forceNew: true };
             if (message.role === 'user') messages.addClientMsg(message.text, options);
             else messages.addServerMsg(message.text, options);
         }
-        busy = state.busy;
+        agentBusy = state.busy;
         canControl = state.canControl !== false;
         composer.setReadyState(canControl && !modelChanging);
-        modelPicker.setEnabled(canControl && !busy && !loginOpening);
+        updateActivity();
         if (!modelChanging && !document.hidden) void modelStatus.refresh();
         if (!document.hidden) void usage.refresh();
-        composer.setProcessingState(state.busy && state.canControl !== false);
         if (state.canControl === false) notice.textContent = 'Read-only session. Only its owner can send messages.';
-        if (state.busy) messages.showTypingIndicator(); else messages.hideTypingIndicator();
-        status(state.awaitingObservation ? 'Waiting for agent' : state.busy ? 'Working' : 'Connected');
+        status(state.awaitingObservation ? 'Waiting for agent' : busy ? 'Working' : 'Connected');
         terminalButton.disabled = false;
         el('connBanner').classList.remove('show');
     } catch (error) {
@@ -245,6 +262,7 @@ async function poll() {
 }
 
 function showTermination({ reason, closure }) {
+    notice.classList.add('coding-chat-notice-warning');
     busy = false;
     canControl = false;
     modelPicker.setEnabled(false);
@@ -333,21 +351,43 @@ composer.setSendHandler(async text => {
     if (new TextEncoder().encode(prepared.text).length > 12000) {
         notice.textContent = 'The message and file references are too long (maximum 12 KB).'; return false;
     }
+    const pending = { text: prepared.text, observed: false,
+        delivery: messages.addClientMsg(prepared.text, { pending: true }) };
+    pendingMessages.push(pending);
+    notice.textContent = defaultNotice;
+    updateActivity();
+    status('Working');
     try {
         await api('chat-send', { text: prepared.text });
         prepared.accept();
-        modelPicker.setEnabled(false);
-        notice.textContent = 'Message sent to the terminal. If it does not appear here, open the terminal to complete setup or respond to a prompt.';
-        composer.setProcessingState(true);
+        pending.delivery.markSent();
         void poll();
         return true;
     } catch (error) {
+        if (pending.observed) { prepared.accept(); return true; }
+        const index = pendingMessages.indexOf(pending);
+        if (index >= 0) pendingMessages.splice(index, 1);
+        pending.delivery.remove();
+        updateActivity();
+        if (!terminalEnded && !stopped) status(busy ? 'Working' : 'Connected');
         notice.textContent = `${error.message} Check the terminal before sending again; delivery may have occurred.`;
         return false;
     }
 });
 composer.setCancelHandler(async () => {
-    try { await api('chat-interrupt'); notice.textContent = 'Stop requested. Open the terminal if the agent needs attention.'; }
+    const cancelling = [...pendingMessages];
+    try {
+        const result = await api('chat-interrupt');
+        await poll();
+        if (result.stoppedConfirmed) {
+            for (const pending of cancelling) {
+                const index = pendingMessages.indexOf(pending);
+                if (index >= 0) { pendingMessages.splice(index, 1); pending.delivery.remove(); }
+            }
+            updateActivity();
+        }
+        notice.textContent = result.stoppedConfirmed ? 'Generation stopped.' : 'Stop requested. Waiting for the agent to stop.';
+    }
     catch (error) { notice.textContent = error.message; }
 });
 async function openLogin() {

@@ -4,7 +4,7 @@ import { WEBCHAT_MODULE_PRELOADS } from '../handlers/webchat/modulePreload.js';
 
 const root = new URL('../webchat/', import.meta.url);
 export const CODING_CHAT_ASSETS = Object.fromEntries([
-    ...WEBCHAT_MODULE_PRELOADS, 'codingChat.js', 'codingFiles.js', 'codingChatLink.js', 'codingModelPicker.js', 'codingModelStatus.js', 'codingUsage.js', 'autocompleteProviders/codingModels.js', 'webchat.css', 'conversation.css', 'logMarkdown.css',
+    ...WEBCHAT_MODULE_PRELOADS, 'codingChat.js', 'codingFiles.js', 'codingSessionTitle.js', 'codingChatLink.js', 'codingModelPicker.js', 'codingModelStatus.js', 'codingUsage.js', 'autocompleteProviders/codingModels.js', 'webchat.css', 'conversation.css', 'logMarkdown.css',
 ].map(name => [`chat/${name}`, { path: fileURLToPath(new URL(name, root)),
     type: name.endsWith('.css') ? 'text/css; charset=utf-8' : 'application/javascript; charset=utf-8' }]));
 

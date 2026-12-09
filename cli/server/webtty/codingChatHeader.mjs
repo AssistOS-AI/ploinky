@@ -11,5 +11,6 @@ export async function resolveCodingChatHeader({ session, state, profile, dir, ap
         profileId: session.profile.id, nativeSessionId: session.codingNativeSessionId || state.link?.conversation,
     }));
     state.robotName = label(robot?.name) || label(saved?.robotName) || state.robotName || profile[1];
-    if (saved && saved.title !== saved.id) state.title = label(saved.title);
+    if (saved) state.title = saved.title !== saved.id ? label(saved.title) : '';
+    state.createdAt = saved?.createdAt || state.createdAt || session.createdAt;
 }

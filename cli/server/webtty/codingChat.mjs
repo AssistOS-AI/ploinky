@@ -14,10 +14,14 @@ function trimHistory(state) {
 
 export function mergeChatEvents(state, events) {
     for (const event of events) {
-        if (!event || !['prompt', 'answer', 'error', 'text-delta', 'text-snapshot'].includes(event.type)
+        if (!event || !['prompt', 'answer', 'error', 'cancelled', 'text-delta', 'text-snapshot'].includes(event.type)
             || ![event.sessionId, event.turnId].every(validId)
             || event.messageId !== undefined && !validId(event.messageId)
-            || event.type !== 'error' && (typeof event.text !== 'string' || Buffer.byteLength(event.text) > 65536)) continue;
+            || !['error', 'cancelled'].includes(event.type) && (typeof event.text !== 'string' || Buffer.byteLength(event.text) > 65536)) continue;
+        if (event.type === 'cancelled') {
+            if (state.pending?.sessionId === event.sessionId && state.pending?.turnId === event.turnId) state.pending = null;
+            continue;
+        }
         const id = eventId(event);
         const previous = state.messages.find(message => message.id === id);
         if (['text-delta', 'text-snapshot'].includes(event.type)) {
@@ -75,6 +79,17 @@ async function activeCodingChat({ manager, req, routePlan, body, dir, provider, 
     if (!profile) throw fail('This terminal has no chat observation channel. Reopen the saved session to use WebChat.');
     if (body.action === 'chat-login') return openCodingLogin({ manager, req, routePlan, profile, dir, provider, api, authorize });
     const state = session.codingChat ||= { cursor: 0, pending: null, messages: [], awaitingObservation: false };
+    const control = async request => {
+        if (state.capabilities?.sessionControl !== 'protocol') return { supported: false };
+        await authorize();
+        const result = await api('control', { robot: profile[1], codingAgent: profile[2], directory: dir,
+            observationId: profile[3], request });
+        await authorize();
+        if (result.ok !== true || typeof result.supported !== 'boolean') {
+            throw fail(result.message || 'The agent did not confirm the request. Check the session before retrying.');
+        }
+        return result;
+    };
     if (['chat-models', 'chat-model-set', 'chat-model-state', 'chat-usage'].includes(body.action)) {
         if (body.action === 'chat-model-set' && (state.pending || state.awaitingObservation)) {
             throw fail('Wait for the current turn to finish before changing model.');
@@ -121,11 +136,22 @@ async function activeCodingChat({ manager, req, routePlan, body, dir, provider, 
         const canControl = manager.controls(session, browserPrincipal(lease.mode, lease.userId));
         return { ok: true, canControl, messages: state.messages, busy: Boolean(state.pending || state.awaitingObservation),
             awaitingObservation: state.awaitingObservation, truncated: state.truncated === true,
-            codingAgent: profile[2], robot: profile[1], robotName: state.robotName, title: state.title || '',
+            codingAgent: profile[2], robot: profile[1], robotName: state.robotName, title: state.title || '', createdAt: state.createdAt,
             capabilities: state.capabilities, historyStatus: state.historyStatus,
             link: state.link };
     }
     if (body.action === 'chat-interrupt') {
+        // A stop racing a send must reach the native process after that send was admitted.
+        if (state.sending) await state.sending.catch(() => {});
+        const pending = state.pending, submittedText = state.submittedText;
+        const result = await control({ action: 'interrupt' });
+        if (result.supported) {
+            if (result.stoppedConfirmed === true && state.delivery === 'native' && state.submittedText === submittedText) {
+                state.awaitingObservation = false; state.submittedText = null;
+            }
+            if (result.stoppedConfirmed === true && state.pending === pending) state.pending = null;
+            return { ok: true, interruptRequested: true, stoppedConfirmed: result.stoppedConfirmed === true };
+        }
         if (session.codingInterruptInput !== '\u001b') throw fail('Stop is unavailable here. Open the terminal.');
         await manager.input(session, session.codingInterruptInput, req);
         // Cancellation is requested, never inferred from a successfully written key.
@@ -140,6 +166,19 @@ async function activeCodingChat({ manager, req, routePlan, body, dir, provider, 
     // Mark before delivery: a lost response must not invite automatic duplicate submission.
     state.awaitingObservation = true;
     state.submittedText = body.text;
+    state.delivery = 'native';
+    state.sending = control({ action: 'send', text: body.text });
+    let result;
+    try { result = await state.sending; }
+    finally { state.sending = null; }
+    if (result.supported) {
+        if (result.submitted !== true) throw fail('The agent did not acknowledge the message.');
+        manager.codingTimers?.userInput(session, input);
+        manager.codingMetadata?.used(session, req, manager.codingTimers?.records?.get(session.id)?.nativeId, false);
+        manager.touch?.(session);
+        return { ok: true, submitted: true };
+    }
+    state.delivery = 'terminal';
     manager.codingTimers?.userInput(session, input);
     await manager.input(session, input, req);
     return { ok: true, submitted: true };
