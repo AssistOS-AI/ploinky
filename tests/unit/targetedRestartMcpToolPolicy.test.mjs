@@ -201,7 +201,8 @@ test('a restart without new tools leaves the published policy bytes alone', asyn
 
 test('a seed that cannot be computed or is refused warns and still reopens the route', async () => {
     const failures = {
-        // The mcp-config or the policy source cannot be read.
+        // The policy source cannot be read. (A missing or unparsable
+        // mcp-config has no defaults at all, as at Router start.)
         unreadable: { seedMcpToolPolicy() { throw new Error('mcp-config unreadable'); } },
         // A seed that would change a published entry is refused by the prepare.
         refused: { seedMcpToolPolicy() {
@@ -245,7 +246,7 @@ test('a withdrawn replacement refuses any policy change beyond its own new tool 
         const selector = edge.readEdgeRoutingSelection(options).selector;
         assert.throws(() => edge.withEdgeGenerationApplyLock((applyLockCapability) => edge.prepareWithdrawnReplacementEdgeRoutingGeneration({
             ...options, containerName: container('alpha'), agents: active().generation.agents, policy, applyLockCapability,
-        })), (error) => error.code === 'EDGE_WITHDRAWAL_NOT_SUBSET', label);
+        })), (error) => error.code === 'EDGE_WITHDRAWAL_POLICY_NOT_SUBSET', label);
         assert.deepEqual(edge.readEdgeRoutingSelection(options).selector, selector, `${label}: nothing selected`);
         assert.equal(edge.readEdgeRoutingPreparationOwner(options), null, `${label}: no preparation left`);
     }

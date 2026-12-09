@@ -4113,7 +4113,7 @@ const REPLACEMENT_IDENTITY_FIELDS = Object.freeze(['instanceId', 'enableGenerati
 function assertOwnToolDefaultsOnly(predecessor, candidate, routeKeys) {
     const refuse = (detail) => edgeError(
         `withdrawn replacement may only add MCP tool defaults of its own routes (${detail})`,
-        'EDGE_WITHDRAWAL_NOT_SUBSET',
+        'EDGE_WITHDRAWAL_POLICY_NOT_SUBSET',
     );
     try {
         validatePolicy(candidate);

@@ -281,7 +281,7 @@ function restartToolPolicy(transition, route, seed) {
   try {
     const seeded = seed({ routeKey: transition.routeKey, route, containerName: transition.containerName });
     if (!seeded) return null;
-    console.log(`[edge] '${transition.routeKey}' publishes the default MCP policy of its new tools: ${seeded.added.map((entry) => entry.tool).join(', ')}`);
+    console.log(`[edge] '${transition.routeKey}' adds the default MCP policy of its new tools to the successor's generation: ${seeded.added.map((entry) => entry.tool).join(', ')}`);
     return seeded.document;
   } catch (error) {
     warnUnseededTools(transition, error);
@@ -328,8 +328,8 @@ function reopenTargetedRoute(transition, buildRoute, result, {
     try {
       prepared = prepare(policy);
     } catch (error) {
-      // A refused seed is retried without it; any other refusal recurs.
-      if (!policy || error?.code !== 'EDGE_WITHDRAWAL_NOT_SUBSET') throw error;
+      // Only a refused seed is retried without it.
+      if (!policy || error?.code !== 'EDGE_WITHDRAWAL_POLICY_NOT_SUBSET') throw error;
       warnUnseededTools(transition, error);
       prepared = prepare(null);
     }
