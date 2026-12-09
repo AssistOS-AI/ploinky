@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { isCanaryRecord } from '../sandbox/canaryRecord.mjs';
 import {
@@ -12,9 +13,12 @@ import {
   edgeWithdrawalRefusalDisposition,
   loadActiveEdgeRoutingGeneration,
   prepareWithdrawnReplacementEdgeRoutingGeneration,
+  resolveEdgeGenerationPaths,
   withEdgeGenerationApplyLock,
 } from '../sandbox/edgeGeneration.js';
 import { retireRuntimeCandidate } from '../sandbox/runtimeCandidateStore.js';
+import { FileSystemPolicyStateStore } from '../server/policy/FileSystemPolicyStateStore.js';
+import { seedRouteToolPolicy } from '../server/policy/routeToolPolicySeed.js';
 import { TargetedLifecycleRefusal, findTargetedRefusal, withdrawnTargetFailure } from '../sandbox/targetedLifecycle.mjs';
 import {
   mergeRoutingConfig,
@@ -255,9 +259,40 @@ function withdrawTargetedRoute({ containerName, routeKey, repoName, shortAgentNa
   });
 }
 
+/**
+ * The policy document with the MCP tool defaults of the restarted route that
+ * have no entry yet (an updated repository can add tools), read from the
+ * current policy source under the caller's apply lock; `null` when none is
+ * missing. The restart publishes it with its successor (DS016).
+ */
+export function seedRestartedRouteToolPolicy({ routeKey, route }) {
+  const document = JSON.parse(fs.readFileSync(resolveEdgeGenerationPaths().policyFile, 'utf8'));
+  return seedRouteToolPolicy({ document, routeKey, route, actor: 'ploinky:restart' });
+}
+
+// A seed that cannot be computed or published never blocks the reopen: it is
+// reported, and the new tools stay denied (fail closed) until a later seed.
+function warnUnseededTools(transition, error) {
+  console.warn(`[edge] '${transition.routeKey}' restarted without the default MCP policy of its new tools: ${error?.message || error}. `
+    + 'Tools without a policy entry stay denied ("Access denied") until a whole ploinky restart or a new enable of the agent seeds them.');
+}
+
+function restartToolPolicy(transition, route, seed) {
+  try {
+    const seeded = seed({ routeKey: transition.routeKey, route, containerName: transition.containerName });
+    if (!seeded) return null;
+    console.log(`[edge] '${transition.routeKey}' publishes the default MCP policy of its new tools: ${seeded.added.map((entry) => entry.tool).join(', ')}`);
+    return seeded.document;
+  } catch (error) {
+    warnUnseededTools(transition, error);
+    return null;
+  }
+}
+
 // Reopen a withdrawn route with its ready successor active to active (W8,
 // D4): the successor is prepared beside the drained predecessor and committed
-// through the additive checks in one apply-lock hold.
+// through the additive checks in one apply-lock hold. The default policy of
+// the successor's new MCP tools is published in the same generation.
 function reopenTargetedRoute(transition, buildRoute, result, {
   readRouting = readRoutingConfig,
   loadAgents = workspaceSvc.loadAgents,
@@ -265,6 +300,7 @@ function reopenTargetedRoute(transition, buildRoute, result, {
   prepareWithdrawn = prepareWithdrawnReplacementEdgeRoutingGeneration,
   commitAdditive = commitAdditiveEdgeRoutingGeneration,
   abortPreparation = abortEdgeRoutingPreparation,
+  seedMcpToolPolicy = seedRestartedRouteToolPolicy,
 } = {}) {
   return withApplyLock((applyLockCapability) => {
     const routing = readRouting();
@@ -278,14 +314,26 @@ function reopenTargetedRoute(transition, buildRoute, result, {
       throw new Error('targeted agent restart registry identity changed before successor commit');
     }
     agents[transition.containerName] = structuredClone(result.registryRecord);
-    const prepared = prepareWithdrawn({
+    const route = buildRoute();
+    const policy = restartToolPolicy(transition, route, seedMcpToolPolicy);
+    const prepare = (seeded) => prepareWithdrawn({
       containerName: transition.containerName,
       agents,
+      ...(seeded ? { policy: seeded } : {}),
       reason: `manual-targeted-restart-ready:${transition.containerName}`,
       applyLockCapability,
       ...(transition.targetedPublication ? { targetedPublication: transition.targetedPublication } : {}),
     });
-    routing.routes[transition.routeKey] = buildRoute();
+    let prepared;
+    try {
+      prepared = prepare(policy);
+    } catch (error) {
+      // A refused seed is retried without it; any other refusal recurs.
+      if (!policy || error?.code !== 'EDGE_WITHDRAWAL_NOT_SUBSET') throw error;
+      warnUnseededTools(transition, error);
+      prepared = prepare(null);
+    }
+    routing.routes[transition.routeKey] = route;
     try {
       return commitAdditive(prepared.preparationLease, { routing, agents, applyLockCapability });
     } catch (error) {
@@ -485,6 +533,13 @@ export async function commitTargetedAgentRestart({
   reopenRoute = reopenTargetedRoute,
   inspectActive = loadActiveEdgeRoutingGeneration,
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  seedMcpToolPolicy = seedRestartedRouteToolPolicy,
+  // Only inside the inactive merge below, under its apply lock: the next
+  // apply validates and publishes the staged source.
+  stageMcpToolPolicy = (document) => new FileSystemPolicyStateStore({
+    file: () => resolveEdgeGenerationPaths().policyFile,
+    coordinate: false,
+  }).write(document),
 } = {}) {
   if (!transition || !result?.containerName || !result?.registryRecord) {
     throw new Error('targeted agent restart commit requires its transition and exact ready runtime');
@@ -536,7 +591,7 @@ export async function commitTargetedAgentRestart({
     let lastError = null;
     for (let attempt = 0; ; attempt += 1) {
       try {
-        return await reopenRoute(transition, restoredRoute, result);
+        return await reopenRoute(transition, restoredRoute, result, { seedMcpToolPolicy });
       } catch (error) {
         if (TERMINAL_TRANSITION_CODES.has(error?.code)) throw error;
         lastError = error;
@@ -576,6 +631,14 @@ export async function commitTargetedAgentRestart({
     delete restored.draining;
     delete restored.hardwareAvailability;
     routing.routes[transition.routeKey] = restored;
+    const policy = restartToolPolicy(transition, restored, seedMcpToolPolicy);
+    if (policy) {
+      try {
+        stageMcpToolPolicy(policy);
+      } catch (error) {
+        warnUnseededTools(transition, error);
+      }
+    }
     return routing;
   }, {
     reason: `manual-targeted-restart-ready:${transition.containerName}`,

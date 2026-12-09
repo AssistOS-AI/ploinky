@@ -4106,17 +4106,52 @@ export function captureTargetedPublication({ containerName, agentPath, manifest,
 
 const REPLACEMENT_IDENTITY_FIELDS = Object.freeze(['instanceId', 'enableGeneration']);
 
+// MCP tool policy is not part of compiled authority, so the compiled checks
+// below never see it. A reopened runtime may only add the default entries of
+// its own routes' new tools (DS016): route policy and every published tool
+// entry, an administrator's included, stay exactly as they are.
+function assertOwnToolDefaultsOnly(predecessor, candidate, routeKeys) {
+    const refuse = (detail) => edgeError(
+        `withdrawn replacement may only add MCP tool defaults of its own routes (${detail})`,
+        'EDGE_WITHDRAWAL_NOT_SUBSET',
+    );
+    try {
+        validatePolicy(candidate);
+    } catch (error) {
+        throw refuse(error.message);
+    }
+    if (stableStringify({ ...candidate, mcpTools: [] }) !== stableStringify({ ...predecessor, mcpTools: [] })) {
+        throw refuse('route policy changed');
+    }
+    const published = predecessor.mcpTools;
+    if (candidate.mcpTools.length < published.length
+        || published.some((entry, index) => stableStringify(entry) !== stableStringify(candidate.mcpTools[index]))) {
+        throw refuse('a published tool entry changed');
+    }
+    const owned = new Set(routeKeys);
+    const seen = new Set(published.map((entry) => `${entry.agent} ${entry.tool}`));
+    for (const entry of candidate.mcpTools.slice(published.length)) {
+        const key = `${entry.agent} ${entry.tool}`;
+        if (!owned.has(entry.agent) || seen.has(key) || entry.enabled !== true || entry.source !== 'mcp-config') {
+            throw refuse(`tool entry '${key}'`);
+        }
+        seen.add(key);
+    }
+}
+
 /**
  * Prepare the replacement identity of one runtime whose routes the active
  * generation already withdrew by a drain (D4). The candidate reopens those
  * routes without a target and may change only that runtime's identity and
  * runtime-only registry fields; it is installed immutably, never selected, and
  * bound to the exact active predecessor by a `withdrawn` lease. Its commit
- * reuses the additive checks and publishes the ready target.
+ * reuses the additive checks and publishes the ready target. A supplied
+ * `policy` may only add the MCP tool defaults of that runtime's routes.
  */
 export function prepareWithdrawnReplacementEdgeRoutingGeneration({
     containerName,
     agents: suppliedAgents,
+    policy: suppliedPolicy,
     reason,
     targetedPublication = null,
     ...options
@@ -4175,11 +4210,12 @@ export function prepareWithdrawnReplacementEdgeRoutingGeneration({
             'EDGE_WITHDRAWAL_NOT_SUBSET',
         );
     }
+    if (suppliedPolicy !== undefined) assertOwnToolDefaultsOnly(mutable.policy, suppliedPolicy, routeKeys);
     const predecessorDocument = loadCapturedGeneration(paths, active.selector.generation);
     const captured = collectCandidateSources(paths, {
         routing,
         agents,
-        policy: mutable.bytes.policyBytes,
+        policy: suppliedPolicy === undefined ? mutable.bytes.policyBytes : suppliedPolicy,
         desired: mutable.bytes.desiredBytes,
         manifestBytes: { ...predecessorDocument.bytes.manifestBytes, ...targetedPublication?.manifestBytes },
     });

@@ -22,6 +22,36 @@ const ACCESS_TAGS = new Set(['authenticated', 'internal', 'admin']);
 // route at the start that captured PROD; the tag is never read per call).
 const MODIFIER_TAGS = new Set(['prod-disabled']);
 
+/**
+ * Append a default entry to `state.mcpTools` for every agent+tool in
+ * `defaults` that has no entry yet, and return the appended entries. An
+ * existing entry (an administrator's included) is never changed.
+ */
+export function appendToolDefaults(state, defaults = [], { actor = 'router:boot' } = {}) {
+    const seen = new Set(state.mcpTools.map((entry) => `${entry.agent} ${entry.tool}`));
+    const now = new Date().toISOString();
+    const added = [];
+    for (const def of defaults) {
+        const key = `${def.agent} ${def.tool}`;
+        if (seen.has(key)) continue;
+        const entry = {
+            agent: def.agent,
+            tool: def.tool,
+            access: def.access,
+            source: 'mcp-config',
+            enabled: true,
+            createdAt: now,
+            createdBy: actor,
+            updatedAt: now,
+            updatedBy: actor,
+        };
+        state.mcpTools.push(entry);
+        seen.add(key);
+        added.push(entry);
+    }
+    return added;
+}
+
 export class McpToolPolicy {
     // `readProdGates` returns the captured production state (`{ prod, routes }`
     // or `{ unavailable: true }`). The composition root passes the Router's
@@ -103,25 +133,7 @@ export class McpToolPolicy {
         let added = 0;
         try {
             this._repo.mutate((state) => {
-                const seen = new Set(state.mcpTools.map((entry) => `${entry.agent} ${entry.tool}`));
-                const now = new Date().toISOString();
-                for (const def of defaults) {
-                    const key = `${def.agent} ${def.tool}`;
-                    if (seen.has(key)) continue;
-                    state.mcpTools.push({
-                        agent: def.agent,
-                        tool: def.tool,
-                        access: def.access,
-                        source: 'mcp-config',
-                        enabled: true,
-                        createdAt: now,
-                        createdBy: 'router:boot',
-                        updatedAt: now,
-                        updatedBy: 'router:boot',
-                    });
-                    seen.add(key);
-                    added += 1;
-                }
+                added = appendToolDefaults(state, defaults).length;
                 return state;
             });
         } catch (err) {
