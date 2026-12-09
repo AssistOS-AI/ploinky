@@ -3528,7 +3528,7 @@ function runtimeRoutes(routing, containerName) {
  * none is missing. The replacement publishes it with its runtime (DS016).
  */
 export function seedReplacementToolPolicy({ routes }) {
-    const document = JSON.parse(fs.readFileSync(resolveEdgeGenerationPaths().policyFile, 'utf8'));
+    const document = () => JSON.parse(fs.readFileSync(resolveEdgeGenerationPaths().policyFile, 'utf8'));
     return seedRouteToolPolicy({ document, routes, actor: 'ploinky:replacement' });
 }
 
@@ -3588,10 +3588,10 @@ export function coordinateReplacementRuntimeIdentity({
     // of its routes' new tools (DS016), computed under the apply lock that
     // prepares that generation; a seed that cannot be computed is reported and
     // the replacement goes on without it.
-    const replacementToolPolicy = (routing, runtimeName) => {
-        const routes = runtimeRoutes(routing, runtimeName);
-        if (!Object.keys(routes).length) return null;
+    const replacementToolPolicy = (readRouting, runtimeName) => {
         try {
+            const routes = runtimeRoutes(readRouting(), runtimeName);
+            if (!Object.keys(routes).length) return null;
             const seeded = seedMcpToolPolicy({ routes, containerName: exactContainerName });
             if (!seeded) return null;
             console.log(`[edge] '${exactContainerName}' adds the default MCP policy of its new tools to its replacement's generation: ${seeded.added.map((entry) => `${entry.agent}/${entry.tool}`).join(', ')}`);
@@ -3700,7 +3700,7 @@ export function coordinateReplacementRuntimeIdentity({
                 }
             }
             // The commit carries the prepared policy (DS016).
-            const policy = replacementToolPolicy(routing, candidateContainerName);
+            const policy = replacementToolPolicy(() => routing, candidateContainerName);
             try {
                 prepared = withoutRefusedSeed(policy, (seeded) => prepare({
                     agents,
@@ -3726,7 +3726,7 @@ export function coordinateReplacementRuntimeIdentity({
             // failed preparation is retried from the drain owner. Its commit
             // publishes the prepared policy (DS016), from supplied or mutable
             // sources alike.
-            const policy = replacementToolPolicy(loadSeedRouting(), exactContainerName);
+            const policy = replacementToolPolicy(loadSeedRouting, exactContainerName);
             try {
                 prepared = withoutRefusedSeed(policy, (seeded) => prepareWithdrawn({
                     containerName: exactContainerName,
@@ -3771,8 +3771,10 @@ export function coordinateReplacementRuntimeIdentity({
         rotationPhase = 'route-save';
         if (routing) saveRouting(routing, { coordinate: false });
         // The inactive candidate is the mutable sources as written here, so
-        // the new tools' defaults are staged with them (DS016).
-        const policy = replacementToolPolicy(routing || drainRouting, candidateContainerName);
+        // the new tools' defaults are staged with them (DS016), as an enable
+        // stages its policy; like the rotated registry and routing, they stay
+        // staged if this rotation fails, and the next apply publishes them.
+        const policy = replacementToolPolicy(() => routing || drainRouting, candidateContainerName);
         if (policy) {
             try {
                 stageMcpToolPolicy(policy);

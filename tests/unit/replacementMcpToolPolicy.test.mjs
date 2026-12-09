@@ -139,7 +139,7 @@ function rotate(operation, dependencies = {}) {
     }, { ...OPERATIONS[operation].dependencies, ...dependencies }));
 }
 // The reinstall and restart commands publish a ready replacement this way.
-function activate(rotated) {
+function activate(rotated, dependencies = {}) {
     return locked((networkLifecycleCapability) => activatePreparedRuntimeAfterReadiness({
         result: {
             containerName: rotated.candidateContainerName, hostPort: 42002, requiresEdgeActivation: true, preparationLease: rotated.preparationLease,
@@ -147,7 +147,7 @@ function activate(rotated) {
             ...(rotated.candidateContainerName === container('alpha') ? {} : { replacementPredecessor: { containerName: container('alpha'), containerId: 'f'.repeat(64) } }),
         },
         routeKey: 'alpha', repoName: 'fx', shortAgentName: 'alpha', agentPath: agentDir('alpha'), networkLifecycleCapability,
-    }, { retirePredecessor() {}, retireEntriesAfterApply: async () => {} }));
+    }, { retirePredecessor() {}, retireEntriesAfterApply: async () => {}, ...dependencies }));
 }
 async function replace(operation, dependencies = {}) {
     const writes = [];
@@ -232,6 +232,27 @@ test('a withdrawn replacement committed from supplied sources, as the Watchdog d
     }, { ...options, preparationLease: rotated.preparationLease });
     assertReplacementServed({ ...rotated, candidateContainerName: container('alpha') }, 'withdrawn');
     assertNewToolsPublished();
+});
+
+test('a refused withdrawn commit restores the predecessor policy it carried the new tools over', async () => {
+    seed();
+    updateRepository();
+    const before = fs.readFileSync(policyFile);
+    const { result: rotated } = await quietly(() => rotate('sandbox restart'));
+    // A peer's record changes after the preparation: the commit that carried
+    // the prepared policy into the mutable sources must be refused.
+    const agentsFile = path.join(ploinkyDir, 'agents.json');
+    const agents = readJson(agentsFile);
+    agents[container('beta')] = { ...agents[container('beta')], instanceId: 'beta-moved' };
+    writeJson(agentsFile, agents);
+    // No runtime cleanup: the commit's own refusal restores the sources.
+    await assert.rejects(quietly(() => activate(rotated, { cleanupFailure() {} })), (error) => error.code === 'EDGE_PREPARATION_SOURCE_CHANGED');
+    assert.deepEqual(fs.readFileSync(policyFile), before, 'the predecessor policy is restored');
+    assert.equal(decide('alpha', 'edit').code, 'AGENT_POLICY_DENIED');
+    assert.equal(active().selector.state, 'active');
+    assert.equal(active().generation.routing.routes.alpha.draining, true, 'the route stays withdrawn until a proven commit');
+    edge.abortEdgeRoutingPreparation(rotated.preparationLease, options);
+    assert.deepEqual(fs.readFileSync(policyFile), before);
 });
 
 test('a replacement without new tools leaves the published policy bytes alone', async () => {
