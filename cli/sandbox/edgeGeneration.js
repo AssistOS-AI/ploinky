@@ -3238,7 +3238,9 @@ export function prepareEdgeRoutingGeneration(options = {}) {
 /**
  * Install an immutable additive candidate while leaving the exact predecessor
  * selector and all mutable lifecycle sources untouched. The preparation lease
- * is the only authority that can later flip this candidate active.
+ * is the only authority that can later flip this candidate active. With a
+ * `policyOwner` container, a supplied `policy` may only add the MCP tool
+ * defaults of that runtime's routes.
  */
 export function prepareAdditiveEdgeRoutingGeneration(options = {}) {
     const paths = resolveEdgeGenerationPaths(options);
@@ -3267,6 +3269,14 @@ export function prepareAdditiveEdgeRoutingGeneration(options = {}) {
     const captured = collectCandidateSources(paths, targeted
         ? { ...options, manifestBytes: { ...mutable.bytes.manifestBytes, ...targeted.manifestBytes } }
         : options);
+    // A replacement that names its runtime as `policyOwner` may only add the
+    // MCP tool defaults of that runtime's routes to the supplied `policy`.
+    if (options.policyOwner !== undefined && options.policy !== undefined) {
+        assertOwnToolDefaultsOnly(mutable.policy, captured.policy, ownedRouteKeys(captured, String(options.policyOwner || '')), {
+            label: 'additive replacement',
+            code: 'EDGE_ADDITIVE_POLICY_NOT_SUBSET',
+        });
+    }
     if (targeted) assertTargetOnlyAuthority(active.generation, capturedGenerationSnapshot(captured, 'error'), targeted);
     persistCapturedGeneration(paths, captured, options);
     const generation = capturedGenerationSnapshot(captured, 'error');
@@ -3330,12 +3340,26 @@ function collectLeaseSources(paths, lease) {
         : collectCapturedSources(paths);
 }
 
+// The holder of a withdrawn lease writes its routing and registry into the
+// mutable sources, never the policy. A preparation that added the MCP tool
+// defaults of the runtime's routes (DS016) therefore publishes its policy in
+// place of the drained predecessor's untouched policy source. Any other policy
+// source is left as it is, for the binding check to refuse. A refused commit
+// restores the predecessor's sources, this policy included.
+function carryPreparedWithdrawnPolicy(paths, lease, prepared, captured) {
+    if (lease.mode !== 'withdrawn' || captured.bytes.policyBytes.equals(prepared.bytes.policyBytes)) return false;
+    const predecessor = loadCapturedGeneration(paths, lease.predecessorGeneration);
+    if (!captured.bytes.policyBytes.equals(predecessor.bytes.policyBytes)) return false;
+    atomicWrite(paths.policyFile, prepared.bytes.policyBytes, { mode: 0o600 });
+    return true;
+}
+
 // The commit checks that run before any write: the sources must keep the
 // prepared lifecycle binding and live manifests, and supplied sources leave
 // the mutable sources at the active predecessor.
 function assertAdditiveCommitSources(paths, lease, options, fromMutableSources) {
     const prepared = loadCapturedGeneration(paths, lease.preparedGeneration);
-    const captured = fromMutableSources ? collectLeaseSources(paths, lease) : collectCandidateSources(paths, {
+    let captured = fromMutableSources ? collectLeaseSources(paths, lease) : collectCandidateSources(paths, {
         routing: options.routing === undefined ? prepared.bytes.routingBytes : options.routing,
         policy: options.policy === undefined ? prepared.bytes.policyBytes : options.policy,
         desired: options.desired === undefined ? prepared.bytes.desiredBytes : options.desired,
@@ -3345,6 +3369,9 @@ function assertAdditiveCommitSources(paths, lease, options, fromMutableSources) 
     if (fromMutableSources && options.expectedGeneration !== undefined
         && captured.generation !== String(options.expectedGeneration || '')) {
         throw edgeError('edge routing sources changed before exact generation commit', 'EDGE_GENERATION_RACE');
+    }
+    if (fromMutableSources && carryPreparedWithdrawnPolicy(paths, lease, prepared, captured)) {
+        captured = collectLeaseSources(paths, lease);
     }
     if (lease.lifecycleBindingDigest !== lifecycleBindingDigest(captured)) {
         const changed = lifecycleBindingChangeLabels(prepared.generation, captured);
@@ -4107,14 +4134,14 @@ export function captureTargetedPublication({ containerName, agentPath, manifest,
 const REPLACEMENT_IDENTITY_FIELDS = Object.freeze(['instanceId', 'enableGeneration']);
 
 // MCP tool policy is not part of compiled authority, so the compiled checks
-// below never see it. A reopened runtime may only add the default entries of
-// its own routes' new tools (DS016): route policy and every published tool
-// entry, an administrator's included, stay exactly as they are.
-function assertOwnToolDefaultsOnly(predecessor, candidate, routeKeys) {
-    const refuse = (detail) => edgeError(
-        `withdrawn replacement may only add MCP tool defaults of its own routes (${detail})`,
-        'EDGE_WITHDRAWAL_POLICY_NOT_SUBSET',
-    );
+// never see it. A replaced runtime may only add the default entries of its own
+// routes' new tools (DS016): route policy and every published tool entry, an
+// administrator's included, stay exactly as they are.
+function assertOwnToolDefaultsOnly(predecessor, candidate, routeKeys, {
+    label = 'withdrawn replacement',
+    code = 'EDGE_WITHDRAWAL_POLICY_NOT_SUBSET',
+} = {}) {
+    const refuse = (detail) => edgeError(`${label} may only add MCP tool defaults of its own routes (${detail})`, code);
     try {
         validatePolicy(candidate);
     } catch (error) {
