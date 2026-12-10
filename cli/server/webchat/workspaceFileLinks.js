@@ -1,8 +1,8 @@
 const FILE_EXTENSIONS = Object.freeze([
     'c', 'cc', 'cpp', 'cs', 'css', 'csv', 'go', 'h', 'hpp', 'htm', 'html',
-    'java', 'jpeg', 'jpg', 'js', 'json', 'jsx', 'log', 'md', 'mdx', 'mjs',
+    'java', 'jpeg', 'jpg', 'js', 'json', 'jsonc', 'jsonl', 'jsx', 'log', 'markdown', 'md', 'mdx', 'mjs',
     'pdf', 'php', 'png', 'py', 'rb', 'rs', 'scss', 'sh', 'sql', 'svg', 'toml',
-    'ts', 'tsx', 'txt', 'webp', 'xml', 'yaml', 'yml',
+    'ts', 'tsv', 'tsx', 'txt', 'webp', 'xml', 'yaml', 'yml',
 ]);
 const EXTENSION_PATTERN = FILE_EXTENSIONS.join('|');
 // An absolute candidate is linked only when it lies strictly beneath the
@@ -24,13 +24,13 @@ const ABSOLUTE_FILE_RE = new RegExp(
 const SPECIAL_FILE_RE = /(?:^|[\s([{<])((?:@|\.\/|\/)?(?:[\p{L}\p{N}_+.-]+\/)*(?:README|LICENSE|Dockerfile|Makefile))(?=$|[\s)\]}>.,'";!?])/giu;
 const LINE_SUFFIX_RE = /:(\d+)(?::(\d+))?$/;
 
-const MARKDOWN_EXTENSIONS = new Set(['md', 'mdx']);
+const MARKDOWN_EXTENSIONS = new Set(['md', 'mdx', 'markdown']);
 const IMAGE_EXTENSIONS = new Set(['gif', 'jpeg', 'jpg', 'png', 'svg', 'webp']);
 const HTML_EXTENSIONS = new Set(['htm', 'html']);
 const TEXT_EXTENSIONS = new Set([
     'c', 'cc', 'cpp', 'cs', 'css', 'csv', 'go', 'h', 'hpp', 'java', 'js',
-    'json', 'jsx', 'log', 'mjs', 'php', 'py', 'rb', 'rs', 'scss', 'sh',
-    'sql', 'toml', 'ts', 'tsx', 'txt', 'xml', 'yaml', 'yml',
+    'json', 'jsonc', 'jsonl', 'jsx', 'log', 'mjs', 'php', 'py', 'rb', 'rs', 'scss', 'sh',
+    'sql', 'toml', 'ts', 'tsv', 'tsx', 'txt', 'xml', 'yaml', 'yml',
 ]);
 
 function stripWorkspaceAlias(value) {

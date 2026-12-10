@@ -27,11 +27,9 @@ function shouldDeferUnindexedTask(payload) {
 }
 
 function createDeliveryState(wrapper, pending) {
-    const icon = wrapper.querySelector('.wa-seen-icon');
     let label = null;
     wrapper.dataset.deliveryState = pending ? 'pending' : 'sent';
     if (pending) {
-        if (icon) icon.style.display = 'none';
         label = document.createElement('span');
         label.className = 'wa-message-delivery';
         label.textContent = ' · Sending…';
@@ -41,7 +39,6 @@ function createDeliveryState(wrapper, pending) {
     return {
         markSent() {
             wrapper.dataset.deliveryState = 'sent';
-            if (icon) icon.style.display = '';
             label?.remove();
         },
         remove() { wrapper.remove(); },
@@ -56,6 +53,11 @@ function formatTime(timestamp = null) {
     const hours = String(date.getHours()).padStart(2, '0');
     const minutes = String(date.getMinutes()).padStart(2, '0');
     return `${hours}:${minutes}`;
+}
+
+function stampBubble(bubble, timestamp = Date.now()) {
+    const value = typeof timestamp === 'number' ? timestamp : timestamp ? Date.parse(timestamp) : NaN;
+    if (Number.isFinite(new Date(value).getTime()) && value > 0) bubble.dataset.timestamp = String(value);
 }
 
 function formatResponseDuration(durationMs) {
@@ -1156,11 +1158,11 @@ export function createMessages({
                 <div class="wa-message-text"></div>
                 <span class="wa-message-time">
                     ${formatTime(options.timestamp)}
-                    <svg class="wa-seen-icon" width="10" height="9" viewBox="5.75 -1.55 9.75 9" fill="currentColor"><path d="M11.071.653a.5.5 0 0 0-.707.707l3.289 3.289a.5.5 0 0 0 .707 0L15.354 3.656a.5.5 0 0 0-.707-.707L14 3.596 11.071.653zm-4.207 0a.5.5 0 0 0-.707.707l3.289 3.289a.5.5 0 0 0 .707 0l.994-.993a.5.5 0 0 0-.707-.707L9.793 3.596 6.864.653z"/></svg>
                 </span>
             </div>`;
         const textDiv = wrapper.querySelector('.wa-message-text');
         const bubble = wrapper.querySelector('.wa-message-bubble');
+        stampBubble(bubble, options.timestamp);
         const referenceTokens = Array.isArray(options.references)
             ? options.references
                 .filter((reference) => reference?.kind === 'workspace-path' && typeof reference.path === 'string')
@@ -1275,9 +1277,9 @@ export function createMessages({
         timeNode.className = 'wa-message-time';
         timeNode.innerHTML = `
             ${formatTime()}
-            <svg class="wa-seen-icon" width="10" height="9" viewBox="5.75 -1.55 9.75 9" fill="currentColor"><path d="M11.071.653a.5.5 0 0 0-.707.707l3.289 3.289a.5.5 0 0 0 .707 0L15.354 3.656a.5.5 0 0 0-.707-.707L14 3.596 11.071.653zm-4.207 0a.5.5 0 0 0-.707.707l3.289 3.289a.5.5 0 0 0 .707 0l.994-.993a.5.5 0 0 0-.707-.707L9.793 3.596 6.864.653z"/></svg>
         `;
         bubble.appendChild(timeNode);
+        stampBubble(bubble);
 
         wrapper.appendChild(bubble);
         sidePanel.bindLinkDelegation(bubble);
@@ -1401,6 +1403,7 @@ export function createMessages({
             wrapper.className = 'wa-message in';
             const bubble = document.createElement('div');
             bubble.className = 'wa-message-bubble';
+            stampBubble(bubble, options.timestamp);
             // Keep the stable assistant anchor for tasks, without an empty visible bubble.
             bubble.hidden = options.pending === true && !normalized.trim();
             bubble.innerHTML = '<div class="wa-message-text"></div><span class="wa-message-time"></span>';
@@ -1421,7 +1424,7 @@ export function createMessages({
 
         const durationLabel = options.pending ? '' : formatResponseDuration(options.durationMs);
         if (durationLabel) {
-            const timeNode = lastServerMsg.bubble?.querySelector('.wa-message-time');
+            const timeNode = lastServerMsg.bubble?.closest('.wa-message')?.querySelector('.wa-message-time');
             if (timeNode) {
                 let duration = timeNode.querySelector('.wa-response-duration');
                 if (!duration) {
@@ -1441,6 +1444,14 @@ export function createMessages({
 
     // Native streaming supplies complete display snapshots after merging ordered deltas.
     // Updating by identity keeps one bubble, its toolbar and the user's scroll position.
+    function setMessageTimestamp(messageId, timestamp) {
+        const wrapper = [...chatList.children].find(node => node.dataset?.messageId === messageId);
+        const bubble = wrapper?.querySelector('.wa-message-bubble');
+        if (bubble && timestamp !== undefined && timestamp !== null && bubble.dataset.timestamp !== String(timestamp)) {
+            stampBubble(bubble, timestamp);
+        }
+    }
+
     function replaceServerMsg(messageId, text) {
         const wrapper = Array.from(chatList.children).find(node => node.dataset?.messageId === messageId);
         const bubble = wrapper?.classList.contains('in') ? wrapper.querySelector('.wa-message-bubble') : null;
@@ -1539,6 +1550,7 @@ export function createMessages({
 
     return {
         addClientMsg,
+        setMessageTimestamp,
         addClientAttachment,
         addServerMsg,
         replaceServerMsg,

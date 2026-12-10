@@ -1,3 +1,12 @@
+export function relativeMessageTime(timestamp, now = Date.now()) {
+    const seconds = Math.max(0, Math.floor((now - timestamp) / 1000));
+    if (seconds < 60) return 'just now';
+    for (const [unit, length] of [['year', 31536000], ['month', 2592000], ['day', 86400], ['hour', 3600], ['minute', 60]]) {
+        const count = Math.floor(seconds / length);
+        if (count) return `${count} ${unit}${count === 1 ? '' : 's'} ago`;
+    }
+}
+
 export function initMessageToolbar(chatList, composer) {
     if (!chatList || !composer) {
         return;
@@ -55,249 +64,70 @@ export function initMessageToolbar(chatList, composer) {
         }
     };
 
-    const LONG_PRESS_DURATION_MS = 430;
-    const LONG_PRESS_MOVE_TOLERANCE = 10;
-    let longPressTimerId = null;
-    let longPressBubble = null;
-    let longPressStartX = 0;
-    let longPressStartY = 0;
-    let suppressNextBubbleClick = false;
-    let visibleMenuBubble = null;
-
-    const clearLongPressTimer = () => {
-        if (longPressTimerId) {
-            window.clearTimeout(longPressTimerId);
-            longPressTimerId = null;
-        }
-        longPressBubble = null;
+    const updateTime = bubble => {
+        const time = bubble.closest('.wa-message')?.querySelector('.wa-context-menu time');
+        const timestamp = Number(bubble.dataset.timestamp);
+        if (!time || !Number.isFinite(new Date(timestamp).getTime()) || timestamp <= 0) return;
+        time.hidden = false;
+        time.dateTime = new Date(timestamp).toISOString();
+        time.dataset.timestamp = String(timestamp);
+        time.title = new Date(timestamp).toLocaleString();
+        time.textContent = relativeMessageTime(timestamp);
     };
-
-    const hideVisibleMenu = () => {
-        if (!visibleMenuBubble) {
-            return;
-        }
-        const menu = visibleMenuBubble.querySelector('.wa-context-menu');
-        if (menu) {
-            delete menu.dataset.align;
-        }
-        visibleMenuBubble.classList.remove('wa-context-menu-visible');
-        visibleMenuBubble = null;
-    };
-
-    const updateMenuPlacement = (bubble) => {
-        if (!bubble) {
-            return;
-        }
-        const menu = bubble.querySelector('.wa-context-menu');
-        if (!menu) {
-            return;
-        }
-
-        delete menu.dataset.align;
-        const viewportWidth = window.innerWidth || document.documentElement?.clientWidth || 0;
-        if (!viewportWidth) {
-            return;
-        }
-
-        const rect = menu.getBoundingClientRect();
-        const edgePadding = 10;
-        if (rect.left < edgePadding) {
-            menu.dataset.align = 'left';
-            return;
-        }
-        if (rect.right > viewportWidth - edgePadding) {
-            menu.dataset.align = 'right';
-        }
-    };
-
-    const scheduleMenuPlacement = (bubble) => {
-        if (!bubble) {
-            return;
-        }
-        const run = () => updateMenuPlacement(bubble);
-        if (typeof window.requestAnimationFrame === 'function') {
-            window.requestAnimationFrame(run);
-        } else {
-            window.setTimeout(run, 0);
-        }
-    };
-
-    const showMenuForBubble = (bubble) => {
-        if (!bubble) {
-            return;
-        }
-        if (visibleMenuBubble && visibleMenuBubble !== bubble) {
-            visibleMenuBubble.classList.remove('wa-context-menu-visible');
-        }
-        bubble.classList.add('wa-context-menu-visible');
-        visibleMenuBubble = bubble;
-        scheduleMenuPlacement(bubble);
-    };
-
-    const bindLongPressMenu = (bubble) => {
-        if (!bubble || bubble.dataset.longPressMenuBound === 'true') {
-            return;
-        }
-        bubble.dataset.longPressMenuBound = 'true';
-
-        bubble.addEventListener('pointerdown', (event) => {
-            if (event.pointerType !== 'touch' && event.pointerType !== 'pen') {
-                return;
-            }
-            if (event.button !== 0) {
-                return;
-            }
-            if (event.target?.closest('.wa-context-menu')) {
-                return;
-            }
-
-            clearLongPressTimer();
-            longPressBubble = bubble;
-            longPressStartX = Number.isFinite(event.clientX) ? event.clientX : 0;
-            longPressStartY = Number.isFinite(event.clientY) ? event.clientY : 0;
-
-            longPressTimerId = window.setTimeout(() => {
-                longPressTimerId = null;
-                suppressNextBubbleClick = true;
-                showMenuForBubble(bubble);
-            }, LONG_PRESS_DURATION_MS);
-        });
-
-        bubble.addEventListener('pointermove', (event) => {
-            if (!longPressTimerId || longPressBubble !== bubble) {
-                return;
-            }
-            const currentX = Number.isFinite(event.clientX) ? event.clientX : 0;
-            const currentY = Number.isFinite(event.clientY) ? event.clientY : 0;
-            const movedX = Math.abs(currentX - longPressStartX);
-            const movedY = Math.abs(currentY - longPressStartY);
-            if (movedX > LONG_PRESS_MOVE_TOLERANCE || movedY > LONG_PRESS_MOVE_TOLERANCE) {
-                clearLongPressTimer();
-            }
-        });
-
-        bubble.addEventListener('pointerup', () => {
-            clearLongPressTimer();
-        });
-
-        bubble.addEventListener('pointercancel', () => {
-            clearLongPressTimer();
-        });
-
-        bubble.addEventListener('contextmenu', (event) => {
-            if (window.matchMedia('(hover: none), (pointer: coarse)').matches) {
-                event.preventDefault();
-            }
-        });
-
-        bubble.addEventListener('click', (event) => {
-            if (!suppressNextBubbleClick) {
-                return;
-            }
-            suppressNextBubbleClick = false;
-            event.preventDefault();
-            event.stopPropagation();
-        });
-
-        bubble.addEventListener('mouseenter', () => {
-            scheduleMenuPlacement(bubble);
-        });
-
-        bubble.addEventListener('focusin', () => {
-            scheduleMenuPlacement(bubble);
-        });
-    };
-
     const attachMenuToBubble = (bubble) => {
-        if (!bubble) {
-            return;
-        }
         const message = bubble.closest('.wa-message');
-        if (message && message.classList.contains('wa-typing')) {
-            return;
+        if (!message || message.classList.contains('wa-typing') || message.querySelector('.wa-context-menu')) return;
+        const menu = document.createElement('div');
+        menu.className = 'wa-context-menu wa-context-menu-compact';
+        menu.setAttribute('role', 'group');
+        menu.setAttribute('aria-label', 'Message actions');
+        const icon = path => `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${path}</svg>`;
+        const copyIcon = icon('<rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h3"/>');
+        const insertIcon = icon('<path d="M12 3v12m-5-5 5 5 5-5M4 13v5a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-5"/>');
+        menu.innerHTML = `<button type="button" data-action="copy" title="Copy" aria-label="Copy">${copyIcon}</button>`
+            + (message.classList.contains('out') ? `<button type="button" data-action="insert" title="Insert" aria-label="Insert">${insertIcon}</button>` : '');
+        menu.addEventListener('click', event => {
+            const button = event.target.closest('button[data-action]');
+            if (button) void handleAction(button.dataset.action, bubble);
+        });
+        const timeNode = bubble.querySelector('.wa-message-time');
+        if (timeNode) {
+            for (const node of [...timeNode.childNodes]) if (node.nodeType === 3) node.remove();
+            const time = document.createElement('time');
+            time.hidden = true;
+            timeNode.prepend(time);
+            menu.appendChild(timeNode);
         }
-
-        let menu = bubble.querySelector('.wa-context-menu');
-        if (!menu) {
-            menu = document.createElement('div');
-            menu.className = 'wa-context-menu wa-context-menu-compact';
-            menu.innerHTML = `
-                <button type="button" data-action="copy" title="Copy">Copy</button>
-                ${message?.classList.contains('out') ? '<button type="button" data-action="insert" title="Insert into prompt">Insert</button>' : ''}
-            `;
-            menu.addEventListener('click', (event) => {
-                const btn = event.target?.closest('button[data-action]');
-                if (!btn) {
-                    return;
-                }
-                const action = btn.dataset.action;
-                void handleAction(action, bubble);
-                hideVisibleMenu();
-            });
-            bubble.appendChild(menu);
-        }
-
-        bindLongPressMenu(bubble);
+        message.appendChild(menu);
+        updateTime(bubble);
+        if (message.classList.contains('out')) message.tabIndex = 0;
+        if (message.classList.contains('out')) bubble.addEventListener('click', event => {
+            if (!window.matchMedia('(hover: none)').matches || event.target.closest('a,button')) return;
+            const open = !message.classList.contains('is-actions-open');
+            chatList.querySelectorAll('.is-actions-open').forEach(node => node.classList.remove('is-actions-open'));
+            message.classList.toggle('is-actions-open', open);
+        });
     };
-
-    document.addEventListener('pointerdown', (event) => {
-        if (!visibleMenuBubble) {
-            return;
-        }
-        const target = event.target;
-        if (!(target instanceof Element)) {
-            hideVisibleMenu();
-            return;
-        }
-        if (target.closest('.wa-context-menu')) {
-            return;
-        }
-        if (target.closest('.wa-message-bubble') === visibleMenuBubble) {
-            return;
-        }
-        hideVisibleMenu();
-    }, true);
-
-    document.addEventListener('keydown', (event) => {
-        if (event.key === 'Escape') {
-            hideVisibleMenu();
-        }
-    });
-
-    window.addEventListener('resize', () => {
-        if (visibleMenuBubble) {
-            updateMenuPlacement(visibleMenuBubble);
-        }
-    });
-
-    chatList.addEventListener('scroll', () => {
-        hideVisibleMenu();
-    }, { passive: true });
-
-    const attachToExisting = () => {
-        const bubbles = chatList.querySelectorAll('.wa-message-bubble');
-        bubbles.forEach((bubble) => attachMenuToBubble(bubble));
+    const attach = node => {
+        if (!(node instanceof Element)) return;
+        if (node.matches('.wa-message-bubble')) attachMenuToBubble(node);
+        else node.querySelectorAll('.wa-message-bubble').forEach(attachMenuToBubble);
     };
-
-    const observer = new MutationObserver((mutations) => {
+    attach(chatList);
+    new MutationObserver(mutations => {
         for (const mutation of mutations) {
-            mutation.addedNodes?.forEach((node) => {
-                if (!(node instanceof Element)) {
-                    return;
-                }
-                if (node.classList.contains('wa-message-bubble')) {
-                    attachMenuToBubble(node);
-                    return;
-                }
-                const nested = node.querySelectorAll?.('.wa-message-bubble');
-                if (nested && nested.length) {
-                    nested.forEach((bubble) => attachMenuToBubble(bubble));
-                }
-            });
+            if (mutation.type === 'attributes') {
+                if (mutation.target.matches('.wa-message-bubble')) updateTime(mutation.target);
+            }
+            else mutation.addedNodes.forEach(attach);
         }
-    });
-
-    attachToExisting();
-    observer.observe(chatList, { childList: true, subtree: true });
+    }).observe(chatList, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-timestamp'] });
+    const refresh = () => {
+        for (const time of chatList.querySelectorAll('time[data-timestamp]')) {
+            const label = relativeMessageTime(Number(time.dataset.timestamp));
+            if (time.textContent !== label) time.textContent = label;
+        }
+    };
+    const timer = window.setInterval(refresh, 15000);
+    window.addEventListener('pagehide', event => { if (!event.persisted) window.clearInterval(timer); });
 }
-

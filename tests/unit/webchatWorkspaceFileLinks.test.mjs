@@ -133,6 +133,10 @@ test('workspace file URLs prefix cwd-relative paths and preserve workspace-relat
 
 test('workspace file preview classification separates rendered and native file types', () => {
     assert.equal(workspaceFilePreviewKind('README.md'), 'markdown');
+    assert.equal(workspaceFilePreviewKind('notes.markdown'), 'markdown');
+    for (const name of ['config.json', 'config.jsonc', 'events.jsonl', 'data.tsv', 'config.yaml', 'config.xml']) {
+        assert.equal(workspaceFilePreviewKind(name), 'text');
+    }
     assert.equal(workspaceFilePreviewKind('src/index.mjs:12:4'), 'text');
     assert.equal(workspaceFilePreviewKind('assets/chart.png'), 'image');
     assert.equal(workspaceFilePreviewKind('manual.pdf'), 'pdf');

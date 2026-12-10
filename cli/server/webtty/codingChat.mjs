@@ -6,6 +6,7 @@ import { resolveCodingChatHeader } from './codingChatHeader.mjs';
 const fail = message => Object.assign(new Error(message), { code: 'CODING_SESSIONS_CHAT' });
 const validId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/u.test(value);
 const eventId = event => `${event.sessionId}:${event.turnId}:${event.messageId ? `message:${event.messageId}` : event.type}`;
+const validTimestamp = value => Number.isSafeInteger(value) && value > 0 && value <= 8640000000000000;
 function trimHistory(state) {
     while (state.messages.length > 200 || state.messages.reduce((total, row) => total + row.text.length, 0) > 480_000) {
         state.messages.shift(); state.truncated = true;
@@ -24,6 +25,10 @@ export function mergeChatEvents(state, events) {
         }
         const id = eventId(event);
         const previous = state.messages.find(message => message.id === id);
+        const timestamp = previous?.timestamp || (event.type === 'prompt' && state.submittedText?.trim() === event.text.trim()
+            ? state.submittedAt : null) || (validTimestamp(event.timestamp) ? event.timestamp : null)
+            || (state.initialized ? Date.now() : null);
+        const timing = timestamp ? { timestamp } : {};
         if (['text-delta', 'text-snapshot'].includes(event.type)) {
             if (!event.messageId || !Number.isSafeInteger(event.sequence) || event.sequence < 1
                 || state.pending?.sessionId !== event.sessionId || state.pending?.turnId !== event.turnId
@@ -31,7 +36,7 @@ export function mergeChatEvents(state, events) {
             const text = event.type === 'text-snapshot' ? event.text : (previous?.text || '') + event.text;
             if (Buffer.byteLength(text) > 65536) continue;
             if (previous) Object.assign(previous, { text, sequence: event.sequence });
-            else state.messages.push({ id, role: 'assistant', text, sequence: event.sequence });
+            else state.messages.push({ id, role: 'assistant', text, sequence: event.sequence, ...timing });
             trimHistory(state);
             continue;
         }
@@ -43,7 +48,7 @@ export function mergeChatEvents(state, events) {
                 state.submittedText = null;
             }
         } else if (state.pending?.sessionId === event.sessionId && state.pending?.turnId === event.turnId) state.pending = null;
-        const message = { id, role: event.type === 'prompt' ? 'user' : 'assistant', final: true,
+        const message = { id, role: event.type === 'prompt' ? 'user' : 'assistant', final: true, ...timing,
             text: event.type === 'error' ? 'The agent reported an error. Open the terminal for details.' : event.text };
         if (previous) Object.assign(previous, message);
         else state.messages.push(message);
@@ -107,8 +112,12 @@ async function activeCodingChat({ manager, req, routePlan, body, dir, provider, 
     if (body.action === 'chat-state') {
         // Share an in-flight read across viewers; each response still revalidates its own caller.
         if (!state.reading) state.reading = (async () => {
+            const refreshHistoryTimes = state.historyLoaded && !state.historyTimingChecked
+                && state.messages.some(row => row.id.startsWith('history:') && !validTimestamp(row.timestamp));
             const result = await api('chat', { robot: profile[1], codingAgent: profile[2], directory: dir,
-                observationId: profile[3], cursor: state.cursor, pending: state.pending, history: !state.historyLoaded });
+                observationId: profile[3], cursor: state.cursor,
+                pending: state.pending ? { type: state.pending.type, sessionId: state.pending.sessionId,
+                    turnId: state.pending.turnId, text: state.pending.text } : null, history: !state.historyLoaded || refreshHistoryTimes });
             if (!Number.isSafeInteger(result.cursor) || result.cursor < state.cursor || result.cursor > 65 * 1024 * 1024
                 || !Array.isArray(result.events)) throw fail('Invalid chat observation response.');
             if (!state.historyLoaded) {
@@ -116,12 +125,24 @@ async function activeCodingChat({ manager, req, routePlan, body, dir, provider, 
                 if (history?.status === 'loaded' && Array.isArray(history.messages) && history.messages.length <= 200
                     && history.messages.every(row => validId(row?.id) && ['user', 'assistant'].includes(row.role)
                         && typeof row.text === 'string' && Buffer.byteLength(row.text) <= 65536)) {
-                    state.messages.unshift(...history.messages.map(row => ({ id: `history:${row.id}`, role: row.role, text: row.text, final: true })));
+                    state.messages.unshift(...history.messages.map(row => ({ id: `history:${row.id}`, role: row.role, text: row.text, final: true,
+                        ...(validTimestamp(row.timestamp) ? { timestamp: row.timestamp } : {}) })));
                     state.truncated ||= history.truncated === true;
                     state.historyStatus = 'loaded';
                     trimHistory(state);
                 } else state.historyStatus = 'unavailable';
                 state.historyLoaded = true;
+                state.historyTimingChecked = true;
+            } else if (refreshHistoryTimes) {
+                if (result.history?.status === 'loaded' && Array.isArray(result.history.messages)) {
+                    for (const row of result.history.messages.slice(0, 200)) {
+                        if (!validTimestamp(row?.timestamp)) continue;
+                        const saved = state.messages.find(message => message.id === `history:${row.id}`
+                            && message.role === row.role && message.text === row.text);
+                        if (saved && !validTimestamp(saved.timestamp)) saved.timestamp = row.timestamp;
+                    }
+                }
+                state.historyTimingChecked = true;
             }
             mergeChatEvents(state, result.events);
             state.cursor = result.cursor;
@@ -166,6 +187,7 @@ async function activeCodingChat({ manager, req, routePlan, body, dir, provider, 
     // Mark before delivery: a lost response must not invite automatic duplicate submission.
     state.awaitingObservation = true;
     state.submittedText = body.text;
+    state.submittedAt = Date.now();
     state.delivery = 'native';
     state.sending = control({ action: 'send', text: body.text });
     let result;

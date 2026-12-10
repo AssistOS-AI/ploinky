@@ -218,6 +218,7 @@ async function poll() {
         el('titleBar').textContent = codingSessionTitle(state);
         el('titleBar').title = el('titleBar').textContent;
         for (const message of state.messages) {
+            messages.setMessageTimestamp(message.id, message.timestamp);
             if (shown.get(message.id) === message.text) continue;
             if (shown.has(message.id) && message.role === 'assistant') {
                 messages.replaceServerMsg(message.id, message.text);
@@ -233,7 +234,7 @@ async function poll() {
                 }
             }
             shown.set(message.id, message.text);
-            const options = { messageId: message.id, forceNew: true };
+            const options = { messageId: message.id, forceNew: true, timestamp: message.timestamp ?? null };
             if (message.role === 'user') messages.addClientMsg(message.text, options);
             else messages.addServerMsg(message.text, options);
         }

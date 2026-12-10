@@ -584,3 +584,27 @@ test('archiving a running empty launch keeps a restorable record and stops its p
     assert.equal(archived.id, entry.id);
     assert.equal(archived.resumable, true);
 });
+
+test('a new empty session stays above older saved conversations after Kill, regardless of catalog grouping', async t => {
+    const f = fixture(t), observation = '00000000-0000-0000-0000-000000000003';
+    const empty = { id: `pending-${observation}`, robotId: 'default', codingAgent: 'opencode',
+        nativePending: true, launchIds: [observation], createdAt: 300, title: 'Untitled conversation' };
+    const entries = [
+        { id: 'old', robotId: 'default', codingAgent: 'vibe', createdAt: 100, updatedAt: 100 },
+        { id: 'updated', robotId: 'default', codingAgent: 'codex', createdAt: 10, updatedAt: 200 },
+        { id: 'unknown', robotId: 'default', codingAgent: 'omp' }, empty,
+    ];
+    const api = f.manager.homeProfiles.callCodingSession;
+    f.manager.homeProfiles.callCodingSession = async request => request.operation === 'index'
+        ? { ok: true, sessions: entries } : api(request);
+    const id = 'a'.repeat(32);
+    f.sessions.set(id, { id, status: 'running', cwd: 'project', profileProvider: 'provider',
+        profileId: `default.default.opencode.p-${observation}`, nativeSessionId: null });
+    assert.deepEqual((await f.call('overview')).sessions.map(row => row.id), ['updated', 'old', 'unknown']);
+    await f.call('kill', { id });
+    const stopped = await f.call('overview');
+    assert.equal(stopped.running.length, 0);
+    assert.deepEqual(stopped.sessions.map(row => row.id), [empty.id, 'updated', 'old', 'unknown']);
+    assert.equal(stopped.sessions[0].nativePending, true);
+    assert.deepEqual(entries.map(row => row.id), ['old', 'updated', 'unknown', empty.id], 'listing does not mutate the index');
+});

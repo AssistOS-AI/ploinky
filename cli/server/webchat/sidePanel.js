@@ -364,10 +364,6 @@ export function createSidePanel({
             openIframe(url, { sandbox: true, title: path || url });
             return;
         }
-        if (kind !== 'markdown' && kind !== 'text') {
-            showFileMessage('Preview is not available for this file type.', 'is-error');
-            return;
-        }
         showFileMessage('Loading file…', 'is-loading');
         try {
             const response = await fetch(url, { credentials: 'include' });
@@ -587,9 +583,20 @@ export function createSidePanel({
                 return;
             }
             event.preventDefault();
-            if (link.dataset.wcFile === 'true') {
+            let filePath = link.dataset.wcFilePath || '';
+            let workspaceFile = link.dataset.wcFile === 'true';
+            try {
+                const url = new URL(link.href, window.location.origin);
+                // Explicit workspace URLs already identify a file. They do not need
+                // Copilot's file index, which is only required for inferred path links.
+                if (url.origin === window.location.origin && url.pathname.startsWith('/workspace-files/')) {
+                    filePath = decodeURIComponent(url.pathname.slice('/workspace-files/'.length));
+                    workspaceFile = true;
+                }
+            } catch (_) { /* Keep the existing behavior for other links. */ }
+            if (workspaceFile) {
                 void openWorkspaceFile(link.href, {
-                    path: link.dataset.wcFilePath || '',
+                    path: filePath,
                 });
                 return;
             }

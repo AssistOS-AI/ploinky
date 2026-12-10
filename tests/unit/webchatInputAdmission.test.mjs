@@ -440,14 +440,12 @@ test('fast streamed replies stay after pending user text and attachments before 
     assert.equal(f.timeline[2].pending, false);
 });
 
-test('pending delivery explicitly hides sent checkmarks and is finalized or removed by acknowledgment', (t) => {
+test('pending delivery is finalized or removed by acknowledgment without read receipts', (t) => {
     const originalDocument = globalThis.document;
-    const icon = { style: {} };
     const labels = [];
     const wrapper = {
         dataset: {},
-        querySelector: (selector) => selector === '.wa-seen-icon'
-            ? icon : { appendChild: (label) => labels.push(label) },
+        querySelector: () => ({ appendChild: (label) => labels.push(label) }),
         remove() { this.removed = true; },
     };
     globalThis.document = {
@@ -456,11 +454,9 @@ test('pending delivery explicitly hides sent checkmarks and is finalized or remo
     t.after(() => { globalThis.document = originalDocument; });
     const pending = messageTestables.createDeliveryState(wrapper, true);
     assert.equal(wrapper.dataset.deliveryState, 'pending');
-    assert.equal(icon.style.display, 'none');
     assert.match(labels[0].textContent, /Sending/);
     pending.markSent();
     assert.equal(wrapper.dataset.deliveryState, 'sent');
-    assert.equal(icon.style.display, '');
     assert.equal(labels[0].removed, true);
     const rejected = messageTestables.createDeliveryState(wrapper, true);
     rejected.remove();

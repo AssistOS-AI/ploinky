@@ -194,8 +194,11 @@ async function execute(manager, req, routePlan, body) {
         const [index, { robots = [] }] = await Promise.all([api('index', { directory: dir }), api('robots', {})]);
         const robotNames = new Map(robots.map(robot => [robot.id, robot.name]));
         const running = (await live()).filter(row => row.cwd === dir && row.profileProvider === candidates[0][0]);
+        const recency = entry => Math.max(...[entry.updatedAt, entry.createdAt]
+            .map(value => Number.isFinite(value) && value > 0 ? value : 0));
         const sessions = (index.sessions || []).filter(entry => !metadataFor(entry)?.archivedAt
-            && !running.some(row => savedSessionMatchesLive(entry, row)));
+            && !running.some(row => savedSessionMatchesLive(entry, row)))
+            .sort((a, b) => recency(b) - recency(a));
         const savedIdentitys = manager.codingTimers.store.read();
         const timerClosures = Object.values(savedIdentitys).filter(entry => entry.directory === dir
             && entry.provider === candidates[0][0] && ['closed', 'cleanup_failed'].includes(entry.state) && entry.reason)

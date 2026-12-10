@@ -290,6 +290,18 @@ test('an unrelated native turn cannot acknowledge the submitted message', () => 
     assert.equal(state.awaitingObservation, false);
 });
 
+test('message timestamps survive streaming, final reconciliation and repeated observation', () => {
+    const state = { messages: [], pending: null };
+    const timedPrompt = { ...prompt, timestamp: 1000 };
+    const delta = { ...prompt, type: 'text-delta', messageId: 'message', sequence: 1, text: 'Hi', timestamp: 2000 };
+    mergeChatEvents(state, [timedPrompt, delta]);
+    mergeChatEvents(state, [{ ...delta, sequence: 2, text: ' there', timestamp: 3000 },
+        { ...answer, messageId: 'message', timestamp: 4000 }]);
+    assert.deepEqual(state.messages.map(message => message.timestamp), [1000, 2000]);
+    mergeChatEvents(state, [timedPrompt]);
+    assert.deepEqual(state.messages.map(message => message.timestamp), [1000, 2000]);
+});
+
 test('read-only administrators see history without gaining input control', async () => {
     const f = fixture(); f.manager.controls = () => false;
     assert.equal((await f.call('chat-state')).canControl, false);
@@ -376,6 +388,19 @@ test('saved history precedes the live stream, loads once and never creates a pen
     assert.deepEqual(f.calls.filter(([op]) => op === 'chat').map(([, input]) => input.history), [true, false]);
     f.reply({ cursor: 200, events: [{ ...prompt, turnId: 'live', text: 'Hello' }] });
     assert.equal((await f.call('chat-state')).messages.length, 5, 'identical text in a different turn remains visible');
+});
+
+test('cached history without send times is enriched once without duplicating or changing messages', async () => {
+    const f = fixture();
+    f.session.codingChat = { cursor: 100, pending: null, historyLoaded: true, messages: [
+        { id: 'history:old', role: 'user', text: 'Previous question', final: true },
+    ] };
+    f.reply({ cursor: 100, events: [], history: { status: 'loaded', messages: [
+        { id: 'old', role: 'user', text: 'Previous question', timestamp: 1700000000000 },
+    ] } });
+    assert.equal((await f.call('chat-state')).messages[0].timestamp, 1700000000000);
+    assert.equal((await f.call('chat-state')).messages.length, 1);
+    assert.deepEqual(f.calls.filter(([operation]) => operation === 'chat').map(([, body]) => body.history), [true, false]);
 });
 
 test('unavailable or malformed saved history does not prevent the live stream', async () => {
