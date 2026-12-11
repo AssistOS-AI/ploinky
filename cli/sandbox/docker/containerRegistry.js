@@ -5,6 +5,7 @@ import { promisify } from 'node:util';
 import path from 'path';
 import { debugLog } from '../../utils/utils.js';
 import { probeContainerRuntime, loadAgentsMap } from './common.js';
+import { NETWORK_LABELS } from '../networkIdentity.js';
 
 const execFileAsync = promisify(execFile);
 const defaultExecFileAsync = execFileAsync;
@@ -68,7 +69,53 @@ function parseLiveContainerNames(stdout) {
         .filter((name) => name.startsWith('ploinky_'));
 }
 
-function projectInspectedContainer(data, fallbackName = '') {
+// Only project bind arguments from the original Podman create command. Stop at the first positional image;
+// values of unrelated flags (especially environment variables) and the image command are never retained.
+export function originalPodmanBinds(command, image) {
+    if (!Array.isArray(command) || command.length < 3 || command.some((item) => typeof item !== 'string')
+        || path.basename(command[0]) !== 'podman' || !['create', 'run'].includes(command[1])
+        || typeof image !== 'string' || !image || image.startsWith('-')) return null;
+    const valued = new Set(['--name', '--label', '-w', '--workdir', '-e', '--env', '-p', '--publish',
+        '--network', '--network-alias', '--add-host', '--entrypoint', '--cap-add', '--device', '--security-opt',
+        '--memory', '--memory-swap', '--cpus', '--cpuset-cpus', '--cpuset-mems', '--pids-limit', '--shm-size',
+        '--ipc', '--platform', '--user', '--userns', '--cgroups', '--cgroupns', '--cgroup-parent']);
+    const boolean = new Set(['--init', '-d', '--detach', '--no-hosts']);
+    const binds = [];
+    const targets = new Set();
+    for (let index = 2; index < command.length; index += 1) {
+        const arg = command[index];
+        if (arg === '-v' || arg === '--volume') {
+            const value = command[++index];
+            if (typeof value !== 'string') return null;
+            const parts = value.split(':');
+            if (parts.length < 2 || parts.length > 3) return null;
+            const [source, target, rawModes] = parts;
+            if (!path.posix.isAbsolute(source) || path.posix.normalize(source) !== source
+                || !path.posix.isAbsolute(target) || path.posix.normalize(target) !== target || targets.has(target)) return null;
+            const modes = rawModes === undefined ? [] : rawModes.split(',');
+            if (modes.some((mode) => !['z', 'ro', 'rw'].includes(mode)) || new Set(modes).size !== modes.length
+                || (modes.includes('ro') && modes.includes('rw'))) return null;
+            targets.add(target);
+            binds.push({ source, target, readOnly: modes.includes('ro') });
+        } else if (boolean.has(arg)) {
+            continue;
+        } else if (valued.has(arg)) {
+            if (++index >= command.length || !command[index] || command[index].startsWith('-')) return null;
+        } else if (arg.startsWith('--') && arg.includes('=')) {
+            const equals = arg.indexOf('=');
+            const flag = arg.slice(0, equals);
+            if ((!valued.has(flag) && flag !== '--image-volume') || !arg.slice(equals + 1)) return null;
+            if (flag === '--image-volume' && arg.slice(equals + 1) !== 'ignore') return null;
+        } else if (arg.startsWith('-')) {
+            return null;
+        } else {
+            return arg === image && binds.length ? binds : null;
+        }
+    }
+    return null;
+}
+
+function projectInspectedContainer(data, fallbackName = '', runtime = '', omitMountLookup = false) {
     if (!data || typeof data !== 'object') return null;
     const containerName = String(data.Name || fallbackName || '').replace(/^\//, '');
     if (!containerName) return null;
@@ -86,9 +133,20 @@ function projectInspectedContainer(data, fallbackName = '') {
     const match = /^agent:([^/]+)\/([^/]+)$/.exec(principal);
     const { repoName, agentName: mountAgent } = match
         ? { repoName: match[1], agentName: match[2] }
-        : parseAgentInfoFromMounts(mounts);
+        : (omitMountLookup ? { repoName: '-', agentName: '-' } : parseAgentInfoFromMounts(mounts));
     if (match) agentName = match[2];
     if (agentName === '-' && mountAgent && mountAgent !== '-') agentName = mountAgent;
+    const labels = data.Config?.Labels || data.Labels || {};
+    const ownershipLabels = Object.fromEntries([
+        NETWORK_LABELS.managed, NETWORK_LABELS.resource, NETWORK_LABELS.schema, NETWORK_LABELS.workspace,
+        NETWORK_LABELS.contract, NETWORK_LABELS.instanceId, NETWORK_LABELS.enableGeneration,
+    ]
+        .filter((key) => Object.hasOwn(labels, key)).map((key) => [key, labels[key]]));
+    const configCommand = data.Config?.CreateCommand;
+    const topCommand = data.CreateCommand;
+    const command = configCommand ?? topCommand;
+    const originalBinds = configCommand && topCommand && JSON.stringify(configCommand) !== JSON.stringify(topCommand)
+        ? null : originalPodmanBinds(command, data.Config?.Image);
     return {
         containerName,
         containerId: String(data.Id || '').trim().toLowerCase(),
@@ -107,14 +165,25 @@ function projectInspectedContainer(data, fallbackName = '') {
             env,
             ports: formatPortBindings(data.NetworkSettings?.Ports || {}),
         },
+        // The resolved image the container runs (inspect `Image`), and every mount with its read-only bit.
+        imageId: typeof data.Image === 'string' ? data.Image : '',
+        mergedDir: typeof data.GraphDriver?.Data?.MergedDir === 'string' ? data.GraphDriver.Data.MergedDir : '',
+        runtime,
+        ownership: { labels: ownershipLabels, init: data.HostConfig?.Init === true },
+        graphDriver: { name: data.GraphDriver?.Name || '', upperDir: data.GraphDriver?.Data?.UpperDir || '',
+            workDir: data.GraphDriver?.Data?.WorkDir || '' },
+        mountsProven: Array.isArray(data.Mounts) && data.Mounts.length > 0
+            && data.Mounts.every((mount) => mount?.Type === 'bind' && typeof mount.RW === 'boolean'),
+        originalBinds,
+        mounts: mounts.map((mount) => ({ source: mount.Source, target: mount.Destination, readOnly: mount.RW === false })),
     };
 }
 
-function projectInspectOutput(stdout, names) {
+function projectInspectOutput(stdout, names, runtime, omitMountLookup = false) {
     const parsed = JSON.parse(String(stdout || ''));
     if (!Array.isArray(parsed)) return [];
     return parsed
-        .map((data, index) => projectInspectedContainer(data, names[index]))
+        .map((data, index) => projectInspectedContainer(data, names[index], runtime, omitMountLookup))
         .filter(Boolean);
 }
 
@@ -133,7 +202,7 @@ function collectLiveAgentContainers() {
             stdio: ['ignore', 'pipe', 'ignore'],
             maxBuffer: INSPECT_MAX_BUFFER_BYTES,
         });
-        return projectInspectOutput(stdout, names);
+        return projectInspectOutput(stdout, names, runtime);
     } catch (_) {
         return [];
     }
@@ -141,7 +210,8 @@ function collectLiveAgentContainers() {
 
 // The live containers, or a REJECTION when the engine could not be read: a reader that must tell "no container is running" from "the
 // engine could not be asked" (the workspace metrics monitor) uses this one. With no container runtime at all the answer is an empty list.
-async function collectLiveAgentContainersStrictAsync({ runtime = probeContainerRuntime(), execFileAsync = defaultExecFileAsync } = {}) {
+async function collectLiveAgentContainersStrictAsync({ runtime = probeContainerRuntime(), execFileAsync = defaultExecFileAsync,
+    omitMountLookup = false } = {}) {
     if (!runtime) return [];
     let names;
     try {
@@ -163,7 +233,8 @@ async function collectLiveAgentContainersStrictAsync({ runtime = probeContainerR
             timeout: ENGINE_READ_TIMEOUT_MS,
             killSignal: ENGINE_READ_KILL_SIGNAL,
         });
-        return projectInspectOutput(stdout, names);
+        const projected = projectInspectOutput(stdout, names, runtime, omitMountLookup);
+        return projected;
     } catch (error) {
         throw Object.assign(new Error(`the containers could not be inspected: ${error?.message || error}`), { code: 'ENGINE_READ_FAILED', cause: error });
     }

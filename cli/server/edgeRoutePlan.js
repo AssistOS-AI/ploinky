@@ -1018,6 +1018,29 @@ export function planForCapturedLease({ req, parsedUrl, listener, transport, leas
                 snapshot,
             };
         }
+        if (pathname === '/api/edge/workspace-processes') {
+            // GET ?follow=1, optionally &after=<epoch>.<sequence>, streams the process inventory; POST, with no
+            // query, sets the monitoring switch list or hands over one file. The raw target must be exactly that.
+            const method = String(req?.method || '').toUpperCase();
+            const follow = /^\?follow=1(?:&after=([0-9a-f]{1,64}\.[0-9]{1,15}))?$/.exec(url.search);
+            const valid = String(req?.url || '') === `${pathname}${url.search}`
+                && (method === 'GET' ? Boolean(follow) : method === 'POST' && !url.search);
+            if (!valid) return deny(400, 'WORKSPACE_PROCESSES_REQUEST_INVALID', { lease, hostSelection });
+            return {
+                matched: true,
+                ok: true,
+                kind: 'private-operation',
+                operation: 'workspace-processes',
+                workspaceProcesses: method === 'GET' ? { action: 'stream', cursor: follow[1] || null } : { action: 'request' },
+                listener,
+                host,
+                hostSelection,
+                pathname,
+                parsedUrl: url,
+                lease,
+                snapshot,
+            };
+        }
         return deny(404, 'PRIVATE_ROUTE_SURFACE_DENIED', { lease, hostSelection });
     }
     // Before any public surface or agent selection.

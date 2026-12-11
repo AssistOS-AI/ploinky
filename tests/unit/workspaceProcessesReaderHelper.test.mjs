@@ -1,0 +1,1199 @@
+// The real readerHelper.py, run where it cannot read agent files (macOS, or Linux outside
+// podman's user namespace): framing, request validation, protocol failures and its launch
+// through the real client. Its file-reading behaviour is checked inside a Box by
+// tests/integration/workspace-processes/reader-box-check.sh.
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+import { createFrameDecoder, createReader } from '../../cli/server/workspaceProcesses/readerClient.mjs';
+
+const HELPER = fileURLToPath(new URL('../../cli/server/workspaceProcesses/readerHelper.py', import.meta.url));
+const PYTHON = '/usr/bin/python3';
+const CAN_READ_AGENT_FILES = process.platform === 'linux' && process.getuid?.() === 0;
+
+function startHelper(t) {
+    const child = spawn(PYTHON, ['-I', '-S', HELPER], { cwd: '/', env: {}, stdio: ['pipe', 'pipe', 'pipe'] });
+    const frames = [];
+    const waiters = [];
+    let stderr = '';
+    const decoder = createFrameDecoder((value) => {
+        frames.push(value);
+        for (const waiter of waiters.splice(0)) waiter();
+    });
+    child.stdout.on('data', (chunk) => decoder.push(chunk));
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    const exited = new Promise((resolve) => child.on('close', (code, signal) => resolve({ code, signal })));
+    t.after(() => { if (child.exitCode === null) child.kill('SIGKILL'); });
+    return {
+        pid: child.pid,
+        frames,
+        exited,
+        stderr: () => stderr,
+        send(...messages) { child.stdin.write(messages.map((message) => `${JSON.stringify(message)}\n`).join('')); },
+        sendRaw(text) { child.stdin.write(text); },
+        end() { child.stdin.end(); },
+        async until(predicate, ms = 5000) {
+            const deadline = Date.now() + ms;
+            while (!predicate(frames)) {
+                if (Date.now() > deadline) throw new Error(`helper frames: ${JSON.stringify(frames.map((f) => [f.type, f.id]))}; stderr: ${stderr}`);
+                await new Promise((resolve) => { waiters.push(resolve); setTimeout(resolve, 50); });
+            }
+        },
+        answer(id) { return frames.find((value) => value.type === 'J' && value.id === id)?.message; },
+    };
+}
+
+test('the helper starts with an empty environment and announces protocol 2 and its own pid', async (t) => {
+    const helper = startHelper(t);
+    helper.send({ id: 1, op: 'ping' });
+    await helper.until(() => helper.answer(1));
+    assert.equal(helper.frames[0].type, 'J');
+    assert.equal(helper.frames[0].id, 0);
+    assert.equal(helper.frames[0].message.ready, true);
+    assert.equal(helper.frames[0].message.protocol, 2);
+    assert.ok(Number.isSafeInteger(helper.frames[0].message.pid) && helper.frames[0].message.pid > 1);
+    assert.equal(helper.frames[0].message.pid, helper.pid, 'the helper reports its own pid');
+    assert.deepEqual(helper.answer(1), { id: 1, ok: true });
+    helper.end();
+    assert.deepEqual(await helper.exited, { code: 0, signal: null });
+    assert.equal(helper.stderr(), '');
+});
+
+test('two self-test answers interleave their data frames and re-assemble exactly', async (t) => {
+    const helper = startHelper(t);
+    const first = Buffer.from('first answer, a little longer than the second one');
+    const second = Buffer.from('second answer');
+    helper.send(
+        { id: 5, op: 'echo', data: first.toString('base64'), frame: 4 },
+        { id: 6, op: 'echo', data: second.toString('base64'), frame: 3 },
+    );
+    await helper.until((frames) => frames.filter((value) => value.type === 'E').length === 2);
+    const data = (id) => Buffer.concat(helper.frames.filter((value) => value.type === 'D' && value.id === id).map((value) => value.data));
+    assert.equal(data(5).toString(), first.toString());
+    assert.equal(data(6).toString(), second.toString());
+    assert.ok(helper.frames.filter((value) => value.type === 'D' && value.id === 5).every((value) => value.data.length <= 4));
+    const order = helper.frames.filter((value) => value.type === 'D').map((value) => value.id);
+    assert.deepEqual(order.slice(0, 4), [5, 6, 5, 6], 'the scheduler alternates between answers');
+    const ends = helper.frames.filter((value) => value.type === 'E').map((value) => value.id);
+    assert.deepEqual(ends, [6, 5]);
+});
+
+test('the helper validates every request before anything else', async (t) => {
+    const helper = startHelper(t);
+    const path = (bytes) => Buffer.from(bytes).toString('base64');
+    helper.send(
+        { id: 1, op: 'openScript', pid: 5, start: '1', mark: '7', owner: 'o', path: path('a\0b') },
+        { id: 2, op: 'openScript', pid: 5, start: '1', mark: '7', owner: 'o', path: path('x'.repeat(4097)) },
+        { id: 3, op: 'openScript', pid: 5, start: '1', mark: '7', owner: 'o', path: '' },
+        { id: 4, op: 'openScript', pid: 5, start: '01', mark: '7', owner: 'o', path: path('x') },
+        { id: 5, op: 'openExecutable', pid: 0, start: '1', mark: '7', owner: 'o' },
+        { id: 6, op: 'openExecutable', pid: 5, start: '1', mark: '7', owner: 'o', extra: true },
+        { id: 7, op: 'fingerprint', handle: 1, maxBytes: 256 * 1024 * 1024 + 1 },
+        { id: 8, op: 'read', handle: 1, offset: 0, length: 0, maxBytes: 10 },
+        { id: 9, op: 'confirmDeleted', handle: 1, linkText: path('a\0') },
+        { id: 10, op: 'nope' },
+        { id: 11, op: 'echo', data: '***', frame: 4 },
+        { id: 12, op: 'cancel', target: 999 },
+        { id: 13, op: 'openExecutable', pid: 5, start: '1', mark: '7', owner: 'o' },
+        { id: 14, op: 'openScript', pid: 5, start: '1', mark: '7', owner: 'o', path: path('x'.repeat(4096)) },
+        { id: 15, op: 'openExecutable', pid: 5, start: '1' },
+        { id: 16, op: 'openExecutable', pid: 5, start: '1', mark: '07', owner: 'o' },
+        { id: 17, op: 'openScript', pid: 5, start: '1', mark: 'x', owner: 'o', path: path('x') },
+        { id: 18, op: 'openExecutable', pid: 5, start: '1', mark: '7' },
+        { id: 19, op: 'openExecutable', pid: 5, start: '1', mark: '7', owner: '' },
+        { id: 20, op: 'openScript', pid: 5, start: '1', mark: '7', owner: 'x'.repeat(257), path: path('x') },
+        { id: 21, op: 'openExecutable', pid: 5, start: '1', mark: '7', owner: 7 },
+    );
+    await helper.until(() => helper.answer(21));
+    const code = (id) => [helper.answer(id).code, helper.answer(id).reason];
+    assert.deepEqual(code(1), ['not-regular', 'invalid-path']);
+    assert.deepEqual(code(2), ['not-regular', 'invalid-path']);
+    assert.deepEqual(code(3), ['not-regular', 'invalid-path']);
+    assert.deepEqual(code(4), ['invalid-request', 'start']);
+    assert.deepEqual(code(5), ['invalid-request', 'pid']);
+    assert.deepEqual(code(6), ['invalid-request', 'shape']);
+    assert.deepEqual(code(7), ['invalid-request', 'maxBytes']);
+    assert.deepEqual(code(8), ['invalid-request', 'length']);
+    assert.deepEqual(code(9), ['invalid-request', 'invalid-path']);
+    assert.deepEqual(code(10), ['invalid-request', 'shape']);
+    assert.deepEqual(code(11), ['invalid-request', 'data']);
+    assert.deepEqual(helper.answer(12), { id: 12, ok: true });
+    assert.deepEqual(code(15), ['invalid-request', 'shape'], 'mark is required');
+    assert.deepEqual(code(16), ['invalid-request', 'mark']);
+    assert.deepEqual(code(17), ['invalid-request', 'mark']);
+    assert.deepEqual(code(18), ['invalid-request', 'shape'], 'owner is required');
+    for (const id of [19, 20, 21]) assert.deepEqual(code(id), ['invalid-request', 'owner']);
+    if (!CAN_READ_AGENT_FILES) {
+        // Valid requests reach the platform check, which refuses outside podman's namespace.
+        assert.equal(helper.answer(13).code, 'reader-unavailable');
+        assert.equal(helper.answer(14).code, 'reader-unavailable');
+    }
+});
+
+test('protocol violations end the helper with status 2', async (t) => {
+    for (const input of [
+        'not json\n',
+        '{"op":"ping"}\n',
+        '{"id":0,"op":"ping"}\n',
+        '{"id":4294967296,"op":"ping"}\n',
+        `{"id":7,"op":"echo","data":"${Buffer.alloc(30000).toString('base64')}","frame":1}\n{"id":7,"op":"ping"}\n`,
+        `${'x'.repeat(70000)}`,
+    ]) {
+        const helper = startHelper(t);
+        helper.sendRaw(input);
+        const { code } = await helper.exited;
+        assert.equal(code, 2, `input ${input.slice(0, 40)}`);
+    }
+});
+
+test('the real client launches the real helper and stops it', async () => {
+    const spawned = [];
+    const reader = createReader({
+        command: [PYTHON, '-I', '-S', HELPER],
+        timeoutMs: 5000,
+        spawn(binary, args, options) {
+            const child = spawn(binary, args, options);
+            spawned.push({ options, child });
+            return child;
+        },
+    });
+    await reader.start();
+    assert.deepEqual(spawned[0].options.env, {});
+    if (!CAN_READ_AGENT_FILES) {
+        await assert.rejects(reader.openExecutable({ pid: 1, start: 1, mark: 1, owner: 'o' }), { code: 'reader-unavailable' });
+        await assert.rejects(reader.openScript({ pid: 1, start: 1, mark: 1, owner: 'o', path: '/x' }), { code: 'reader-unavailable' });
+    }
+    await reader.stop();
+    assert.equal(spawned[0].child.exitCode, 0);
+    assert.equal(spawned.length, 1);
+});
+
+test('the helper creates everything before a fork and talks to its child over a connection socket', () => {
+    const source = fs.readFileSync(HELPER, 'utf8');
+    const lines = source.split('\n');
+    const firstCode = lines.findIndex((line) => /^(def|class) /.test(line));
+    const imports = lines.map((line, index) => [line, index]).filter(([line]) => /^\s*(?:import\s+[\w.]+\s*$|import\s+[\w.]+(?:,|\s+as\s)|from\s+[\w.]+\s+import\s)/.test(line));
+    assert.ok(imports.length > 0);
+    for (const [line, index] of imports) {
+        assert.ok(index < firstCode && !/^\s/.test(line), `import outside the module header: ${line}`);
+    }
+    assert.match(source, /socket\.socketpair\(socket\.AF_UNIX, socket\.SOCK_SEQPACKET\)/);
+    assert.doesNotMatch(source, /SOCK_DGRAM/);
+    assert.match(source, /del sys\.path\[:\], sys\.meta_path\[:\], sys\.path_hooks\[:\]/);
+    for (const call of ['os.setgroups(groups)', 'os.setresgid(gid, gid, gid)', 'os.setresuid(uid, uid, uid)',
+        'CAPSET(ctypes.byref(CAP_HEADER), ctypes.byref(CAP_ZERO))', 'CAPGET(ctypes.byref(CAP_HEADER), ctypes.byref(CAP_CHECK))']) {
+        assert.ok(source.includes(call), call);
+    }
+    const inOrder = (message, ...needles) => {
+        let at = 0;
+        for (const needle of needles) {
+            const next = source.indexOf(needle, at);
+            assert.ok(next > 0, `${message}: missing ${needle}`);
+            at = next + needle.length;
+        }
+    };
+    inOrder('the child checks the identity, enters the root, drops its rights and only then resolves the path',
+        'uid, gid, groups = process_ids(pid_fd)', "require_identity(pid_fd, spec['start'], spec['mark'])",
+        'os.fchdir(root_fd)', 'os.chroot(', 'drop_privileges(uid, gid, groups)', 'require_reachable_cwd()',
+        'return child_open(path, tables, roots, private_pin)');
+    inOrder('the child classifies an O_PATH descriptor before any stat or reopen',
+        'path_fd = openat2(path, O_PATH)', "mount_id = mount_id_of(tables['fdinfo'], path_fd)", 'classify(mount_id,', 'info = os.fstat(path_fd)',
+        "reopen_for_reading(path_fd, tables['fd'])");
+    inOrder('the parent classifies a received script descriptor before any stat or reopen',
+        'def complete(self, result, path_fd):', 'mount = classify_here(path_fd, self.pid_fd)',
+        'require_identity(self.pid_fd', 'info = os.fstat(path_fd)', 'reopen_for_reading(path_fd, State.fd_dir_fd)');
+    inOrder('the parent classifies the root before it opens the executable or forks for a script',
+        'def open_executable(', 'root_fd = trusted_root(pid_fd)', "path_fd = os.open('exe', O_PATH",
+        'def open_script(', 'require_not_stalled(owner)', 'root_fd = trusted_root(pid_fd)', 'enqueue(ScriptJob(',
+        'def confirm_deleted(', 'require_not_stalled(handle.owner)', 'root_fd = trusted_root(pid_fd)', 'enqueue(ConfirmJob(');
+    const rootOpens = [...source.matchAll(/os\.open\('root'/g)].map((match) => match.index);
+    assert.equal(rootOpens.length, 1, 'a root is opened in one place only');
+    assert.ok(rootOpens[0] > source.indexOf('def open_root(') && rootOpens[0] < source.indexOf('def trusted_root('),
+        'that place is open_root');
+    assert.equal([...source.matchAll(/open_root\(/g)].length, 3, 'trusted_root and process mount description use the single root opener');
+    inOrder('an executable is opened O_PATH and classified before any stat or reopen',
+        "path_fd = os.open('exe', O_PATH", 'mount = classify_here(path_fd, pid_fd)', 'require_identity(pid_fd, start, mark)',
+        'info = os.fstat(path_fd)', 'reopen_for_reading(path_fd, State.fd_dir_fd)');
+    assert.doesNotMatch(source, /waitpid\([^)]*,\s*0\)/, 'the parent never waits for a child');
+    assert.match(source, /RESOLVE_NO_MAGICLINKS = 0x02/);
+    assert.doesNotMatch(source, /\b(execv|execl|subprocess|os\.system|popen)\b/i, 'the helper never executes anything');
+});
+
+// Loads the real helper module (its main loop does not run) and exercises the parts that need
+// no /proc and no user namespace.
+const HARNESS = String.raw`
+import importlib.util, json, os, signal, socket, sys, time
+spec = importlib.util.spec_from_file_location('reader_helper', sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+out = {}
+
+def outcome(function):
+    try:
+        return ['ok', function()]
+    except m.Refusal as error:
+        return [error.code, error.reason]
+
+long_point = b'/' + b'a' * 4200
+target = b'\n'.join([
+    b'21 1 0:45 / / rw,relatime - fuse.fuse-overlayfs fuse-overlayfs rw,user_id=0',
+    b'22 21 0:50 / /code ro,relatime - virtiofs share rw',
+    b'23 21 0:60 / /dev/shm rw - tmpfs shm rw',
+    b'24 21 0:70 / /mnt/agent rw - fuse.agentfs agentfs rw',
+    b'25 21 0:71 / /proc rw - proc proc rw',
+    b'26 21 0:72 / /mnt/own rw - overlay overlay rw',
+    b'27 21 0:73 / ' + long_point + b' rw - tmpfs t rw',
+    b'28 21 0:74 / /odd\\377\\040name rw - ramfs r ro',
+])
+own = b'1 0 0:45 / / rw - fuse.fuse-overlayfs x rw\n2 1 0:50 / /w rw - virtiofs share rw\n'
+table, devices = m.parse_mountinfo(target), m.devices_of(own)
+out['classify'] = {str(i): outcome(lambda i=i: m.classify(i, table, devices)) for i in (21, 22, 23, 24, 25, 26, 27, 28, 99)}
+
+fields = [b'S'] + [b'0'] * 18 + [b'555'] + [b'0'] * 5 + [b'777'] + [b'0'] * 20
+out['identity'] = list(m.identity_of(b'123 (odd) name) ' + b' '.join(fields)))
+
+class Job:
+    def __init__(self, owner):
+        self.owner = owner
+now = 1000.0
+def decide(children, running, owner):
+    m.CHILDREN.clear(); m.CHILDREN.update(children)
+    m.RUNNING.clear(); m.RUNNING.update({index: Job(name) for index, name in enumerate(running)})
+    return m.schedule(Job(owner), now)
+out['schedule'] = {
+    'two stuck': decide({1: ['A', 990.0], 2: ['A', 995.0]}, [], 'A'),
+    'other owner while A is stalled': decide({1: ['A', 990.0], 2: ['A', 995.0]}, [], 'B'),
+    'one stuck': decide({1: ['A', 990.0]}, [], 'A'),
+    'own child running': decide({}, ['A'], 'A'),
+    'another owner running': decide({}, ['A'], 'B'),
+    'running slots full': decide({}, ['A', 'B', 'C', 'D'], 'E'),
+    'stuck children hold no running slot': decide({i: ['S%d' % i, 990.0] for i in range(8)}, [], 'E'),
+}
+out['constants'] = [m.MAX_RUNNING_PER_OWNER, m.MAX_STUCK_PER_OWNER, m.MAX_RUNNING, m.MAX_UNREAPED, m.MAX_HANDLES]
+
+# Sixteen PID namespaces of one agent (a robot's inner containers) share the agent's budget:
+# every launch is followed by its child getting stuck.
+m.CHILDREN.clear(); m.RUNNING.clear()
+decisions = []
+for namespace in range(16):
+    decision = m.schedule(Job('robot'), now)
+    decisions.append(decision)
+    if decision == 'launch':
+        m.CHILDREN[1000 + namespace] = ['robot', now - 5]  # killed 5 s ago and still there: stuck
+out['sixteenNamespaces'] = decisions
+out['cleanBesideRobot'] = m.schedule(Job('clean'), now)
+
+# The global unreaped cap reached by several stalled owners: owners holding a stuck child are
+# refused, a clean owner is still launched.
+m.CHILDREN.clear(); m.RUNNING.clear()
+for index in range(m.MAX_UNREAPED - 1):
+    m.CHILDREN[3000 + index] = ['hostile-%d' % (index % 15), now - 5]
+m.CHILDREN[4000] = ['single', now - 5]
+out['cap'] = {'unreaped': len(m.CHILDREN), 'ownerWithOneStuck': m.schedule(Job('single'), now),
+              'cleanOwner': m.schedule(Job('clean'), now), 'hostile': m.schedule(Job('hostile-0'), now)}
+
+long_ago = time.monotonic() - 10  # both killed 10 s ago and still unreaped: stuck
+m.CHILDREN.clear(); m.CHILDREN.update({1: ['A', long_ago], 2: ['A', long_ago]}); m.RUNNING.clear()
+out['stalled'] = outcome(lambda: m.require_not_stalled('A'))
+out['notStalled'] = outcome(lambda: m.require_not_stalled('B'))
+m.CHILDREN.clear()
+
+def sleeper(seconds, before=None):
+    pid = os.fork()
+    if pid == 0:
+        if before:
+            before()
+        time.sleep(seconds)
+        os._exit(0)
+    return pid
+m.CHILDREN.clear()
+pid = sleeper(5)
+m.CHILDREN[pid] = ['K', 0.0]
+started = time.monotonic(); m.reap_children(); spent = time.monotonic() - started
+kept = pid in m.CHILDREN
+os.kill(pid, signal.SIGKILL)
+for _ in range(100):
+    m.reap_children()
+    if pid not in m.CHILDREN:
+        break
+    time.sleep(0.02)
+out['reap'] = {'fast': spent < 0.5, 'keptWhileAlive': kept, 'reapedAfterExit': pid not in m.CHILDREN}
+
+kind = getattr(socket, 'SOCK_SEQPACKET', socket.SOCK_STREAM)
+try:
+    parent, child = socket.socketpair(socket.AF_UNIX, kind)
+except OSError:
+    parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+pid = sleeper(5, lambda: child.sendmsg([b'{"ok":true,"exists":false}']))
+child.close()
+job = m.ConfirmJob.__new__(m.ConfirmJob)
+m.ChildJob.__init__(job, 1, None, None, (1, '1', '1', 'K'), b'/x')
+job.sock, job.child = parent, pid
+m.RUNNING.clear(); m.RUNNING[parent.fileno()] = job
+m.CHILDREN.clear(); m.CHILDREN[pid] = ['K', time.monotonic() + 9]
+time.sleep(0.2)
+started = time.monotonic(); result, fd = job.collect(); spent = time.monotonic() - started
+out['collect'] = {'result': result, 'fd': fd, 'fast': spent < 0.5, 'stillCounted': pid in m.CHILDREN,
+                  'running': len(m.RUNNING)}
+os.kill(pid, signal.SIGKILL); os.waitpid(pid, 0)
+
+written = []
+m.write_all = written.append
+sent = m.answer(5, big='x' * 70000)
+small = json.loads(written[-1][5:])
+out['oversize'] = {'sent': sent, 'answer': small, 'frameBytes': len(written[-1])}
+fd = os.open('/dev/null', os.O_RDONLY)
+m.HANDLES.clear(); m.State.reserved = 1
+m.publish(9, fd, (1, '1', '1', 'K'), os.stat('/'), {'id': 1, 'point': 'x' * 70000, 'fstype': 'tmpfs', 'readOnly': False}, None)
+try:
+    os.fstat(fd)
+    closed = False
+except OSError:
+    closed = True
+out['publishRollback'] = {'handles': len(m.HANDLES), 'closed': closed, 'reserved': m.State.reserved,
+                          'answer': json.loads(written[-1][5:])}
+# A process whose root is on an unaccepted file system: refused by the parent for every
+# operation, with no fork. Only /proc access is replaced; the trust rule is the real one.
+import base64
+forks = []
+real_fork = os.fork
+def no_fork():
+    forks.append(1)
+    raise AssertionError('fork attempted')
+os.fork = no_fork
+m.require_platform = lambda: None
+m.open_process = lambda pid: os.open('/', os.O_RDONLY)
+m.require_identity = lambda pid_fd, start, mark: None
+m.open_root = lambda pid_fd: os.open('/', os.O_RDONLY)
+root_mount = {'id': 26}
+m.classify_here = lambda fd, pid_fd: m.classify(root_mount['id'], table, devices)
+m.HANDLES.clear(); m.State.reserved = 0; m.CHILD_QUEUE.clear(); m.PENDING.clear()
+m.HANDLES[7] = m.Handle(os.open('/dev/null', os.O_RDONLY), (5, '1', '1', 'robot'), os.stat('/'))
+b64 = lambda text: base64.b64encode(text).decode('ascii')
+del written[:]
+for request in (
+    {'id': 41, 'op': 'openScript', 'pid': 5, 'start': '1', 'mark': '1', 'owner': 'robot', 'path': b64(b'/own.js')},
+    {'id': 42, 'op': 'openExecutable', 'pid': 5, 'start': '1', 'mark': '1', 'owner': 'robot'},
+    {'id': 43, 'op': 'confirmDeleted', 'handle': 7, 'linkText': b64(b'/x (deleted)')},
+):
+    m.handle_line(json.dumps(request).encode('utf-8'))
+answers = [json.loads(item[5:]) for item in written]
+out['untrustedRoot'] = {'answers': [[a['id'], a.get('code'), a.get('reason')] for a in answers], 'forks': len(forks),
+                        'queued': len(m.CHILD_QUEUE), 'pending': len(m.PENDING), 'reserved': m.State.reserved}
+# The same request with an accepted root is queued for a child (it would fork only when launched).
+root_mount['id'] = 21
+m.handle_line(json.dumps({'id': 44, 'op': 'openScript', 'pid': 5, 'start': '1', 'mark': '1', 'owner': 'robot',
+                          'path': b64(b'/own.js')}).encode('utf-8'))
+out['trustedRoot'] = {'queued': len(m.CHILD_QUEUE), 'forks': len(forks)}
+# A failing fork refuses only that job, and the helper goes on.
+m.CHILDREN.clear(); m.RUNNING.clear(); del written[:]
+def failing_fork():
+    raise OSError(11, 'Resource temporarily unavailable')
+os.fork = failing_fork
+m.service_children()
+out['forkFailure'] = {'answers': [json.loads(item[5:]) for item in written], 'queued': len(m.CHILD_QUEUE),
+                      'running': len(m.RUNNING), 'reserved': m.State.reserved}
+os.fork = real_fork
+print(json.dumps(out))
+`;
+
+let harnessOutput = null;
+function runHarness() {
+    harnessOutput ||= new Promise((resolve, reject) => {
+        const child = spawn(PYTHON, ['-I', '-S', '-c', HARNESS, HELPER], { cwd: '/', env: {}, stdio: ['ignore', 'pipe', 'pipe'] });
+        let stdout = '';
+        let stderr = '';
+        child.stdout.on('data', (chunk) => { stdout += chunk; });
+        child.stderr.on('data', (chunk) => { stderr += chunk; });
+        child.on('close', (code) => (code === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(stderr))));
+    });
+    return harnessOutput;
+}
+
+test('helper internals: classification, identity, stall refusal, non-blocking children, answer size', async () => {
+    const output = await runHarness();
+    const c = output.classify;
+    assert.deepEqual(c['21'], ['ok', { id: 21, point: '/', fstype: 'fuse.fuse-overlayfs', readOnly: false }], 'container root: device also mounted by the helper');
+    assert.deepEqual(c['22'], ['ok', { id: 22, point: '/code', fstype: 'virtiofs', readOnly: true }]);
+    assert.deepEqual(c['23'], ['ok', { id: 23, point: '/dev/shm', fstype: 'tmpfs', readOnly: false }], 'in-memory file system');
+    assert.deepEqual(c['24'], ['untrusted-fs', 'fuse.agentfs'], "the agent's own FUSE file system");
+    assert.deepEqual(c['25'], ['pseudo-fs', 'proc']);
+    assert.deepEqual(c['26'], ['untrusted-fs', 'overlay'], 'a kernel overlay the agent mounted');
+    assert.equal(c['27'][0], 'ok');
+    assert.equal(c['27'][1].point, null, 'a mount point longer than 4096 bytes is unknown');
+    assert.deepEqual(c['28'], ['ok', { id: 28, point: '/odd� name', fstype: 'ramfs', readOnly: true }]);
+    assert.deepEqual(c['99'], ['untrusted-fs', 'mount-not-in-process-table']);
+    assert.deepEqual(output.identity, ['555', '777'], 'start time is field 22 and the mark field 28');
+    assert.deepEqual(output.schedule, {
+        'two stuck': 'refuse', 'other owner while A is stalled': 'launch', 'one stuck': 'launch',
+        'own child running': 'wait', 'another owner running': 'launch', 'running slots full': 'wait',
+        'stuck children hold no running slot': 'launch',
+    });
+    assert.deepEqual(output.constants, [1, 2, 4, 32, 1024]);
+    assert.deepEqual(output.stalled, ['agent-stalled', 'owner-stalled']);
+    assert.equal(output.notStalled[0], 'ok');
+    assert.deepEqual(output.reap, { fast: true, keptWhileAlive: true, reapedAfterExit: true });
+    assert.deepEqual(output.collect, { result: { ok: true, exists: false }, fd: null, fast: true, stillCounted: true, running: 0 },
+        'a child that answered and then hangs never holds up the parent');
+    assert.equal(output.oversize.sent, false);
+    assert.deepEqual(output.oversize.answer, { id: 5, ok: false, code: 'reader-unavailable', reason: 'answer-too-large' });
+    assert.ok(output.oversize.frameBytes < 200);
+    assert.deepEqual(output.publishRollback, { handles: 0, closed: true, reserved: 0,
+        answer: { id: 9, ok: false, code: 'reader-unavailable', reason: 'answer-too-large' } });
+});
+
+test('per-owner stall budget: many namespaces of one agent, other owners, the global cap and untrusted roots', async () => {
+    const output = await runHarness();
+    assert.deepEqual(output.sixteenNamespaces, ['launch', 'launch', ...Array(14).fill('refuse')],
+        'sixteen namespaces of one owner share one budget: the third stuck child is never launched');
+    assert.equal(output.cleanBesideRobot, 'launch', 'another owner is launched while the first is stalled');
+    assert.deepEqual(output.cap, { unreaped: 32, ownerWithOneStuck: 'refuse', cleanOwner: 'launch', hostile: 'refuse' },
+        'at the global cap only owners that hold stuck children are refused');
+    assert.deepEqual(output.untrustedRoot, {
+        answers: [[41, 'untrusted-fs', 'overlay'], [42, 'untrusted-fs', 'overlay'], [43, 'untrusted-fs', 'overlay']],
+        forks: 0, queued: 0, pending: 0, reserved: 0,
+    }, 'a root on an unaccepted file system is refused by the parent, with no child, for every operation');
+    assert.deepEqual(output.trustedRoot, { queued: 1, forks: 0 });
+    // On macOS the socket pair already fails (no SEQPACKET); on Linux the patched fork does.
+    const [refused] = output.forkFailure.answers;
+    assert.deepEqual({ ...output.forkFailure, answers: undefined }, { answers: undefined, queued: 0, running: 0, reserved: 0 });
+    assert.equal(output.forkFailure.answers.length, 1);
+    assert.equal(refused.id, 44);
+    assert.equal(refused.code, 'reader-unavailable');
+    assert.match(refused.reason, /^launch:E[A-Z]+$/, 'a failing launch refuses that job and the helper goes on');
+});
+
+// Drives the real scheduling: request handling, service_children, the real launch() with a real
+// fork, collect, stop_child and reaping. Only the forked child's body is replaced (it answers at
+// once, answers late, or hangs, chosen by the looked-up path) and /proc access is stubbed. Where
+// os.kill is replaced by a no-op, a killed child survives its SIGKILL, as one blocked in an
+// agent's FUSE request does.
+const SCHEDULING_HARNESS = String.raw`
+import base64, importlib.util, json, os, select, signal, socket, sys, time
+try:
+    pair = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    pair[0].close(); pair[1].close()
+except OSError:
+    socket.SOCK_SEQPACKET = socket.SOCK_STREAM  # macOS has no SEQPACKET socket pairs
+spec = importlib.util.spec_from_file_location('reader_helper', sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+out = {}
+written = []
+m.write_all = written.append
+m.require_platform = lambda: None
+m.open_process = lambda pid: os.open('/', os.O_RDONLY)
+m.require_identity = lambda pid_fd, start, mark: None
+m.open_root = lambda pid_fd: os.open('/', os.O_RDONLY)
+m.classify_here = lambda fd, pid_fd: {'id': 1, 'point': '/', 'fstype': 'tmpfs', 'readOnly': False}
+m.CHILD_SECONDS = 0.4
+m.KILL_GRACE_SECONDS = 0.5
+launched = []
+real_launch = m.ChildJob.launch
+def recording_launch(self):
+    launched.append(self.rid)
+    real_launch(self)
+m.ChildJob.launch = recording_launch
+def fake_child_main(sock, pid_fd, root_fd, spec):
+    try:
+        if spec['path'] == b'/late':
+            time.sleep(0.3)
+        if spec['path'] in (b'/ok', b'/late'):
+            sock.sendmsg([b'{"ok":true,"exists":false}'])
+        else:
+            time.sleep(20)
+    finally:
+        os._exit(0)
+m.child_main = fake_child_main
+real_kill = os.kill
+handles, counter = {}, [1000]
+
+def handle_for(owner):
+    if owner not in handles:
+        hid = 100 + len(handles)
+        m.HANDLES[hid] = m.Handle(os.open('/dev/null', os.O_RDONLY), (5, '1', '1', owner), os.stat('/'))
+        handles[owner] = hid
+    return handles[owner]
+def request(owner, mode):
+    counter[0] += 1
+    m.handle_line(json.dumps({'id': counter[0], 'op': 'confirmDeleted', 'handle': handle_for(owner),
+                              'linkText': base64.b64encode(mode).decode('ascii')}).encode('utf-8'))
+    return counter[0]
+def cancel(target):
+    counter[0] += 1
+    m.handle_line(json.dumps({'id': counter[0], 'op': 'cancel', 'target': target}).encode('utf-8'))
+def code(rid):
+    for item in written:
+        message = json.loads(item[5:])
+        if message['id'] == rid:
+            return 'ok' if message.get('ok') else message.get('code')
+    return None
+def pump(seconds, until=lambda: False):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        m.service_children()
+        fds = list(m.RUNNING)
+        if fds:
+            readable, _, _ = select.select(fds, [], [], 0.02)
+            for fd in readable:
+                if fd in m.RUNNING:
+                    m.RUNNING[fd].finish()
+        else:
+            time.sleep(0.02)
+        if until():
+            return True
+    return False
+def reset():
+    os.kill = real_kill
+    for job in list(m.RUNNING.values()):
+        job.stop_child()
+    for pid in list(m.CHILDREN):
+        try:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+        except OSError:
+            pass
+    for table in (m.CHILDREN, m.RUNNING, m.PENDING):
+        table.clear()
+    m.CHILD_QUEUE.clear()
+    del written[:], launched[:]
+
+# Two owners whose child never answers, and a third owner served meanwhile.
+reset()
+x, y, z = request('X', b'/hang'), request('Y', b'/hang'), request('Z', b'/ok')
+pump(0.3, lambda: code(z) is not None)
+served = code(z)
+pump(3, lambda: code(x) and code(y) and not m.CHILDREN)
+out['twoHang'] = {'z': served, 'x': code(x), 'y': code(y), 'stalled': [m.stalled('X'), m.stalled('Y')],
+                  'stuck': [m.stuck_children('X'), m.stuck_children('Y')], 'launched': [launched.index(r) for r in (x, y, z)]}
+
+# A child that answers late, but before its deadline and kill: delivered, owner not stalled.
+reset()
+late = request('L', b'/late')
+pump(2, lambda: code(late) is not None and not m.CHILDREN)
+out['late'] = {'answer': code(late), 'stuck': m.stuck_children('L'), 'stalled': m.stalled('L')}
+
+# An answer waiting in the socket when the deadline passes (one slow loop turn) is delivered.
+reset()
+waiting = request('W', b'/ok')
+m.service_children()  # launches the child
+time.sleep(0.6)  # the child answered long ago; its deadline has passed meanwhile
+m.service_children()
+out['answerAtDeadline'] = {'answer': code(waiting), 'stalled': m.stalled('W')}
+
+# A killed child that dies promptly never makes its owner stuck, however often it happens.
+reset()
+answers = []
+for _ in range(5):
+    rid = request('P', b'/hang')
+    pump(3, lambda: code(rid) is not None and not m.CHILDREN)
+    answers.append(code(rid))
+final = request('P', b'/ok')
+pump(2, lambda: code(final) is not None)
+out['diesPromptly'] = {'answers': answers, 'stuck': m.stuck_children('P'), 'stalled': m.stalled('P'),
+                       'final': code(final)}
+
+# Children that survive their SIGKILL: the slot stays held while they die, each becomes stuck
+# after the grace time, two stall the owner and a third request is refused without a fork.
+# Another owner is served throughout.
+reset()
+os.kill = lambda pid, sig: None
+h1 = request('H', b'/hang')
+h2 = request('H', b'/ok')
+pump(0.5, lambda: code(h1) is not None)
+first_answer = code(h1)
+window = {'stuck': m.stuck_children('H'), 'dying': m.dying_children('H'), 'secondLaunched': h2 in launched}
+b1 = request('B', b'/ok')
+pump(0.3, lambda: code(b1) is not None)
+window['otherOwner'] = code(b1)
+pump(1, lambda: h2 in launched)
+after_grace = {'stuck': m.stuck_children('H'), 'secondLaunched': h2 in launched}
+pump(1, lambda: code(h2) is not None)
+h3 = request('H', b'/hang')
+pump(1.5, lambda: code(h3) is not None and m.stuck_children('H') == 2)
+h4 = request('H', b'/ok')
+pump(0.3)
+b2 = request('B', b'/ok')
+pump(0.5, lambda: code(b2) is not None)
+out['survivesKill'] = {'first': first_answer, 'window': window, 'afterGrace': after_grace, 'second': code(h2),
+                       'third': code(h3), 'stuck': m.stuck_children('H'), 'fourth': code(h4),
+                       'fourthLaunched': h4 in launched, 'otherOwnerAfter': code(b2)}
+
+# M-1: a cancel after a client timeout does not make the child stuck at once, but the owner gets
+# no second child until the cancelled one is reaped or stuck.
+reset()
+c1 = request('C', b'/hang')
+pump(0.2, lambda: c1 in launched)
+cancel(c1)
+c2 = request('C', b'/ok')
+prompt = {'stuckAtOnce': m.stuck_children('C'), 'secondLaunchedAtOnce': c2 in launched}
+pump(1, lambda: code(c2) is not None)
+prompt.update({'second': code(c2), 'stuck': m.stuck_children('C'), 'cancelledAnswered': code(c1)})
+reset()
+os.kill = lambda pid, sig: None
+d1 = request('D', b'/hang')
+pump(0.2, lambda: d1 in launched)
+cancel(d1)
+d2 = request('D', b'/hang')
+pump(0.2)
+held = {'stuck': m.stuck_children('D'), 'secondLaunched': d2 in launched}
+pump(1, lambda: d2 in launched)
+cancel(d2)
+pump(1, lambda: m.stuck_children('D') == 2)
+d3 = request('D', b'/ok')
+pump(0.3)
+out['cancelled'] = {'killable': prompt, 'heldWhileDying': held, 'stuck': m.stuck_children('D'),
+                    'third': code(d3), 'thirdLaunched': d3 in launched}
+
+# Queue order between owners: a second job of a busy owner waits, later owners go first.
+reset()
+labels = {}
+for label, owner, mode in (('A1', 'A', b'/hang'), ('A2', 'A', b'/ok'), ('B1', 'B', b'/ok'), ('C1', 'C', b'/ok')):
+    labels[request(owner, mode)] = label
+byname = {label: rid for rid, label in labels.items()}
+pump(0.3, lambda: code(byname['B1']) and code(byname['C1']))
+early = [labels[rid] for rid in launched]
+still_waiting = code(byname['A2']) is None
+pump(3, lambda: code(byname['A2']) is not None)
+out['order'] = {'early': early, 'a2Waited': still_waiting, 'all': [labels[rid] for rid in launched],
+                'answers': {label: code(rid) for rid, label in labels.items()}}
+
+# Jobs still queued are refused once their owner becomes stalled; other owners go on.
+reset()
+os.kill = lambda pid, sig: None
+queued = {label: request(owner, mode) for label, owner, mode in (
+    ('H1', 'S', b'/hang'), ('H2', 'S', b'/hang'), ('H3', 'S', b'/ok'), ('H4', 'S', b'/ok'), ('B1', 'B', b'/ok'))}
+pump(5, lambda: all(code(rid) for rid in queued.values()))
+out['queuedRefused'] = {'answers': {label: code(rid) for label, rid in queued.items()},
+                        'launched': sorted(label for label, rid in queued.items() if rid in launched)}
+reset()
+print(json.dumps(out))
+`;
+
+let schedulingOutput = null;
+function runScheduling() {
+    schedulingOutput ||= new Promise((resolve, reject) => {
+        const child = spawn(PYTHON, ['-I', '-S', '-c', SCHEDULING_HARNESS, HELPER], { cwd: '/', env: {}, stdio: ['ignore', 'pipe', 'pipe'] });
+        let stdout = '';
+        let stderr = '';
+        child.stdout.on('data', (chunk) => { stdout += chunk; });
+        child.stderr.on('data', (chunk) => { stderr += chunk; });
+        child.on('close', (code) => (code === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(stderr || stdout))));
+    });
+    return schedulingOutput;
+}
+
+test('scheduling: two owners whose child never answers, while a third owner is served', async () => {
+    const { twoHang } = await runScheduling();
+    assert.equal(twoHang.z, 'ok', 'the third owner is answered while the other two hang');
+    assert.deepEqual([twoHang.x, twoHang.y], ['timeout', 'timeout']);
+    assert.deepEqual(twoHang.stalled, [false, false], 'a lookup that ends at the time limit stalls nobody');
+    assert.deepEqual(twoHang.stuck, [0, 0]);
+    assert.deepEqual(twoHang.launched, [0, 1, 2], 'all three owners ran at the same time');
+});
+
+test('scheduling: a late answer before the kill is delivered and its owner is not stalled', async () => {
+    const { late } = await runScheduling();
+    assert.deepEqual(late, { answer: 'ok', stuck: 0, stalled: false });
+});
+
+test('scheduling: an answer waiting in the socket when the deadline passes is delivered, not expired', async () => {
+    const { answerAtDeadline } = await runScheduling();
+    assert.deepEqual(answerAtDeadline, { answer: 'ok', stalled: false });
+});
+
+test('scheduling: a killed child that dies promptly never makes its owner stuck', async () => {
+    const { diesPromptly } = await runScheduling();
+    assert.deepEqual(diesPromptly.answers, Array(5).fill('timeout'));
+    assert.equal(diesPromptly.stuck, 0);
+    assert.equal(diesPromptly.stalled, false);
+    assert.equal(diesPromptly.final, 'ok', 'five time limits in a row leave the owner served');
+});
+
+test('scheduling: children surviving their kill hold the slot, become stuck, and two stall the owner', async () => {
+    const { survivesKill } = await runScheduling();
+    assert.equal(survivesKill.first, 'timeout');
+    assert.deepEqual(survivesKill.window, { stuck: 0, dying: 1, secondLaunched: false, otherOwner: 'ok' },
+        'between the kill and the grace time the child is not stuck, but no second child of that owner runs');
+    assert.deepEqual(survivesKill.afterGrace, { stuck: 1, secondLaunched: true });
+    assert.equal(survivesKill.second, 'ok');
+    assert.equal(survivesKill.third, 'timeout');
+    assert.equal(survivesKill.stuck, 2);
+    assert.equal(survivesKill.fourth, 'agent-stalled', 'with two stuck children the owner is refused');
+    assert.equal(survivesKill.fourthLaunched, false, 'without a fork');
+    assert.equal(survivesKill.otherOwnerAfter, 'ok', 'other owners are still served');
+});
+
+test('scheduling: a child cancelled after a client timeout holds its slot until reaped or stuck (M-1)', async () => {
+    const { cancelled } = await runScheduling();
+    assert.deepEqual(cancelled.killable, {
+        stuckAtOnce: 0, secondLaunchedAtOnce: false, second: 'ok', stuck: 0, cancelledAnswered: null,
+    }, 'a cancelled child that dies is reaped; the next lookup runs after it and nothing is stuck');
+    assert.deepEqual(cancelled.heldWhileDying, { stuck: 0, secondLaunched: false },
+        'no second child while the cancelled one is dying');
+    assert.equal(cancelled.stuck, 2);
+    assert.equal(cancelled.third, 'agent-stalled');
+    assert.equal(cancelled.thirdLaunched, false);
+});
+
+test('scheduling: queue order between owners', async () => {
+    const { order } = await runScheduling();
+    assert.deepEqual(order.early, ['A1', 'B1', 'C1'], "A's second job waits for A's running child; B and C go first");
+    assert.equal(order.a2Waited, true);
+    assert.deepEqual(order.all, ['A1', 'B1', 'C1', 'A2']);
+    assert.deepEqual(order.answers, { A1: 'timeout', A2: 'ok', B1: 'ok', C1: 'ok' });
+});
+
+test('scheduling: jobs still queued are refused when their owner becomes stalled', async () => {
+    const { queuedRefused } = await runScheduling();
+    assert.deepEqual(queuedRefused.answers, { H1: 'timeout', H2: 'timeout', H3: 'agent-stalled', H4: 'agent-stalled', B1: 'ok' });
+    assert.deepEqual(queuedRefused.launched, ['B1', 'H1', 'H2'], 'no child is forked for the refused jobs');
+});
+
+test('a reaped child and a reused numeric pid are never signalled by an old job', async () => {
+    const script = String.raw`
+import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location('helper', sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+job = m.ChildJob(1, None, None, (1, '1', '1', 'owner'), b'/x')
+job.child = 123
+signals = []
+os.kill = lambda pid, sig: signals.append(pid)
+os.waitpid = lambda pid, flags: (pid, 0)
+m.CHILDREN[123] = ['owner', None, job]
+m.reap_children()
+job.stop_child()
+job.child = 123
+m.CHILDREN[123] = ['other', None, object()]
+job.stop_child()
+print(json.dumps(signals))
+`;
+    const output = await new Promise((resolve, reject) => {
+        const child = spawn(PYTHON, ['-I', '-S', '-c', script, HELPER], { cwd: '/', env: {}, stdio: ['ignore', 'pipe', 'pipe'] });
+        let stdout = '', stderr = '';
+        child.stdout.on('data', (chunk) => { stdout += chunk; });
+        child.stderr.on('data', (chunk) => { stderr += chunk; });
+        child.on('close', (code) => code === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(stderr)));
+    });
+    assert.deepEqual(output, []);
+});
+
+test('Box script containment compares the opened file and trusted directory identities', async () => {
+    const script = String.raw`
+import importlib.util, json, os, sys, tempfile
+spec = importlib.util.spec_from_file_location('helper', sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+with tempfile.TemporaryDirectory() as base:
+    root = os.path.realpath(os.path.join(base, 'trusted')); os.mkdir(root)
+    inside = os.path.join(root, 'script'); outside = os.path.join(base, 'private')
+    open(inside, 'w').write('ok'); open(outside, 'w').write('private')
+    os.symlink(inside, os.path.join(root, 'inside-link'))
+    os.symlink(outside, os.path.join(root, 'outside-link'))
+    view = os.path.join(base, 'target-view'); os.mkdir(view)
+    view_file = os.path.join(view, 'script'); open(view_file, 'w').write('different mount view')
+    info = os.stat(root)
+    trusted_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    other_fd = os.open(view, os.O_RDONLY | os.O_DIRECTORY)
+    roots = [(os.fsencode(root), trusted_fd)]
+    paths = {}; real_readlink = os.readlink
+    def readlink(path, dir_fd=None):
+        if dir_fd == 99: return os.fsencode(paths[int(path)])
+        return real_readlink(path, dir_fd=dir_fd)
+    os.readlink = readlink
+    real_fstat = os.fstat
+    target_dirs = set()
+    def fake_stat(fd):
+        return info if fd in target_dirs else real_fstat(fd)
+    os.fstat = fake_stat
+    target_view = [False]
+    def open_fake(path, flags, dir_fd=m.AT_FDCWD, resolve=0):
+        flags = os.O_RDONLY | (os.O_DIRECTORY if flags & os.O_DIRECTORY else 0)
+        if target_view[0] and dir_fd == m.AT_FDCWD and path == os.fsencode(root):
+            fd = os.open(view, flags); target_dirs.add(fd); return fd
+        return os.open(path, flags, **({} if dir_fd == m.AT_FDCWD else {'dir_fd': dir_fd}))
+    m.openat2 = open_fake
+    def check(path, selected_roots, reported=None):
+        fd = os.open(path, os.O_RDONLY); paths[fd] = reported or os.path.realpath(path)
+        try:
+            m.require_box_script(fd, 99, selected_roots)
+            return 'allowed'
+        except m.Refusal:
+            return 'refused'
+        finally: os.close(fd)
+    results = [check(os.path.join(root, 'inside-link'), roots),
+               check(os.path.join(root, 'outside-link'), roots),
+               check(inside, [(os.fsencode(root), other_fd)])]
+    target_view[0] = True
+    results.append(check(view_file, roots, inside))
+    os.fstat = real_fstat
+    os.close(trusted_fd); os.close(other_fd)
+    print(json.dumps(results))
+`;
+    const output = await new Promise((resolve, reject) => {
+        const child = spawn(PYTHON, ['-I', '-S', '-c', script, HELPER], { cwd: '/', env: {}, stdio: ['ignore', 'pipe', 'pipe'] });
+        let stdout = '', stderr = '';
+        child.stdout.on('data', (chunk) => { stdout += chunk; });
+        child.stderr.on('data', (chunk) => { stderr += chunk; });
+        child.on('close', (code) => code === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(stderr)));
+    });
+    assert.deepEqual(output, ['allowed', 'refused', 'refused', 'refused']);
+});
+
+test('mountinfo projection preserves bytes, rejects stacked mounts, and binds identity to mount ID', async () => {
+    const script = String.raw`
+import base64, errno, importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location('helper', sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+raw = (b'1 0 0:1 / / rw - ext4 x rw\n'
+       b'2 1 0:9 /physical\\040root /workspace rw - ext4 x rw\n'
+       b'3 1 0:77 / /private rw - tmpfs x rw\n')
+table = m.parse_mountinfo(raw)
+resolved = m.resolve_mount_sources([b'/workspace/dir', b'/private/a'], raw)
+stacked = raw + b'4 1 0:10 /hidden /workspace rw - ext4 x rw\n'
+ambiguous = m.resolve_mount_sources([b'/workspace/dir'], stacked)
+entry = m.select_mount(table, b'/private', exact=True)[1]
+real_open = m.openat2; real_id = m.mount_id_of
+m.openat2 = lambda path, flags: os.open('/dev/null', os.O_RDONLY)
+m.mount_id_of = lambda fdinfo, fd: 3
+found = m.mount_bind_identity(3, table, 0)
+m.mount_id_of = lambda fdinfo, fd: 4
+missing = m.mount_bind_identity(3, table, 0)
+m.openat2 = lambda *a, **k: (_ for _ in ()).throw(OSError(errno.EAGAIN, 'temporary'))
+try: m.mount_bind_identity(3, table, 0, required=True); temporary = 'allowed'
+except m.Refusal as error: temporary = error.code
+optional = m.mount_bind_identity(3, table, 0)
+print(json.dumps({'resolved': resolved, 'ambiguous': ambiguous, 'entry': entry,
+                  'found': found, 'missing': missing, 'temporary': temporary, 'optional': optional}))
+`;
+    const output = await new Promise((resolve, reject) => {
+        const child = spawn(PYTHON, ['-I', '-S', '-c', script, HELPER], { cwd: '/', env: {}, stdio: ['ignore', 'pipe', 'pipe'] });
+        let stdout = '', stderr = '';
+        child.stdout.on('data', (chunk) => { stdout += chunk; });
+        child.stderr.on('data', (chunk) => { stderr += chunk; });
+        child.on('close', (code) => code === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(stderr)));
+    });
+    const decode = (value) => Buffer.from(value, 'base64').toString();
+    assert.equal(output.resolved[0].deviceId, '0:9');
+    assert.equal(decode(output.resolved[0].rootB64), '/physical root/dir');
+    assert.equal(output.resolved[1].deviceId, '0:77');
+    assert.deepEqual(output.ambiguous, [null]);
+    assert.equal(decode(output.entry.pointB64), '/private');
+    assert.equal(output.found.mountId, 3);
+    assert.match(output.found.dev, /^\d+$/);
+    assert.match(output.found.ino, /^\d+$/);
+    assert.equal(output.missing, null);
+    assert.equal(output.temporary, 'reader-unavailable');
+    assert.equal(output.optional, null);
+});
+
+test('process mount description uses only proc metadata and rejects changed identity', async () => {
+    const script = String.raw`
+import base64, importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location('helper', sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+mounts = b'1 0 0:42 / / rw - tmpfs x rw\n2 1 0:44 /data /code rw - ext4 x rw\n'
+m.require_platform = lambda: None
+m.State.proc_fd = 91; m.State.fdinfo_fd = 92
+m.open_process = lambda pid: os.open('/dev/null', os.O_RDONLY)
+m.open_root = lambda fd: os.open('/dev/null', os.O_RDONLY)
+m.mount_id_of = lambda fdinfo, fd: 1
+reads = []
+changes = [False]; stat_count = [0]
+def read(fd, name, limit=65536):
+    reads.append(name)
+    if name == 'stat':
+        stat_count[0] += 1
+        return b'changed' if changes[0] and stat_count[0] == 2 else b'stable'
+    if name in ('mountinfo', 'self/mountinfo'): return mounts
+    raise AssertionError('unexpected path')
+m.read_small = read
+m.identity_of = lambda data: ('11', '2' if data == b'changed' else '1')
+answers = []
+m.answer = lambda rid, **fields: answers.append(fields)
+request = {'id': 1, 'op': 'describeProcessMounts', 'pid': 5, 'start': '11',
+           'targets': [base64.b64encode(b'/code').decode()]}
+m.dispatch(request, 1)
+changes[0] = True; stat_count[0] = 0
+try:
+    m.dispatch(request, 2)
+    changed = 'allowed'
+except m.Refusal as error:
+    changed = error.code
+print(json.dumps({'first': answers[0], 'changed': changed, 'reads': reads}))
+`;
+    const output = await new Promise((resolve, reject) => {
+        const child = spawn(PYTHON, ['-I', '-S', '-c', script, HELPER], { cwd: '/', env: {}, stdio: ['ignore', 'pipe', 'pipe'] });
+        let stdout = '', stderr = '';
+        child.stdout.on('data', (chunk) => { stdout += chunk; });
+        child.stderr.on('data', (chunk) => { stderr += chunk; });
+        child.on('close', (code) => code === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(stderr)));
+    });
+    assert.deepEqual(output.first.identity, { pid: 5, start: '11' });
+    assert.equal(output.first.root.deviceId, '0:42');
+    assert.equal(output.first.entries[0].deviceId, '0:44');
+    assert.equal(output.changed, 'identity-changed');
+    assert.ok(output.reads.every((name) => ['stat', 'mountinfo', 'self/mountinfo'].includes(name)));
+});
+
+test('private overlay witness rejects aliases, changed roots, nested mounts and changed mount tables', async () => {
+    const script = String.raw`
+import base64, importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location('helper', sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+request = {'containerId': 'a' * 64, 'layerId': 'c' * 64}
+point = m.PRIVATE_OVERLAY_ROOT + b'/' + request['layerId'].encode() + b'/merged'
+root = b'1 0 0:1 / / rw - ext4 x rw\n'
+owned = root + b'2 1 0:50 / ' + point + b' rw - overlay overlay rw\n'
+target = b'9 0 0:50 / / rw - overlay overlay rw\n10 9 0:70 / /nested rw - tmpfs x rw\n'
+state = {'own': owned, 'opened': []}
+m.read_whole = lambda fd, limit: state['own']
+def fake_open(path, flags, dir_fd=m.AT_FDCWD, resolve=0):
+    state['opened'].append([path.decode(), resolve])
+    return os.open('/dev/null', os.O_RDONLY)
+m.openat2 = fake_open
+m.mount_id_of = lambda fdinfo, fd: 2
+tables = {'own': 100, 'fdinfo': 101}
+pin = m.pin_private_root(request, tables)
+mt = m.parse_mountinfo(target)
+bind = {'mountId': 9, 'dev': pin['dev'], 'ino': pin['ino']}
+proof = m.private_root_proof(pin, 9, mt, bind, tables)
+wrong = m.private_root_proof(pin, 9, mt, {**bind, 'ino': str(int(pin['ino']) + 1)}, tables)
+nested = m.private_root_proof(pin, 10, mt, {**bind, 'mountId': 10}, tables)
+state['own'] = owned + b'3 1 0:51 / /other rw - tmpfs x rw\n'
+try: m.private_root_proof(pin, 9, mt, bind, tables); drift = 'allowed'
+except m.Refusal as error: drift = error.code
+state['own'] = owned + b'3 1 0:50 / /alias rw - overlay overlay rw\n'
+alias = m.pin_private_root(request, tables)
+state['own'] = owned + b'3 1 0:51 / ' + point + b' rw - overlay overlay rw\n'
+stack = m.pin_private_root(request, tables)
+mount = {'id': 9, 'pointB64': 'Lw==', 'rootB64': 'Lw==', 'deviceId': '0:50',
+         'fsTypeB64': base64.b64encode(b'overlay').decode(), 'ownTableHash': pin['ownTableHash'],
+         'bindIdentity': {'dev': pin['dev'], 'ino': pin['ino']}}
+m.attach_private_root(mount, {'privateRootProof': proof}, request)
+good = mount.get('privateRoot') == request
+mount.pop('privateRoot'); mount['ownTableHash'] = '0' * 64
+m.attach_private_root(mount, {'privateRootProof': proof}, request)
+stale = mount.get('privateRoot')
+os.close(pin['fd'])
+print(json.dumps({'good': good, 'wrong': wrong, 'nested': nested, 'drift': drift,
+                  'alias': alias, 'stack': stack, 'stale': stale, 'opened': state['opened']}))
+`;
+    const output = await new Promise((resolve, reject) => {
+        const child = spawn(PYTHON, ['-I', '-S', '-c', script, HELPER], { cwd: '/', env: {}, stdio: ['ignore', 'pipe', 'pipe'] });
+        let stdout = '', stderr = '';
+        child.stdout.on('data', (chunk) => { stdout += chunk; });
+        child.stderr.on('data', (chunk) => { stderr += chunk; });
+        child.on('close', (code) => code === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(stderr)));
+    });
+    assert.equal(output.good, true);
+    for (const key of ['wrong', 'nested', 'alias', 'stack', 'stale']) assert.equal(output[key], null, key);
+    assert.equal(output.drift, 'reader-unavailable');
+    assert.equal(output.opened.length, 1);
+    assert.match(output.opened[0][0], /^\/home\/podman\/\.local\/share\/containers\/storage\/overlay\/c{64}\/merged$/);
+    assert.equal(output.opened[0][1], 6, 'lookup refuses symlinks and magic links');
+});
+
+test('executable witness failures are reported for retry and release their owned descriptor', async () => {
+    const script = String.raw`
+import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location('helper', sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+root = {'containerId': 'a' * 64, 'layerId': 'b' * 64}
+outputs = []
+for requested, code in ((root, 'timeout'), (root, 'reader-unavailable'), (root, 'identity-changed'), (None, 'timeout')):
+    fd = os.open('/dev/null', os.O_RDONLY)
+    m.State.reserved = 1
+    job = m.ExecutableJob(1, None, None, (1, '1', '1', 'owner'), b'/x', fd, os.fstat(fd), {'id': 5}, requested)
+    events = []
+    m.refuse = lambda rid, error: events.append(['refuse', error.code])
+    def publish(rid, handle, identity, info, mount, mode):
+        events.append(['publish', mode]); os.close(handle); m.State.reserved -= 1
+    m.publish = publish
+    job.expire(m.Refusal(code, 'controlled'))
+    try: os.fstat(fd); closed = False
+    except OSError: closed = True
+    outputs.append({'events': events, 'closed': closed, 'reserved': m.State.reserved})
+print(json.dumps(outputs))
+`;
+    const output = await new Promise((resolve, reject) => {
+        const child = spawn(PYTHON, ['-I', '-S', '-c', script, HELPER], { cwd: '/', env: {}, stdio: ['ignore', 'pipe', 'pipe'] });
+        let stdout = '', stderr = '';
+        child.stdout.on('data', (chunk) => { stdout += chunk; });
+        child.stderr.on('data', (chunk) => { stderr += chunk; });
+        child.on('close', (code) => code === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(stderr)));
+    });
+    assert.deepEqual(output, [
+        { events: [['refuse', 'timeout']], closed: true, reserved: 0 },
+        { events: [['refuse', 'reader-unavailable']], closed: true, reserved: 0 },
+        { events: [['refuse', 'identity-changed']], closed: true, reserved: 0 },
+        { events: [['publish', null]], closed: true, reserved: 0 },
+    ]);
+});
+
+test('a witness-only executable lookup can succeed after a timeout and never launches for a stalled owner', async () => {
+    const script = String.raw`
+import contextlib, errno, importlib.util, json, os, sys, tempfile
+spec = importlib.util.spec_from_file_location('helper', sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+root = {'containerId': 'a' * 64, 'layerId': 'b' * 64}
+mount = {'id': 5, 'pointB64': 'Lw==', 'rootB64': 'Lw==', 'deviceId': '0:50',
+         'fsTypeB64': 'b3ZlcmxheQ==', 'ownTableHash': 'c' * 64}
+proof = {'mountId': 5, 'deviceId': '0:50', 'fsTypeB64': 'b3ZlcmxheQ==',
+         'ownTableHash': 'c' * 64, 'dev': '7', 'ino': '8'}
+old_open = os.open; old_readlink = os.readlink
+with tempfile.TemporaryFile() as temp:
+    temp.write(b'x'); temp.flush()
+    m.open_process = lambda pid: os.dup(temp.fileno())
+    m.trusted_root = lambda fd: os.dup(temp.fileno())
+    m.require_identity = lambda *args: None
+    m.classify_here = lambda fd, pid_fd: dict(mount)
+    m.reopen_for_reading = lambda fd, directory: os.dup(fd)
+    m.WATCHDOG = contextlib.nullcontext()
+    def fake_open(path, flags, **kwargs):
+        if path == 'exe': return os.dup(temp.fileno())
+        return old_open(path, flags, **kwargs)
+    os.open = fake_open
+    def no_link(path, **kwargs):
+        if path == b'exe': raise OSError(errno.ENAMETOOLONG, 'long')
+        return old_readlink(path, **kwargs)
+    os.readlink = no_link
+    events = []; queued = []
+    m.refuse = lambda rid, error: events.append(['refuse', error.code])
+    def publish(rid, fd, identity, info, value, mode):
+        events.append(['publish', value.get('privateRoot'), mode]); os.close(fd); m.State.reserved -= 1
+    m.publish = publish
+    m.enqueue = lambda job: queued.append(job)
+    m.stalled = lambda owner: False
+    m.State.reserved = 0
+    m.open_executable(1, 1, '1', '1', 'owner', root)
+    first = queued.pop(); first.expire(m.Refusal('timeout', 'controlled'))
+    after_failure = m.State.reserved
+    m.open_executable(2, 1, '1', '1', 'owner', root)
+    second = queued.pop()
+    no_path = second.path is None
+    second.complete({'dirWorldWritable': None, 'bindIdentity': {'mountId': 5, 'dev': '7', 'ino': '8'}, 'privateRootProof': proof}, None)
+    second.cleanup()
+    after_success = m.State.reserved
+    m.stalled = lambda owner: True
+    m.open_executable(3, 1, '1', '1', 'owner', root)
+    m.open_executable(4, 1, '1', '1', 'owner', None)
+    os.open = old_open; os.readlink = old_readlink
+    print(json.dumps({'events': events, 'afterFailure': after_failure, 'afterSuccess': after_success,
+                      'afterStalled': m.State.reserved, 'queued': len(queued), 'noPath': no_path}))
+`;
+    const output = await new Promise((resolve, reject) => {
+        const child = spawn(PYTHON, ['-I', '-S', '-c', script, HELPER], { cwd: '/', env: {}, stdio: ['ignore', 'pipe', 'pipe'] });
+        let stdout = '', stderr = '';
+        child.stdout.on('data', (chunk) => { stdout += chunk; });
+        child.stderr.on('data', (chunk) => { stderr += chunk; });
+        child.on('close', (code) => code === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(stderr)));
+    });
+    assert.deepEqual(output, { events: [['refuse', 'timeout'], ['publish', { containerId: 'a'.repeat(64), layerId: 'b'.repeat(64) }, null],
+        ['refuse', 'agent-stalled'], ['publish', null, null]], afterFailure: 0, afterSuccess: 0, afterStalled: 0, queued: 0, noPath: true });
+});
+
+test('private witness lookup retries transient errors and closes its temporary descriptor', async () => {
+    const script = String.raw`
+import errno, importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location('helper', sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+request = {'containerId': 'a' * 64, 'layerId': 'b' * 64}
+point = m.PRIVATE_OVERLAY_ROOT + b'/' + request['layerId'].encode() + b'/merged'
+mounts = b'1 0 0:1 / / rw - ext4 x rw\n2 1 0:50 / ' + point + b' rw - overlay overlay rw\n'
+m.mount_id_of = lambda fdinfo, fd: 2
+opened = []
+def fake_open(path, flags, **kwargs):
+    fd = os.open('/dev/null', os.O_RDONLY); opened.append(fd); return fd
+m.openat2 = fake_open
+state = {'calls': 0, 'mode': 'temporary'}
+def read(fd, limit):
+    state['calls'] += 1
+    if state['mode'] == 'temporary' and state['calls'] == 2: raise OSError(errno.EAGAIN, 'again')
+    return mounts
+m.read_whole = read
+try: m.pin_private_root(request, {'own': 1, 'fdinfo': 2}); temporary = 'allowed'
+except m.Refusal as error: temporary = error.code
+try: os.fstat(opened[0]); closed = False
+except OSError: closed = True
+state['mode'] = 'ordinary'; state['calls'] = 0
+m.openat2 = lambda *a, **k: (_ for _ in ()).throw(OSError(errno.ENOENT, 'missing'))
+missing = m.pin_private_root(request, {'own': 1, 'fdinfo': 2})
+m.openat2 = lambda *a, **k: (_ for _ in ()).throw(m.Refusal('reader-unavailable', 'openat2-unavailable'))
+unsupported = m.pin_private_root(request, {'own': 1, 'fdinfo': 2})
+m.openat2 = lambda *a, **k: (_ for _ in ()).throw(m.Refusal('identity-changed', 'changed'))
+try: m.pin_private_root(request, {'own': 1, 'fdinfo': 2}); identity = 'allowed'
+except m.Refusal as error: identity = error.code
+print(json.dumps({'temporary': temporary, 'closed': closed, 'missing': missing, 'unsupported': unsupported, 'identity': identity}))
+`;
+    const output = await new Promise((resolve, reject) => {
+        const child = spawn(PYTHON, ['-I', '-S', '-c', script, HELPER], { cwd: '/', env: {}, stdio: ['ignore', 'pipe', 'pipe'] });
+        let stdout = '', stderr = '';
+        child.stdout.on('data', (chunk) => { stdout += chunk; });
+        child.stderr.on('data', (chunk) => { stderr += chunk; });
+        child.on('close', (code) => code === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(stderr)));
+    });
+    assert.deepEqual(output, { temporary: 'reader-unavailable', closed: true, missing: null, unsupported: null, identity: 'identity-changed' });
+});
+
+test('private pin is closed if process identity work fails before chroot', async () => {
+    const script = String.raw`
+import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location('helper', sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+real_open = os.open
+opened = []
+def fake_open(path, flags, **kwargs):
+    fd = real_open('/dev/null', os.O_RDONLY); opened.append(fd); return fd
+os.open = fake_open
+pinned = []
+def fake_pin(request, tables):
+    fd = real_open('/dev/null', os.O_RDONLY); pinned.append(fd); return {'fd': fd}
+m.pin_private_root = fake_pin
+m.process_ids = lambda fd: (_ for _ in ()).throw(m.Refusal('identity-changed', 'controlled'))
+try: m.child_work_with_roots(1, 2, {'action': 'dirmode', 'path': None, 'privateRoot': {}}, None); code = 'allowed'
+except m.Refusal as error: code = error.code
+try: os.fstat(pinned[0]); closed = False
+except OSError: closed = True
+for fd in opened: os.close(fd)
+os.open = real_open
+print(json.dumps({'code': code, 'closed': closed}))
+`;
+    const output = await new Promise((resolve, reject) => {
+        const child = spawn(PYTHON, ['-I', '-S', '-c', script, HELPER], { cwd: '/', env: {}, stdio: ['ignore', 'pipe', 'pipe'] });
+        let stdout = '', stderr = '';
+        child.stdout.on('data', (chunk) => { stdout += chunk; });
+        child.stderr.on('data', (chunk) => { stderr += chunk; });
+        child.on('close', (code) => code === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(stderr)));
+    });
+    assert.deepEqual(output, { code: 'identity-changed', closed: true });
+});
+
+test('executable proof recheck retries changed mount table and releases its descriptor', async () => {
+    const script = String.raw`
+import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location('helper', sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+fd = os.open('/dev/null', os.O_RDONLY); m.State.reserved = 1
+request = {'containerId': 'a' * 64, 'layerId': 'b' * 64}
+job = m.ExecutableJob(1, None, None, (1, '1', '1', 'owner'), b'/x', fd, os.fstat(fd),
+                      {'id': 5, 'ownTableHash': 'c' * 64}, request)
+events = []
+m.refuse = lambda rid, error: events.append(error.code)
+m.classify_here = lambda fd, pid_fd: {'id': 5, 'ownTableHash': 'd' * 64}
+job.complete({'dirWorldWritable': None}, None); job.cleanup()
+try: os.fstat(fd); closed = False
+except OSError: closed = True
+print(json.dumps({'events': events, 'closed': closed, 'reserved': m.State.reserved}))
+`;
+    const output = await new Promise((resolve, reject) => {
+        const child = spawn(PYTHON, ['-I', '-S', '-c', script, HELPER], { cwd: '/', env: {}, stdio: ['ignore', 'pipe', 'pipe'] });
+        let stdout = '', stderr = '';
+        child.stdout.on('data', (chunk) => { stdout += chunk; });
+        child.stderr.on('data', (chunk) => { stderr += chunk; });
+        child.on('close', (code) => code === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(stderr)));
+    });
+    assert.deepEqual(output, { events: ['reader-unavailable'], closed: true, reserved: 0 });
+});

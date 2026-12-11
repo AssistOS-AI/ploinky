@@ -158,7 +158,7 @@ function currentRouterInventory(historical, readSource) {
   const current = buildLiveSessionsRouterInventory(historical, readSource('cli/server/handlers/webtty.js'));
   const file = 'cli/server/RoutingServer.js';
   const bytes = readSource(file);
-  const sourceBlobSha256 = '09e2aea3bbdf6dc70f01320dd74c246a491ff04f68437281a05db2bc66eb02b2';
+  const sourceBlobSha256 = '48dab8af88b392632e8788848b008b2cf32bebbf9607fb3c24c917cc8a73e4a3';
   const line = 481;
   const path = '/api/router/canary/status';
   const anchor = `if (requestedUrl.pathname === '${path}' && routePlan.hostSelection?.kind === 'control') {`;
@@ -171,8 +171,9 @@ function currentRouterInventory(historical, readSource) {
     coverage: 'inventoried; live evidence required',
   });
   const lifecycle = marketplaceLifecycleRows(readSource);
-  assert.ok(current.every(existing => ![row, ...lifecycle].some(added => added.id === existing.id)), 'DUPLICATE_ROUTER_OBLIGATION');
-  return Object.freeze([...current, row, ...lifecycle]);
+  const processes = workspaceProcessesRows(readSource);
+  assert.ok(current.every(existing => ![row, ...lifecycle, ...processes].some(added => added.id === existing.id)), 'DUPLICATE_ROUTER_OBLIGATION');
+  return Object.freeze([...current, row, ...lifecycle, ...processes]);
 }
 
 // Marketplace Restart and Reinstall, added after the reviewed prior inventories.
@@ -190,6 +191,29 @@ export function marketplaceLifecycleRows(readSource = readRouterSource) {
     notes: `Body action=${action}, agentRef and, for an aliased instance, alias. Browser admin + Origin/CSRF; workingFolder, session and actor in a session body are ignored. Under the captured PROD the request is 403 disabled_in_production before the target is read or any assertion is verified. A Bearer caller's assertion is verified for marketplace.${action} before any other answer (401 agent_assertion_rejected otherwise); the verified agent must then hold routerAccess.agentLifecycle on every route it owns in the verified generation, each from a source below the managed repositories directory, else 403 agent_action_forbidden. Such an agent also sends workingFolder and a UUID session (400 session_required, invalid_working_folder); the target's source from its own route in that generation must be inside the folder and not the caller (403), and host hooks or runtime privileges are refused (409). Agent requests are always asynchronous, never join a running operation (409 agent_operation_in_progress), and their receipt is read only by that agent with that session. The target must be exactly one enabled non-canary instance with a readable manifest; nothing is enabled or installed.`,
     coverage: 'inventoried; live evidence required',
     gap: 'Lifecycle operations require a valid disposable fixture agent and positive control; never run against a business runtime.',
+  }));
+}
+
+// The private process inventory, added after the reviewed prior inventories. Private listener only, like the other
+// private-* rows: no browser principal, administrator included, can call it.
+export function workspaceProcessesRows(readSource = readRouterSource) {
+  const file = 'cli/server/edgeRoutePlan.js';
+  const bytes = readSource(file);
+  const sourceBlobSha256 = 'a1d9f0c82ecebbb2cc206a0927bbbe22f4ad3b2e6f504e4c32713ef195b9f1ac';
+  const line = 1021;
+  const anchor = "if (pathname === '/api/edge/workspace-processes') {";
+  assert.equal(createHash('sha256').update(bytes).digest('hex'), sourceBlobSha256, 'UNREVIEWED_WORKSPACE_PROCESSES_SOURCE');
+  assert.equal(bytes.toString().split('\n')[line - 1]?.trim(), anchor, 'WORKSPACE_PROCESSES_STATEMENT_MISMATCH');
+  const common = 'Private listener only. A generation-bound agent assertion with replay protection (a replayed assertion is 401), from a current agent instance whose manifest sets routerAccess.workspaceProcesses: true in the verified generation (derived per request; any other agent is 403). The plan is committed before any effect (503 edge_generation_changed). Public TCP has no handler; user roles including admin cannot use the private API.';
+  return [
+    ['GET', '/api/edge/workspace-processes?follow=1', 'The raw target must be exactly that query, optionally with &after=<epoch>.<sequence>; anything else is 400 WORKSPACE_PROCESSES_REQUEST_INVALID. Newline-delimited records of the running programs (masked command lines, executable and script identity, fingerprints, usage, gaps), the grant holders and the monitoring switch list. Ends when the lease stops being current, when the client closes or when 8 MiB of records are unsent.'],
+    ['POST', '/api/edge/workspace-processes', 'No query; JSON body of at most 64 KiB (413 request_too_large). action=policy replaces the list of agents whose monitoring is off and, optionally, the list of agents whose private-home scripts may be handed over (scanPrivateHome), recording the caller as setBy (400 invalid_policy, 409 stale_policy_revision). action=file hands over the bytes of one eligible executable or script of a running program, named by pid, start time, exec generation and the reported SHA-256, never by path, with the refusals of the Phase 0 contract 5.4. No stop or kill operation.'],
+  ].map(([method, path, detail]) => Object.freeze({
+    id: `private-workspace-processes.${method.toLowerCase()}`, method, path,
+    source: `${file}:${line}`, sourceBlobSha256, anchor, expected: { ...access.private },
+    notes: `${common} ${detail}`,
+    coverage: 'inventoried; live evidence required',
+    gap: 'Only public-boundary negative probe; never expose/connect private 8081 or borrow agent credentials. A positive control needs a disposable agent that holds the grant.',
   }));
 }
 
@@ -219,7 +243,8 @@ export function routerSourceDrift({ readSource = readRouterSource } = {}) {
     } catch (error) {
       const reason = String(error?.message ?? error).split('\n')[0];
       const surface = reason.includes('CANARY_STATUS') ? 'CANARY_STATUS'
-        : reason.includes('MARKETPLACE_LIFECYCLE') ? 'MARKETPLACE_LIFECYCLE' : 'LIVE_SESSIONS';
+        : reason.includes('MARKETPLACE_LIFECYCLE') ? 'MARKETPLACE_LIFECYCLE'
+          : reason.includes('WORKSPACE_PROCESSES') ? 'WORKSPACE_PROCESSES' : 'LIVE_SESSIONS';
       drift.push(`${surface}_SOURCE_DRIFT: ${reason}`);
     }
   }

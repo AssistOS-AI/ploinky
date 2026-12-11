@@ -926,7 +926,7 @@ async function processPrivateRequest(req, res) {
     }
     let body;
     try {
-        body = await readPrivateRequestBody(req);
+        body = await readPrivateRequestBody(req, { plan: routePlan });
         authorizePrivateRoutePlan({ req, plan: routePlan, body });
     } catch (error) {
         sendPrivateError(res, error);
@@ -993,6 +993,7 @@ async function processPrivateRequest(req, res) {
     }
     // Loaded lazily so the reviewed Router reference lines keep their positions.
     if (routePlan.kind === 'private-operation' && routePlan.operation === 'agent-exec') return (await import('./agentExec/agentExecRoute.js')).handleAgentExecRequest({ req, res, routePlan, body, commitRoutePlan });
+    if (routePlan.kind === 'private-operation' && routePlan.operation === 'workspace-processes') return (await import('./workspaceProcesses/route.mjs')).handleWorkspaceProcessesRequest({ req, res, routePlan, body, commitRoutePlan });
     req.edgeBufferedBody = body;
     if (routePlan.kind === 'agent-port') {
         await executeHttpPlan({

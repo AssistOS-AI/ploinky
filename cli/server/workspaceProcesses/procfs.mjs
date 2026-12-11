@@ -1,0 +1,182 @@
+import { createHash } from 'node:crypto';
+import nodeFsSync from 'node:fs';
+import nodeFs from 'node:fs/promises';
+
+// Every read of the process table goes through this module, so a test can record exactly which files the sampler touched.
+// The file system is injected: the default reads the real root, tests give a fake tree.
+//
+// The status line, the links, the user id files and the directory listing are read with the synchronous calls. They are
+// answered by the kernel from its own tables without taking any lock on the target's memory, so a process cannot stall them
+// however it is built, and one synchronous read costs a fraction of the thread-pool hand-offs of an asynchronous one. The
+// command line is different: it reads the target's own memory, which a hostile process can back with something that never
+// answers, so it is the one read that stays asynchronous (and is limited elsewhere).
+
+const GONE_CODES = new Set(['ENOENT', 'ESRCH', 'ENOTDIR']);
+
+export const defaultProcFs = Object.freeze({
+    readFileSync: (filePath) => nodeFsSync.readFileSync(filePath, 'utf8'),
+    // Reads a small file into the caller's buffer and returns how many bytes it held: open, read, close, and no allocation.
+    readInto(filePath, buffer) {
+        const fd = nodeFsSync.openSync(filePath, 'r');
+        try {
+            return nodeFsSync.readSync(fd, buffer, 0, buffer.length, null);
+        } finally {
+            nodeFsSync.closeSync(fd);
+        }
+    },
+    readlinkSync: (filePath) => nodeFsSync.readlinkSync(filePath),
+    readdirSync: (filePath) => nodeFsSync.readdirSync(filePath),
+    statSync: (filePath) => nodeFsSync.statSync(filePath),
+    // Asynchronous, for callers that have no thread of their own (the sampler reads command lines on one). It never allocates
+    // the limit: the buffer starts small and doubles only as far as the file goes.
+    async readPrefix(filePath, maxBytes) {
+        const handle = await nodeFs.open(filePath, 'r');
+        try {
+            let buffer = Buffer.allocUnsafe(Math.min(maxBytes, 4096));
+            let used = 0;
+            while (used < maxBytes) {
+                if (used === buffer.length) {
+                    const grown = Buffer.allocUnsafe(Math.min(maxBytes, buffer.length * 2));
+                    buffer.copy(grown, 0, 0, used);
+                    buffer = grown;
+                }
+                const { bytesRead } = await handle.read(buffer, used, buffer.length - used, null);
+                if (!bytesRead) break;
+                used += bytesRead;
+            }
+            return buffer.subarray(0, used);
+        } finally {
+            await handle.close();
+        }
+    },
+});
+
+// Parses one `/proc/<pid>/stat` line. The command name may hold spaces and parentheses, so the fields are
+// counted from the last closing parenthesis. The start-of-stack value stays a string: it can exceed 2^53.
+export function parseStatLine(text) {
+    const source = String(text);
+    const open = source.indexOf('(');
+    const close = source.lastIndexOf(')');
+    if (open < 1 || close < open) return null;
+    const pid = Number(source.slice(0, open).trim());
+    const rest = source.slice(close + 2).trim().split(' ');
+    if (!Number.isSafeInteger(pid) || rest.length < 26) return null;
+    const field = (number) => rest[number - 3];
+    const ppid = Number(field(4));
+    const utime = Number(field(14));
+    const stime = Number(field(15));
+    const start = Number(field(22));
+    const rssPages = Number(field(24));
+    const startStack = field(28);
+    if (![ppid, utime, stime, start, rssPages].every(Number.isSafeInteger) || !/^\d+$/.test(startStack)) return null;
+    return {
+        pid,
+        comm: source.slice(open + 1, close),
+        state: field(3),
+        ppid,
+        utime,
+        stime,
+        start,
+        rssPages,
+        startStack,
+    };
+}
+
+// Translates a user id seen from the reader's namespace into the id inside the process's own user namespace, or null.
+export function translateUid(value, mapText) {
+    if (!Number.isSafeInteger(value)) return null;
+    for (const line of String(mapText || '').split('\n')) {
+        const parts = line.trim().split(/\s+/).map(Number);
+        if (parts.length !== 3 || !parts.every(Number.isSafeInteger)) continue;
+        const [inside, outside, count] = parts;
+        if (value >= outside && value < outside + count) return inside + (value - outside);
+    }
+    return null;
+}
+
+function isGone(error) {
+    return Boolean(error) && GONE_CODES.has(error.code);
+}
+
+export function createProcfs({ root = '/proc', fs = defaultProcFs, onRead = () => {} } = {}) {
+    const at = (pid, name) => `${root}/${pid}/${name}`;
+    // The last status line of each process (its bytes) and what it parsed to: a line that did not change gives the same object
+    // back, and a string is made only when the bytes differ. One buffer serves every read.
+    const statMemo = new Map();
+    const scratch = Buffer.allocUnsafe(4096);
+    // A process that disappeared answers null. Any other failure (a permission error, for example) is thrown to the caller.
+    function guardedSync(kind, pid, action) {
+        onRead(kind, pid);
+        try {
+            return action();
+        } catch (error) {
+            if (isGone(error)) return null;
+            throw error;
+        }
+    }
+    return {
+        root,
+        clearCache() { statMemo.clear(); },
+        listPids() {
+            onRead('list', 0);
+            const pids = [];
+            for (const name of fs.readdirSync(root)) if (/^[1-9]\d*$/.test(name)) pids.push(Number(name));
+            const listed = new Set(pids);
+            for (const pid of statMemo.keys()) if (!listed.has(pid)) statMemo.delete(pid);
+            return pids;
+        },
+        readStat: (pid) => guardedSync('stat', pid, () => {
+            const path = at(pid, 'stat');
+            const used = fs.readInto(path, scratch);
+            // A line that fills the buffer may be cut: it is read again whole, the slow way.
+            if (used >= scratch.length) {
+                const stat = parseStatLine(String(fs.readFileSync(path)));
+                statMemo.delete(pid);
+                return stat;
+            }
+            const known = statMemo.get(pid);
+            if (known && known.bytes.length === used && known.bytes.compare(scratch, 0, used) === 0) return known.stat;
+            const stat = parseStatLine(scratch.toString('utf8', 0, used));
+            if (stat) statMemo.set(pid, { bytes: Buffer.from(scratch.subarray(0, used)), stat });
+            return stat;
+        }),
+        readNamespace: (pid) => guardedSync('ns', pid, () => fs.readlinkSync(at(pid, 'ns/pid'))),
+        readExeLink: (pid) => guardedSync('exe', pid, () => fs.readlinkSync(at(pid, 'exe'))),
+        // The one asynchronous read: it reads the target's memory.
+        async readCmdline(pid, maxBytes) {
+            onRead('cmdline', pid);
+            try {
+                const bytes = await fs.readPrefix(at(pid, 'cmdline'), maxBytes + 1);
+                const overLimit = bytes.length > maxBytes;
+                return { bytes: overLimit ? bytes.subarray(0, maxBytes) : bytes, overLimit };
+            } catch (error) {
+                if (isGone(error)) return null;
+                throw error;
+            }
+        },
+        // The digest of the command line only (32 bytes whatever its size), for the periodic check.
+        async readCmdlineDigest(pid, maxBytes) {
+            onRead('cmdline', pid);
+            try {
+                const bytes = await fs.readPrefix(at(pid, 'cmdline'), maxBytes + 1);
+                const overLimit = bytes.length > maxBytes;
+                return { digest: createHash('sha256').update(overLimit ? bytes.subarray(0, maxBytes) : bytes).digest('hex'), overLimit };
+            } catch (error) {
+                if (isGone(error)) return null;
+                throw error;
+            }
+        },
+        // Who owns the directory of the process: it changes when the process changes its user id, and one status call tells, so the
+        // user id itself is read again only then.
+        readOwnerId: (pid) => guardedSync('owner', pid, () => fs.statSync(`${root}/${pid}`).uid),
+        // The user id inside the process's own namespace. The reader's own view of the id says nothing about the agent, so
+        // an id that cannot be translated is reported as null, never as the reader-side number.
+        readUid: (pid) => guardedSync('uid', pid, () => {
+            const status = String(fs.readFileSync(at(pid, 'status')));
+            const match = /^Uid:\s+(\d+)/m.exec(status);
+            if (!match) return null;
+            const mapText = String(fs.readFileSync(at(pid, 'uid_map')));
+            return translateUid(Number(match[1]), mapText);
+        }),
+    };
+}

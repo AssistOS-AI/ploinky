@@ -104,6 +104,7 @@ import { DEFAULT_AGENT_ENTRY, launchAgentSidecar, readManifestAgentCommand, read
 import { hasExactAgentHomeLayout, resolveAgentHomeLayout } from './agentHomeLayout.js';
 import { buildAgentShellArgs } from './agentShell.js';
 import { AGENTS_DATA_DIR, PLOINKY_DIR, PLOINKY_WORKSPACE_ROOT, PLOINKY_SKILL_SCOPE_ENV, SHARED_DIR } from '../../utils/config.js';
+import { captureWorkspaceProcessOrigins, captureWorkspaceProcessRoot, credentialBind, monitorProvenanceFor } from './workspaceProcessOrigins.mjs';
 import { ensureHostLaunchSkeleton, withHostLaunchExclusion } from '../hostLaunchExclusion.js';
 import {
     planRuntimeResources,
@@ -2197,7 +2198,7 @@ function startAgentContainer(agentName, manifest, agentPath, options = {}) {
         } else {
             ensureGitCredentialsHostDir(resourcePlan);
         }
-        args.push('-v', `${resourcePlan.gitCredentials.hostPath}:${resourcePlan.gitCredentials.containerPath}${runtime === 'podman' ? ':z' : ''}`);
+        args.push('-v', credentialBind(resourcePlan.gitCredentials, runtime));
     }
 
     // Apply controller-state guards after every broad, manifest, staged, and
@@ -2719,6 +2720,7 @@ function startAgentContainer(agentName, manifest, agentPath, options = {}) {
         return createArgs;
     };
     // The engine create of an argv the hardware guard already produced.
+    let workspaceProcessOrigins = null;
     const spawnCreate = (createArgs, launch, { recordCreatedId = () => {} } = {}) => {
         // Creation is reached only after the exact predecessor is gone (or was
         // proved absent). Retire its two fixed control-plane artifacts here so
@@ -2728,6 +2730,8 @@ function startAgentContainer(agentName, manifest, agentPath, options = {}) {
         const res = withNetworkLifecycleLock(() => {
             const cleanupGuardMountpoints = prepareControllerGuardMountpointCleanup();
             try {
+                workspaceProcessOrigins = captureWorkspaceProcessOrigins(PLOINKY_WORKSPACE_ROOT,
+                    expectedBindMountsFromArgs(createArgs));
                 const res = spawnSync(runtime, createArgs, { stdio: ['inherit', 'pipe', 'inherit'], encoding: 'utf8' });
                 if (res.status === 0) {
                     const createdId = String(res.stdout || '').trim();
@@ -2808,6 +2812,10 @@ function startAgentContainer(agentName, manifest, agentPath, options = {}) {
             ...(dependencyRecord ? { dependencies: dependencyRecord } : {}),
             config: {
                 ...launchRecord.config,
+                workspaceProcessOrigins,
+                ...(!adoptManagedRuntimeOnly ? { workspaceProcessCredentialMount: resourcePlan.gitCredentials ? {
+                    source: resourcePlan.gitCredentials.hostPath, target: resourcePlan.gitCredentials.containerPath,
+                } : null } : {}),
                 binds: launch?.descriptorHostFile ? [{
                     source: launch.descriptorHostFile,
                     target: GENERATED_ROUTER_DESCRIPTOR_CONTAINER_FILE,
@@ -3006,6 +3014,9 @@ function startAgentContainer(agentName, manifest, agentPath, options = {}) {
             }),
         };
     }
+    if (workspaceProcessOrigins && !adoptedExistingRuntime) {
+        workspaceProcessOrigins.rootIdentity = captureWorkspaceProcessRoot(runtime, launchedContainerId);
+    }
     if (cleanupReceipt.phase !== 'candidate-observed') cleanupReceipt = advanceCandidateLifecycle(cleanupReceipt, adoptedExistingRuntime
         ? {
             phase: 'candidate-observed',
@@ -3144,6 +3155,10 @@ function startAgentContainer(agentName, manifest, agentPath, options = {}) {
         agentLib: agentLibRuntimeRecord(containerAgentLibGrant),
         ...(dependencyRecord ? { dependencies: dependencyRecord } : {}),
         config: {
+            workspaceProcessOrigins: adoptedExistingRuntime ? null : workspaceProcessOrigins,
+            workspaceProcessCredentialMount: resourcePlan.gitCredentials ? {
+                source: resourcePlan.gitCredentials.hostPath, target: resourcePlan.gitCredentials.containerPath,
+            } : null,
             binds: [
                 { source: agentLibMountPath, target: '/Agent', ro: true },
                 {
@@ -5106,6 +5121,7 @@ function ensureAgentService(agentName, manifest, agentPath, options = {}) {
         // later reuse decision; losing it would force a replacement per start.
         ...(startedRecord.dependencies ? { dependencies: structuredClone(startedRecord.dependencies) } : {}),
         config: {
+            ...monitorProvenanceFor(started),
             binds: hasStartedBinds ? startedRecord.config.binds : [
                 { source: AGENT_LIB_PATH, target: '/Agent', ro: true },
                 { source: agentCodePath, target: '/code', ro: codeReadOnly },

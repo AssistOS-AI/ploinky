@@ -1,0 +1,1668 @@
+"""Workspace-process file reader for the Ploinky Router.
+
+readerClient.mjs starts this file as `podman unshare python3 -I -S readerHelper.py` with an
+empty environment. Inside podman's user namespace it can open files of agent containers that
+the Router's own user cannot. It never executes anything from an agent and never returns
+environment data.
+
+Requests arrive as one JSON object per line on standard input, `{"id": n, "op": ...}`.
+Answers are frames on standard output: a 4-byte big-endian payload length (the type byte is
+not counted), one type byte, then the payload. `J` carries a JSON answer with its `id` (id 0
+is the ready frame, which also reports this process's pid, start time, group and session),
+`D` a data chunk whose payload starts with the 4-byte request id, `E` the end of a data
+answer (exactly the 4-byte request id). A data answer ends with `E`, or with a `J` frame
+whose `ok` is false. No JSON answer is larger than 64 KiB: a larger one is replaced by a
+small refusal.
+
+What is read, and with whose rights:
+- Only file systems that Ploinky gave the container are read. A file is first opened with
+  O_PATH, which neither opens it in its file system nor flushes on close, and is classified
+  from the mount id of that descriptor: its mount must have a device that is also mounted in
+  this helper's own namespace (the Box's file systems and every container's root), or be
+  tmpfs or ramfs. Anything else, for example a FUSE file system an agent mounted itself and
+  that may never answer, is refused `untrusted-fs` before any stat, read or reopen. Only an
+  accepted regular file is reopened for reading, through /proc/self/fd.
+- Program files are opened through the kernel link /proc/<pid>/exe with this helper's
+  rights, which can include an execute-only file the process itself could not read (the
+  plan accepts this).
+- A script path, a link text and an executable's directory are looked up by a forked child
+  that first checks the program's start time and start-of-stack mark, then enters the
+  process's root, takes the process's own ids and groups and drops every capability, and
+  only then resolves the path, with openat2(RESOLVE_NO_MAGICLINKS). The reopen for reading
+  that proves the process's own permission also happens in the child. Paths are otherwise
+  resolved as the process would resolve them, so the helper can read what the process could
+  reach (review note M4, accepted).
+- Before any child is forked for a process, the parent classifies that process's root the
+  same way (O_PATH, mount id, trust rule). A process whose root is on an unaccepted file
+  system, for example a robot's inner container served from inside its agent, is refused
+  `untrusted-fs` for every operation, with no child and no contact with that root.
+- A child can still block inside an agent's own file system while walking a path below an
+  accepted root. Children are counted per owner, an opaque name the trusted client sends with
+  each open (the agent and its container instance), so every namespace of one agent shares one
+  budget: one lookup slot. A child that is still running holds that slot, and so does a child
+  the helper has sent SIGKILL (at its deadline, or when the client gave up) until it is reaped
+  or stuck, so an owner never has a second child running meanwhile. A child is stuck only when
+  it is still unreaped KILL_GRACE_SECONDS after its SIGKILL: a process that survives SIGKILL
+  that long is blocked in the kernel, while a slow or cancelled lookup is not. An owner with two
+  stuck children is `agent-stalled`, and so, once the helper holds MAX_UNREAPED children, is
+  any owner with a stuck child. A slow owner is contained by its single slot alone and delays
+  nobody else. A stalled owner's script lookups and deletion checks are refused while every
+  other owner is served; its program files are still opened, with the directory mode unknown.
+  The parent never waits for a child and never holds a descriptor on an unaccepted file system.
+
+Limits accepted in review:
+- The client ends a helper by its exact pid after checking its start time, argv and uid. A
+  window remains between that check and the signal; it would need the pid to be reused inside
+  it (Node has no pidfd).
+- A script is opened by its name after the process started, so the file read is the one under
+  that name at the time of the read, not necessarily the one the interpreter loaded.
+
+Every module, ctypes type and structure is created before any fork: after the child enters
+an agent's root a lazy import would fail, or worse search the agent's file system.
+"""
+import array
+import base64
+import ctypes
+import errno
+import hashlib
+import json
+import os
+import posixpath
+import select
+import signal
+import socket
+import stat
+import struct
+import sys
+import time
+from collections import OrderedDict, deque
+
+PROTOCOL = 2
+MAX_LINE = 65536
+MAX_ANSWER = 65536
+MAX_PATH = 4096
+MAX_POINT = 4096
+MAX_FSTYPE = 255
+# The sampler holds at most 512 files and has at most 48 requests in flight; the helper's own
+# cap sits clearly above that, so the sampler can evict before the helper ever refuses an open.
+MAX_HANDLES = 1024
+MAX_RUNNING = 4  # children awaiting an answer, all owners together
+MAX_RUNNING_PER_OWNER = 1
+MAX_STUCK_PER_OWNER = 2
+KILL_GRACE_SECONDS = 2.0  # a child still unreaped this long after its SIGKILL is stuck
+MAX_UNREAPED = 32  # once reached, owners that hold stuck children are refused
+MAX_OWNER = 256
+MAX_PENDING = 64
+MAX_BYTES = 256 * 1024 * 1024
+MAX_READ = 1024 * 1024
+MAX_ECHO = 49152
+MAX_WALK = 4096
+FRAME_DATA = 65536
+HASH_STEP = 1024 * 1024
+MAX_PROC_FILE = 4 * 1024 * 1024
+STEP_SECONDS = 8.0
+CHILD_SECONDS = 9.0
+MAX_PID = 4194304
+LINUX = sys.platform.startswith('linux')
+O_PATH = getattr(os, 'O_PATH', 0o10000000)
+MSG_CMSG_CLOEXEC = getattr(socket, 'MSG_CMSG_CLOEXEC', 0)
+SYS_OPENAT2 = 437  # the same number on every Linux architecture
+AT_FDCWD = -100
+RESOLVE_NO_MAGICLINKS = 0x02
+RESOLVE_NO_SYMLINKS = 0x04
+RESOLVE_BENEATH = 0x08
+PRIVATE_OVERLAY_ROOT = b'/home/podman/.local/share/containers/storage/overlay'
+BOX_SCRIPT_ROOTS = (b'/usr', b'/bin', b'/sbin', b'/lib', b'/lib64', b'/opt', b'/etc')
+PR_SET_NO_NEW_PRIVS = 38
+PR_CAP_AMBIENT = 47
+PR_CAP_AMBIENT_CLEAR_ALL = 4
+CAP_VERSION_3 = 0x20080522
+FRAME_J, FRAME_D, FRAME_E = 0x4A, 0x44, 0x45
+CODES = frozenset([
+    'identity-changed', 'permission', 'not-regular', 'pseudo-fs', 'untrusted-fs', 'outside-root',
+    'too-large', 'timeout', 'reader-unavailable', 'exited', 'agent-stalled', 'invalid-request',
+])
+PSEUDO_FS = frozenset([
+    b'proc', b'sysfs', b'devpts', b'devtmpfs', b'cgroup', b'cgroup2', b'mqueue', b'debugfs', b'tracefs',
+    b'securityfs', b'pstore', b'bpf', b'configfs', b'fusectl', b'hugetlbfs', b'efivarfs', b'binfmt_misc',
+    b'autofs', b'rpc_pipefs', b'nsfs', b'selinuxfs', b'sockfs', b'pipefs', b'anon_inodefs',
+])
+MEMORY_FS = frozenset([b'tmpfs', b'ramfs'])
+MISSING = frozenset([
+    errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ENAMETOOLONG, errno.ENXIO, errno.ENODEV,
+    errno.EISDIR,
+])
+REQUEST_KEYS = {
+    'ping': {'id', 'op'},
+    'echo': {'id', 'op', 'data', 'frame'},
+    'cancel': {'id', 'op', 'target'},
+    'openExecutable': {'id', 'op', 'pid', 'start', 'mark', 'owner', 'privateRoot'},
+    'openScript': {'id', 'op', 'pid', 'start', 'mark', 'path', 'owner', 'trustedBoxScript', 'privateRoot'},
+    'resolveMountSources': {'id', 'op', 'paths'},
+    'describeProcessMounts': {'id', 'op', 'pid', 'start', 'targets'},
+    'confirmDeleted': {'id', 'op', 'handle', 'linkText'},
+    'fingerprint': {'id', 'op', 'handle', 'maxBytes'},
+    'read': {'id', 'op', 'handle', 'offset', 'length', 'maxBytes'},
+    'release': {'id', 'op', 'handle'},
+}
+
+
+class CapHeader(ctypes.Structure):
+    _fields_ = [('version', ctypes.c_uint32), ('pid', ctypes.c_int)]
+
+
+class CapData(ctypes.Structure):
+    _fields_ = [('effective', ctypes.c_uint32), ('permitted', ctypes.c_uint32),
+                ('inheritable', ctypes.c_uint32)]
+
+
+class OpenHow(ctypes.Structure):
+    _fields_ = [('flags', ctypes.c_uint64), ('mode', ctypes.c_uint64), ('resolve', ctypes.c_uint64)]
+
+
+CapPair = CapData * 2
+LIBC = ctypes.CDLL(None, use_errno=True)
+
+
+def libc_function(name, argtypes=None, restype=ctypes.c_int):
+    try:
+        function = getattr(LIBC, name)
+    except AttributeError:
+        return None
+    if argtypes is not None:
+        function.argtypes = argtypes
+    function.restype = restype
+    return function
+
+
+CAPSET = libc_function('capset')
+CAPGET = libc_function('capget')
+PRCTL = libc_function('prctl', [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong])
+SYSCALL = libc_function('syscall', restype=ctypes.c_long)
+CAP_HEADER = CapHeader(CAP_VERSION_3, 0)
+CAP_ZERO = CapPair()
+CAP_CHECK = CapPair()
+OPEN_HOW = OpenHow(0, 0, RESOLVE_NO_MAGICLINKS)
+# Exercise everything the child uses so no first-use import happens after the fork.
+ctypes.byref(CAP_HEADER), ctypes.byref(CAP_ZERO), ctypes.byref(OPEN_HOW), ctypes.get_errno()
+ctypes.c_long(0), ctypes.c_int(0), ctypes.c_char_p(b'warm'), ctypes.c_size_t(0), ctypes.sizeof(OpenHow)
+json.loads(json.dumps({'warm': [1, 'x', True, None]}, separators=(',', ':')))
+hashlib.sha256(b'warm').hexdigest()
+base64.b64decode(base64.b64encode(b'warm'), validate=True)
+array.array('i', [0]).tobytes()
+posixpath.split(b'/warm/up'), posixpath.join(b'/warm', b'up'), posixpath.dirname(b'/warm/up')
+struct.pack('>IB', 0, 0)
+socket.CMSG_SPACE(8)
+errno.errorcode.get(errno.EACCES), os.strerror(errno.EACCES)
+
+
+class Refusal(Exception):
+    def __init__(self, code, reason=None):
+        Exception.__init__(self, code)
+        self.code = code if code in CODES else 'reader-unavailable'
+        self.reason = None if reason is None else str(reason)[:128]
+
+    def payload(self):
+        return {'ok': False, 'code': self.code, 'reason': self.reason}
+
+
+class ProtocolError(Exception):
+    pass
+
+
+class Watchdog:
+    """Bounds one blocking step on an accepted file system. SIGALRM keeps its default action,
+    so a step that is still waiting is made fatal and the process ends once the wait can be
+    interrupted. A FUSE request its server has already read cannot be: the process then ends
+    only when the server answers. That is why the parent touches accepted file systems only;
+    the client's own timeout and liveness check cover the rest."""
+
+    def __enter__(self):
+        signal.setitimer(signal.ITIMER_REAL, STEP_SECONDS)
+
+    def __exit__(self, *exc):
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        return False
+
+
+WATCHDOG = Watchdog()
+
+
+class State:
+    proc_fd = None
+    fdinfo_fd = None
+    fd_dir_fd = None
+    overflow_uid = 65534
+    overflow_gid = 65534
+    next_handle = 1
+    reserved = 0
+
+
+HANDLES = {}
+PENDING = {}
+GENERATORS = OrderedDict()
+CHILD_QUEUE = deque()
+RUNNING = {}
+CHILDREN = {}  # pid of every forked child not yet reaped -> [owner, time of its SIGKILL or None]
+
+
+class Handle:
+    __slots__ = ('fd', 'pid', 'start', 'mark', 'owner', 'dev', 'ino')
+
+    def __init__(self, fd, identity, info):
+        self.fd = fd
+        self.pid, self.start, self.mark, self.owner = identity
+        self.dev, self.ino = info.st_dev, info.st_ino
+
+
+def refusal(error, missing='not-regular'):
+    name = errno.errorcode.get(error.errno, 'EUNKNOWN')
+    if error.errno in (errno.EACCES, errno.EPERM):
+        return Refusal('permission', name)
+    if error.errno == errno.ESRCH:
+        return Refusal('exited', name)
+    if error.errno in MISSING:
+        return Refusal(missing, name)
+    return Refusal('reader-unavailable', name)
+
+
+def close_quietly(fd):
+    if fd is not None:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+# Output framing ---------------------------------------------------------------------------
+
+def write_all(data):
+    view = memoryview(data)
+    while view:
+        view = view[os.write(1, view):]
+
+
+def frame(kind, payload):
+    write_all(struct.pack('>IB', len(payload), kind) + payload)
+
+
+def send_json(message):
+    """Writes one JSON answer; one that would exceed the client's frame limit becomes a small
+    refusal instead. Returns whether the answer itself was sent."""
+    payload = json.dumps(message, separators=(',', ':')).encode('utf-8')
+    if len(payload) <= MAX_ANSWER:
+        frame(FRAME_J, payload)
+        return True
+    small = {'id': message['id'], 'ok': False, 'code': 'reader-unavailable', 'reason': 'answer-too-large'}
+    frame(FRAME_J, json.dumps(small, separators=(',', ':')).encode('utf-8'))
+    return False
+
+
+def answer(rid, **fields):
+    message = {'id': rid, 'ok': True}
+    message.update(fields)
+    return send_json(message)
+
+
+def refuse(rid, error):
+    message = {'id': rid}
+    message.update(error.payload())
+    send_json(message)
+
+
+def send_data(rid, data):
+    prefix = struct.pack('>I', rid)
+    for offset in range(0, len(data), FRAME_DATA):
+        frame(FRAME_D, prefix + data[offset:offset + FRAME_DATA])
+
+
+def send_end(rid):
+    frame(FRAME_E, struct.pack('>I', rid))
+
+
+# /proc access, always through one /proc/<pid> directory descriptor ---------------------
+
+def read_small(dir_fd, name, limit=65536):
+    fd = os.open(name, os.O_RDONLY | os.O_CLOEXEC, dir_fd=dir_fd)
+    try:
+        return read_whole(fd, limit)
+    finally:
+        os.close(fd)
+
+
+def read_whole(fd, limit):
+    """The current content of an open /proc file (generated again at offset 0)."""
+    os.lseek(fd, 0, os.SEEK_SET)
+    chunks, total = [], 0
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            return b''.join(chunks)
+        total += len(chunk)
+        if total > limit:
+            raise Refusal('reader-unavailable', 'proc-file-too-large')
+        chunks.append(chunk)
+
+
+def open_process(pid):
+    try:
+        return os.open(str(pid), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=State.proc_fd)
+    except OSError as error:
+        raise refusal(error, missing='exited')
+
+
+def identity_of(stat_text):
+    """Start time (field 22) and start-of-stack mark (field 28) from a /proc/<pid>/stat text;
+    fields after the closing ")" of the name start at 3."""
+    fields = stat_text[stat_text.rindex(b')') + 2:].split(b' ')
+    return fields[19].decode('ascii'), fields[25].decode('ascii')
+
+
+def require_identity(pid_fd, start, mark):
+    try:
+        text = read_small(pid_fd, 'stat')
+    except OSError as error:
+        raise refusal(error, missing='exited')
+    if identity_of(text) != (start, mark):
+        raise Refusal('identity-changed', 'start-or-mark')
+
+
+def open_root(pid_fd):
+    try:
+        return os.open('root', O_PATH | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=pid_fd)
+    except OSError as error:
+        raise refusal(error, missing='exited')
+
+
+def trusted_root(pid_fd):
+    """The process's root as an O_PATH descriptor, accepted by the same rule as a file. Taken
+    and classified by the parent before any child is forked; the child enters this descriptor."""
+    root_fd = open_root(pid_fd)
+    try:
+        classify_here(root_fd, pid_fd)
+    except BaseException:
+        close_quietly(root_fd)
+        raise
+    return root_fd
+
+
+def process_ids(pid_fd):
+    """The fs ids and groups as this namespace shows them: what governs the process's own
+    file access. An id this namespace cannot map shows as the overflow id; refuse it."""
+    values = {}
+    for line in read_small(pid_fd, 'status').split(b'\n'):
+        key, _, rest = line.partition(b':')
+        if key in (b'Uid', b'Gid', b'Groups'):
+            values[key] = [int(item) for item in rest.split()]
+    uid, gid, groups = values[b'Uid'][3], values[b'Gid'][3], values.get(b'Groups', [])
+    if uid == State.overflow_uid or gid == State.overflow_gid or State.overflow_gid in groups:
+        raise Refusal('permission', 'unmapped-id')
+    return uid, gid, groups
+
+
+def unescape(field):
+    out, index = bytearray(), 0
+    while index < len(field):
+        part = field[index:index + 4]
+        if len(part) == 4 and part[0:1] == b'\\' and all(48 <= c <= 55 for c in part[1:]):
+            out.append(int(part[1:], 8) & 0xFF)
+            index += 4
+        else:
+            out.append(field[index])
+            index += 1
+    return bytes(out)
+
+
+def parse_mountinfo(text):
+    """mount id -> (device, point, options, tail, root, parent id)."""
+    table = {}
+    for line in text.split(b'\n'):
+        if not line:
+            continue
+        left, separator, right = line.partition(b' - ')
+        parts = left.split(b' ')
+        tail = right.split(b' ')
+        if not separator or len(parts) < 6 or not parts[0].isdigit() or len(tail) < 3 or int(parts[0]) in table:
+            raise Refusal('reader-unavailable', 'invalid-mountinfo')
+        table[int(parts[0])] = (parts[2], parts[4], parts[5], tail, parts[3], parts[1])
+    return table
+
+
+def devices_of(text):
+    return set(entry[0] for entry in parse_mountinfo(text).values())
+
+
+def mount_id_of(fdinfo_dir, fd):
+    for line in read_small(fdinfo_dir, str(fd)).split(b'\n'):
+        if line.startswith(b'mnt_id:'):
+            return int(line.split(b':', 1)[1].strip())
+    raise Refusal('reader-unavailable', 'mount-id-unavailable')
+
+
+def classify(mount_id, table, own_devices):
+    """Accepts a mount only if Ploinky gave it to the container: its device is mounted in this
+    helper's namespace too, or it is in memory. Decided from /proc text alone, before anything
+    touches the file."""
+    entry = table.get(mount_id)
+    if entry is None:
+        raise Refusal('untrusted-fs', 'mount-not-in-process-table')
+    device, point, options, tail = entry[:4]
+    fstype = tail[0]
+    if fstype in PSEUDO_FS:
+        raise Refusal('pseudo-fs', fstype.decode('ascii', 'replace'))
+    if device not in own_devices and fstype not in MEMORY_FS:
+        raise Refusal('untrusted-fs', fstype.decode('ascii', 'replace'))
+    raw_point = unescape(point)
+    super_options = tail[2].split(b',') if len(tail) > 2 else []
+    return {'id': mount_id,
+            'point': raw_point.decode('utf-8', 'replace') if len(raw_point) <= MAX_POINT else None,
+            'fstype': fstype.decode('utf-8', 'replace') if len(fstype) <= MAX_FSTYPE else None,
+            'readOnly': b'ro' in options.split(b',') or b'ro' in super_options}
+
+
+def classify_here(fd, pid_fd):
+    """Parent-side classification of a descriptor with fresh tables."""
+    own_text = read_small(State.proc_fd, 'self/mountinfo', MAX_PROC_FILE)
+    own = devices_of(own_text)
+    table = parse_mountinfo(read_small(pid_fd, 'mountinfo', MAX_PROC_FILE))
+    mount_id = mount_id_of(State.fdinfo_fd, fd)
+    result = classify(mount_id, table, own)
+    identity = mount_tuple(table.get(mount_id))
+    if identity is not None:
+        result.update(identity)
+    result['ownTableHash'] = hashlib.sha256(own_text).hexdigest()
+    return result
+
+
+def mount_tuple(entry):
+    if entry is None or len(entry) < 6 or not entry[3]:
+        return None
+    device, point, _, tail, root, _ = entry
+    root, point, fs_type = unescape(root), unescape(point), tail[0]
+    numbers = device.split(b':')
+    if not valid_absolute(root) or not valid_absolute(point) or len(fs_type) > MAX_FSTYPE \
+            or not fs_type or len(numbers) != 2 or not all(part.isdigit() for part in numbers):
+        return None
+    return {'deviceId': device.decode('ascii'), 'rootB64': base64.b64encode(root).decode('ascii'),
+            'pointB64': base64.b64encode(point).decode('ascii'), 'fsTypeB64': base64.b64encode(fs_type).decode('ascii')}
+
+
+def valid_absolute(path):
+    return bool(path) and len(path) <= MAX_PATH and path.startswith(b'/') and b'\0' not in path \
+        and posixpath.normpath(path) == path and not path.startswith(b'//')
+
+
+def select_mount(table, path, exact=False):
+    """Return a visible lexical mount only when no ancestor is stacked."""
+    matches = []
+    for entry in table.values():
+        point = unescape(entry[1])
+        if path == point or point == b'/' or path.startswith(point + b'/'):
+            identity = mount_tuple(entry)
+            if identity is None:
+                return None
+            matches.append((point, identity))
+    counts = {}
+    for point, _ in matches:
+        counts[point] = counts.get(point, 0) + 1
+    if not matches or any(count > 1 for count in counts.values()):
+        return None
+    point, result = max(matches, key=lambda item: len(item[0]))
+    if exact and point != path:
+        return None
+    return point, result
+
+
+def request_paths(request, key, limit):
+    values = request.get(key)
+    if not isinstance(values, list) or len(values) > limit:
+        raise Refusal('invalid-request', key)
+    paths = []
+    for value in values:
+        if not isinstance(value, str) or len(value) > (MAX_PATH + 2) // 3 * 4:
+            raise Refusal('invalid-request', key)
+        try:
+            path = base64.b64decode(value.encode('ascii'), validate=True)
+        except (ValueError, UnicodeEncodeError):
+            raise Refusal('invalid-request', key)
+        if not valid_absolute(path):
+            raise Refusal('invalid-request', key)
+        paths.append(path)
+    return paths
+
+
+def resolve_mount_sources(paths, own_text):
+    table = parse_mountinfo(own_text)
+    result = []
+    for path in paths:
+        selected = select_mount(table, path)
+        if selected is None:
+            result.append(None)
+            continue
+        point, identity = selected
+        root = base64.b64decode(identity['rootB64'])
+        suffix = path[len(point):].lstrip(b'/') if point != b'/' else path[1:]
+        combined = posixpath.join(root, suffix) if suffix else root
+        if not valid_absolute(combined):
+            result.append(None)
+            continue
+        result.append({'deviceId': identity['deviceId'], 'rootB64': base64.b64encode(combined).decode('ascii'),
+                       'fsTypeB64': identity['fsTypeB64']})
+    return result
+
+
+def reopen_for_reading(path_fd, fd_dir):
+    """Opens the file behind an O_PATH descriptor for reading, through /proc/self/fd, with the
+    caller's current rights."""
+    return os.open(str(path_fd), os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fd_dir)
+
+
+def opened(hid, info, mount, dir_world_writable):
+    return {'handle': hid, 'size': info.st_size, 'inode': str(info.st_ino), 'device': str(info.st_dev),
+            'mtimeNs': str(info.st_mtime_ns), 'ctimeNs': str(info.st_ctime_ns), 'mount': mount,
+            'dirWorldWritable': dir_world_writable}
+
+
+def reserve_handle():
+    if len(HANDLES) + State.reserved >= MAX_HANDLES:
+        raise Refusal('reader-unavailable', 'too-many-handles')
+    State.reserved += 1
+
+
+def register(fd, identity, info):
+    hid = State.next_handle
+    State.next_handle += 1
+    State.reserved -= 1
+    HANDLES[hid] = Handle(fd, identity, info)
+    return hid
+
+
+def publish(rid, fd, identity, info, mount, dww):
+    """Registers a handle and answers; a handle whose answer could not be sent is closed."""
+    hid = register(fd, identity, info)
+    if not answer(rid, **opened(hid, info, mount, dww)):
+        del HANDLES[hid]
+        close_quietly(fd)
+
+
+# The forked child --------------------------------------------------------------------------
+
+def check_call(result, what):
+    if result != 0:
+        raise Refusal('reader-unavailable', what + ':' + errno.errorcode.get(ctypes.get_errno(), '?'))
+
+
+def openat2(path, flags, dir_fd=AT_FDCWD, resolve=RESOLVE_NO_MAGICLINKS):
+    """openat2 with RESOLVE_NO_MAGICLINKS: /proc/<n>/root, cwd, exe and fd links are refused."""
+    if SYSCALL is None:
+        raise Refusal('reader-unavailable', 'openat2-unavailable')
+    OPEN_HOW.flags, OPEN_HOW.mode, OPEN_HOW.resolve = flags | os.O_CLOEXEC, 0, resolve
+    ctypes.set_errno(0)
+    fd = SYSCALL(ctypes.c_long(SYS_OPENAT2), ctypes.c_int(dir_fd), ctypes.c_char_p(path),
+                 ctypes.byref(OPEN_HOW), ctypes.c_size_t(ctypes.sizeof(OpenHow)))
+    if fd < 0:
+        code = ctypes.get_errno()
+        if code in (errno.ENOSYS, errno.E2BIG):
+            raise Refusal('reader-unavailable', 'openat2-unavailable')
+        raise OSError(code, os.strerror(code))
+    return fd
+
+
+def drop_privileges(uid, gid, groups):
+    if CAPSET is None or CAPGET is None or PRCTL is None:
+        raise Refusal('reader-unavailable', 'libc-symbols')
+    os.setgroups(groups)
+    os.setresgid(gid, gid, gid)
+    os.setresuid(uid, uid, uid)
+    check_call(PRCTL(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 'no-new-privs')
+    check_call(PRCTL(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0), 'ambient')
+    # In this namespace an agent's user usually appears as uid 0, so the id change above
+    # keeps every capability: clear them explicitly, then prove they are gone.
+    CAP_HEADER.version, CAP_HEADER.pid = CAP_VERSION_3, 0
+    for item in CAP_ZERO:
+        item.effective = item.permitted = item.inheritable = 0
+    check_call(CAPSET(ctypes.byref(CAP_HEADER), ctypes.byref(CAP_ZERO)), 'capset')
+    CAP_HEADER.version, CAP_HEADER.pid = CAP_VERSION_3, 0
+    check_call(CAPGET(ctypes.byref(CAP_HEADER), ctypes.byref(CAP_CHECK)), 'capget')
+    if any(item.effective or item.permitted or item.inheritable for item in CAP_CHECK):
+        raise Refusal('reader-unavailable', 'capabilities-remain')
+    if os.getresuid() != (uid, uid, uid) or os.getresgid() != (gid, gid, gid) \
+            or set(os.getgroups()) != set(groups):
+        raise Refusal('reader-unavailable', 'ids-not-applied')
+
+
+def require_reachable_cwd():
+    """The working directory must lie beneath the root this child entered (a process can
+    chroot without changing directory). Walks up with '..', which stops at the root, instead
+    of getcwd, which fails on paths longer than 4096 bytes."""
+    root = os.stat('/')
+    fd = os.open('.', O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for _ in range(MAX_WALK):
+            here = os.fstat(fd)
+            if (here.st_dev, here.st_ino) == (root.st_dev, root.st_ino):
+                return
+            parent = os.open('..', O_PATH | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=fd)
+            above = os.fstat(parent)
+            os.close(fd)
+            fd = parent
+            if (above.st_dev, above.st_ino) == (here.st_dev, here.st_ino):
+                break
+    finally:
+        os.close(fd)
+    raise Refusal('outside-root', 'cwd-unreachable')
+
+
+def dir_world_writable(path, dev, ino):
+    """Mode of the directory that holds the file, found with the dropped rights: the leaf must
+    be the same file, following at most eight symbolic links by hand (never a magic link).
+    Otherwise the answer is unknown (None)."""
+    try:
+        current = path
+        for _ in range(8):
+            directory, leaf = posixpath.split(current)
+            if not leaf:
+                return None
+            dir_fd = openat2(directory or b'.', O_PATH | os.O_DIRECTORY)
+            try:
+                entry = os.stat(leaf, dir_fd=dir_fd, follow_symlinks=False)
+                if (entry.st_dev, entry.st_ino) == (dev, ino):
+                    return bool(os.fstat(dir_fd).st_mode & stat.S_IWOTH)
+                if not stat.S_ISLNK(entry.st_mode):
+                    return None
+                target = os.readlink(leaf, dir_fd=dir_fd)
+            finally:
+                os.close(dir_fd)
+            current = target if target.startswith(b'/') else posixpath.join(directory or b'.', target)
+        return None
+    except Exception:
+        return None
+
+
+def trusted_box_roots():
+    roots = []
+    try:
+        for path in BOX_SCRIPT_ROOTS:
+            try:
+                canonical = os.path.realpath(path)
+                fd = openat2(canonical, O_PATH | os.O_DIRECTORY)
+                roots.append((canonical, fd))
+            except OSError:
+                continue
+    except BaseException:
+        for _, fd in roots:
+            close_quietly(fd)
+        raise
+    return roots
+
+
+def require_box_script(path_fd, fd_dir, roots):
+    """Reopen beneath a pinned Box directory and compare the actual file."""
+    try:
+        resolved = os.readlink(str(path_fd).encode(), dir_fd=fd_dir)
+        original = os.fstat(path_fd)
+        for root, directory in roots:
+            if not resolved.startswith(root + b'/'):
+                continue
+            candidate = None
+            try:
+                candidate = openat2(resolved[len(root) + 1:], O_PATH, directory,
+                                    RESOLVE_NO_MAGICLINKS | RESOLVE_BENEATH)
+                actual = os.fstat(candidate)
+                if (actual.st_dev, actual.st_ino) == (original.st_dev, original.st_ino):
+                    return
+            except OSError:
+                continue
+            finally:
+                close_quietly(candidate)
+    except OSError:
+        pass
+    raise Refusal('outside-root', 'box-script-location')
+
+
+def mount_bind_identity(mount_id, table, fdinfo, required=False):
+    point_fd = None
+    try:
+        entry = table.get(mount_id)
+        point = unescape(entry[1]) if entry else b''
+        if valid_absolute(point):
+            point_fd = openat2(point, O_PATH)
+            if mount_id_of(fdinfo, point_fd) == mount_id:
+                point_info = os.fstat(point_fd)
+                return {'dev': str(point_info.st_dev), 'ino': str(point_info.st_ino), 'mountId': mount_id}
+    except Refusal as error:
+        if required and retryable_witness_refusal(error):
+            raise
+    except OSError as error:
+        if required and error.errno in (errno.EINTR, errno.EAGAIN, errno.EIO, errno.ETIMEDOUT):
+            raise refusal(error, missing='reader-unavailable')
+    finally:
+        close_quietly(point_fd)
+    return None
+
+
+def retryable_witness_refusal(error):
+    return error.code in ('timeout', 'identity-changed', 'exited') or (error.code == 'reader-unavailable'
+        and error.reason not in ('openat2-unavailable', 'unsupported-platform'))
+
+
+def pin_private_root(request, tables):
+    """Pin only the engine's canonical overlay root, in the helper mount namespace."""
+    if request is None:
+        return None
+    fd = None
+    try:
+        point = PRIVATE_OVERLAY_ROOT + b'/' + request['layerId'].encode('ascii') + b'/merged'
+        before = read_whole(tables['own'], MAX_PROC_FILE)
+        table = parse_mountinfo(before)
+        selected = select_mount(table, point, exact=True)
+        if selected is None:
+            return None
+        _, identity = selected
+        if identity['rootB64'] != 'Lw==' or base64.b64decode(identity['fsTypeB64']) not in (b'overlay', b'fuse.fuse-overlayfs'):
+            return None
+        matches = [(mount_id, entry) for mount_id, entry in table.items() if entry[0].decode('ascii') == identity['deviceId']]
+        if len(matches) != 1 or unescape(matches[0][1][1]) != point:
+            return None
+        fd = openat2(point, O_PATH | os.O_DIRECTORY, resolve=RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS)
+        if mount_id_of(tables['fdinfo'], fd) != matches[0][0]:
+            return None
+        info = os.fstat(fd)
+        if read_whole(tables['own'], MAX_PROC_FILE) != before:
+            raise Refusal('reader-unavailable', 'mount-table-changed')
+        pinned = {'fd': fd, 'deviceId': identity['deviceId'], 'fsTypeB64': identity['fsTypeB64'],
+                  'ownTableHash': hashlib.sha256(before).hexdigest(),
+                  'dev': str(info.st_dev), 'ino': str(info.st_ino)}
+        fd = None
+        return pinned
+    except Refusal as error:
+        if retryable_witness_refusal(error):
+            raise
+        return None
+    except OSError as error:
+        if error.errno in (errno.EINTR, errno.EAGAIN, errno.EIO, errno.ETIMEDOUT):
+            raise refusal(error, missing='reader-unavailable')
+        return None
+    except (ValueError, UnicodeError):
+        return None
+    finally:
+        close_quietly(fd)
+
+
+def private_root_proof(pin, mount_id, table, bind, tables):
+    if pin is None or not bind or bind.get('mountId') != mount_id:
+        return None
+    identity = mount_tuple(table.get(mount_id))
+    if not identity or identity['pointB64'] != 'Lw==' or identity['rootB64'] != 'Lw==' \
+            or identity['deviceId'] != pin['deviceId'] or identity['fsTypeB64'] != pin['fsTypeB64'] \
+            or bind.get('dev') != pin['dev'] or bind.get('ino') != pin['ino']:
+        return None
+    try:
+        if hashlib.sha256(read_whole(tables['own'], MAX_PROC_FILE)).hexdigest() != pin['ownTableHash']:
+            raise Refusal('reader-unavailable', 'mount-table-changed')
+    except Refusal as error:
+        if retryable_witness_refusal(error):
+            raise
+        return None
+    except OSError as error:
+        if error.errno in (errno.EINTR, errno.EAGAIN, errno.EIO, errno.ETIMEDOUT):
+            raise refusal(error, missing='reader-unavailable')
+        return None
+    return {'mountId': mount_id, 'deviceId': pin['deviceId'], 'fsTypeB64': pin['fsTypeB64'],
+            'ownTableHash': pin['ownTableHash'], 'dev': pin['dev'], 'ino': pin['ino']}
+
+
+def child_open(path, tables, roots=None, private_pin=None):
+    """O_PATH first, classify, and only then check the type and the process's permission to
+    read (a reopen with the dropped rights, closed again at once). Sends the O_PATH
+    descriptor, which the parent classifies again before it reopens it."""
+    path_fd = openat2(path, O_PATH)
+    own = devices_of(read_whole(tables['own'], MAX_PROC_FILE))
+    table = parse_mountinfo(read_whole(tables['target'], MAX_PROC_FILE))
+    mount_id = mount_id_of(tables['fdinfo'], path_fd)
+    classify(mount_id, table, own)
+    info = os.fstat(path_fd)
+    if not stat.S_ISREG(info.st_mode):
+        raise Refusal('not-regular', 'file-type')
+    if roots is not None:
+        require_box_script(path_fd, tables['fd'], roots)
+    os.close(reopen_for_reading(path_fd, tables['fd']))
+    bind_identity = mount_bind_identity(mount_id, table, tables['fdinfo'], required=private_pin is not None)
+    return {'ok': True, 'dirWorldWritable': dir_world_writable(path, info.st_dev, info.st_ino),
+            'bindIdentity': bind_identity, 'privateRootProof': private_root_proof(private_pin, mount_id, table, bind_identity, tables)}, path_fd
+
+
+def child_work(pid_fd, root_fd, spec):
+    roots = trusted_box_roots() if spec.get('trustedBoxScript') else None
+    try:
+        return child_work_with_roots(pid_fd, root_fd, spec, roots)
+    finally:
+        for _, fd in roots or ():
+            close_quietly(fd)
+
+
+def child_work_with_roots(pid_fd, root_fd, spec, roots):
+    tables = {
+        'fd': os.open('/proc/self/fd', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC),
+        'fdinfo': os.open('/proc/self/fdinfo', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC),
+        'own': os.open('/proc/self/mountinfo', os.O_RDONLY | os.O_CLOEXEC),
+    }
+    private_pin = pin_private_root(spec.get('privateRoot'), tables)
+    try:
+        return child_work_with_pin(pid_fd, root_fd, spec, roots, tables, private_pin)
+    finally:
+        if private_pin is not None:
+            close_quietly(private_pin['fd'])
+
+
+def child_work_with_pin(pid_fd, root_fd, spec, roots, tables, private_pin):
+    action, path = spec['action'], spec['path']
+    relative = action == 'open' and not path.startswith(b'/')
+    uid, gid, groups = process_ids(pid_fd)
+    require_identity(pid_fd, spec['start'], spec['mark'])
+    tables['target'] = os.open('mountinfo', os.O_RDONLY | os.O_CLOEXEC, dir_fd=pid_fd)
+    cwd_fd = os.open('cwd', O_PATH | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=pid_fd) if relative else None
+    os.fchdir(root_fd)
+    os.chroot('.')
+    close_quietly(root_fd)
+    close_quietly(pid_fd)
+    drop_privileges(uid, gid, groups)
+    # From here on, with the process's rights: nothing touched the agent's paths before.
+    if relative:
+        os.fchdir(cwd_fd)
+        close_quietly(cwd_fd)
+        require_reachable_cwd()
+    if action == 'open':
+        return child_open(path, tables, roots, private_pin)
+    if action == 'dirmode':
+        table = parse_mountinfo(read_whole(tables['target'], MAX_PROC_FILE))
+        bind = mount_bind_identity(spec['mountId'], table, tables['fdinfo'], required=private_pin is not None)
+        mode = dir_world_writable(path, spec['dev'], spec['ino']) if path is not None else None
+        return {'ok': True, 'dirWorldWritable': mode,
+                'bindIdentity': bind, 'privateRootProof': private_root_proof(private_pin, spec['mountId'], table, bind, tables)}, None
+    try:
+        link_fd = openat2(path, O_PATH | os.O_NOFOLLOW)
+    except OSError as error:
+        if error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG, errno.ELOOP):
+            return {'ok': True, 'exists': False}, None
+        raise
+    entry = os.fstat(link_fd)
+    return {'ok': True, 'exists': True, 'dev': entry.st_dev, 'ino': entry.st_ino}, None
+
+
+def child_main(sock, pid_fd, root_fd, spec):
+    try:
+        signal.setitimer(signal.ITIMER_REAL, CHILD_SECONDS - 1)
+        keep = (sock.fileno(), pid_fd, root_fd)
+        for name in os.listdir('/proc/self/fd'):
+            if int(name) not in keep:
+                close_quietly(int(name))
+        del sys.path[:], sys.meta_path[:], sys.path_hooks[:]
+        sys.path_importer_cache.clear()
+        fd = None
+        try:
+            result, fd = child_work(pid_fd, root_fd, spec)
+        except Refusal as error:
+            result = error.payload()
+        except OSError as error:
+            result = refusal(error).payload()
+        except BaseException:
+            result = Refusal('reader-unavailable', 'child-failure').payload()
+        data = json.dumps(result, separators=(',', ':')).encode('utf-8')
+        ancillary = [] if fd is None else [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', [fd]))]
+        sock.sendmsg([data], ancillary)
+    finally:
+        os._exit(0)
+
+
+# Children: scheduling and per-owner accounting -------------------------------------------
+
+def stuck_children(owner, now=None):
+    """Children of the owner still unreaped KILL_GRACE_SECONDS after their SIGKILL."""
+    now = time.monotonic() if now is None else now
+    return sum(1 for entry in CHILDREN.values()
+               if entry[0] == owner and entry[1] is not None and now - entry[1] >= KILL_GRACE_SECONDS)
+
+
+def dying_children(owner=None, now=None):
+    """Children sent SIGKILL and neither reaped nor stuck yet: they keep their owner's slot."""
+    now = time.monotonic() if now is None else now
+    return sum(1 for entry in CHILDREN.values()
+               if (owner is None or entry[0] == owner) and entry[1] is not None and now - entry[1] < KILL_GRACE_SECONDS)
+
+
+def running_children(owner, now=None):
+    return sum(1 for job in RUNNING.values() if job.owner == owner) + dying_children(owner, now)
+
+
+def stalled(owner, now=None):
+    stuck = stuck_children(owner, now)
+    return stuck >= MAX_STUCK_PER_OWNER or (stuck > 0 and len(CHILDREN) >= MAX_UNREAPED)
+
+
+def require_not_stalled(owner):
+    if stalled(owner):
+        raise Refusal('agent-stalled', 'owner-stalled')
+
+
+def schedule(job, now=None):
+    """'refuse' a job whose owner is stalled; 'wait' while its owner's slot is held (a running
+    child, or one killed and not yet reaped or stuck) or every running slot is taken; else
+    'launch'. Stuck children hold no slot, so an owner without stuck children waits only for
+    running or dying children: at most one per owner, each for at most CHILD_SECONDS plus
+    KILL_GRACE_SECONDS."""
+    if stalled(job.owner, now):
+        return 'refuse'
+    if running_children(job.owner, now) >= MAX_RUNNING_PER_OWNER \
+            or len(RUNNING) + dying_children(None, now) >= MAX_RUNNING:
+        return 'wait'
+    return 'launch'
+
+
+def child_ended_by_alarm(status):
+    return os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGALRM
+
+
+def reap_children():
+    for pid in list(CHILDREN):
+        try:
+            done, _ = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            done = pid
+        if done:
+            CHILDREN.pop(pid, None)
+
+
+class ChildJob:
+    action = None
+
+    def __init__(self, rid, pid_fd, root_fd, identity, path, spec=None):
+        self.rid, self.pid_fd, self.root_fd, self.identity, self.path = rid, pid_fd, root_fd, identity, path
+        self.owner = identity[3]
+        self.spec = {'action': self.action, 'path': path, 'start': identity[1], 'mark': identity[2]}
+        self.spec.update(spec or {})
+        self.sock, self.child, self.deadline = None, 0, 0.0
+
+    def launch(self):
+        parent = child = None
+        try:
+            parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            pid = os.fork()
+        except OSError as error:
+            for end in (parent, child):
+                if end is not None:
+                    end.close()
+            self.expire(Refusal('reader-unavailable', 'launch:' + errno.errorcode.get(error.errno, '?')))
+            return
+        if pid == 0:
+            parent.close()
+            child_main(child, self.pid_fd, self.root_fd, self.spec)
+        child.close()
+        parent.setblocking(False)
+        self.sock, self.child = parent, pid
+        self.deadline = time.monotonic() + CHILD_SECONDS
+        CHILDREN[pid] = [self.owner, None, self]
+        RUNNING[parent.fileno()] = self
+
+    def stop_child(self):
+        """Ends the wait for this child without ever waiting for it: the socket is closed, the
+        child is killed (our own, still unreaped child) and keeps its owner's slot until it is
+        reaped, or becomes stuck KILL_GRACE_SECONDS after this kill. A child that already exited
+        is simply reaped on the next turn and never counts as stuck."""
+        if self.sock is not None:
+            RUNNING.pop(self.sock.fileno(), None)
+            self.sock.close()
+            self.sock = None
+        if self.child:
+            entry = CHILDREN.get(self.child)
+            if entry is not None and len(entry) > 2 and entry[2] is self:
+                if entry[1] is None:
+                    entry[1] = time.monotonic()
+                try:
+                    os.kill(self.child, signal.SIGKILL)
+                except OSError:
+                    pass
+            self.child = 0
+
+    def collect(self):
+        try:
+            data, ancillary, flags, _ = self.sock.recvmsg(65536, socket.CMSG_SPACE(8), MSG_CMSG_CLOEXEC)
+        except OSError:
+            data, ancillary, flags = b'', [], 0
+        fds = []
+        for level, kind, payload in ancillary:
+            if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                received = array.array('i')
+                received.frombytes(payload[:len(payload) - len(payload) % received.itemsize])
+                fds.extend(received)
+        RUNNING.pop(self.sock.fileno(), None)
+        self.sock.close()
+        self.sock = None
+        pid, self.child = self.child, 0  # it exits by itself; reap_children collects it without waiting
+        try:
+            if not data:
+                # Ended without an answer: if it is already reaped, tell its own alarm apart.
+                try:
+                    done, status = os.waitpid(pid, os.WNOHANG)
+                except ChildProcessError:
+                    done, status = 0, 0
+                if done:
+                    CHILDREN.pop(pid, None)
+                alarmed = bool(done) and child_ended_by_alarm(status)
+                raise Refusal('timeout' if alarmed else 'reader-unavailable', 'child-ended')
+            if flags & socket.MSG_CTRUNC or len(fds) > 1:
+                raise Refusal('reader-unavailable', 'bad-child-message')
+            try:
+                result = json.loads(data)
+            except ValueError:
+                raise Refusal('reader-unavailable', 'bad-child-message')
+            if not isinstance(result, dict):
+                raise Refusal('reader-unavailable', 'bad-child-message')
+            if result.get('ok') is not True:
+                raise Refusal(result.get('code'), result.get('reason'))
+            if (self.action == 'open') != (len(fds) == 1):
+                raise Refusal('reader-unavailable', 'bad-child-message')
+        except BaseException:
+            for fd in fds:
+                close_quietly(fd)  # O_PATH descriptors: closing one never reaches a file system
+            raise
+        return result, (fds[0] if fds else None)
+
+    def finish(self):
+        PENDING.pop(self.rid, None)
+        try:
+            try:
+                result, fd = self.collect()
+            except Refusal as error:
+                self.failed(error)
+            else:
+                self.complete(result, fd)
+        finally:
+            self.cleanup()
+
+    def expire(self, error):
+        PENDING.pop(self.rid, None)
+        self.stop_child()
+        try:
+            self.failed(error)
+        finally:
+            self.cleanup()
+
+    def cancel(self):
+        if self in CHILD_QUEUE:
+            CHILD_QUEUE.remove(self)
+        self.stop_child()
+        self.cleanup()
+
+    def failed(self, error):
+        refuse(self.rid, error)
+
+    def cleanup(self):
+        close_quietly(self.pid_fd)
+        close_quietly(self.root_fd)
+        self.pid_fd = self.root_fd = None
+
+
+def attach_private_root(mount, result, request):
+    proof, bind = result.get('privateRootProof'), mount.get('bindIdentity')
+    if not request or not isinstance(proof, dict) or not isinstance(bind, dict):
+        return
+    stamp = proof.get('ownTableHash')
+    if not isinstance(stamp, str) or len(stamp) != 64 or any(c not in '0123456789abcdef' for c in stamp):
+        return
+    if mount.get('pointB64') != 'Lw==' or mount.get('rootB64') != 'Lw==':
+        return
+    if mount.get('fsTypeB64') not in ('b3ZlcmxheQ==', 'ZnVzZS5mdXNlLW92ZXJsYXlmcw=='):
+        return
+    if proof.get('mountId') != mount.get('id') or proof.get('deviceId') != mount.get('deviceId') \
+            or proof.get('fsTypeB64') != mount.get('fsTypeB64') or proof.get('ownTableHash') != mount.get('ownTableHash') \
+            or proof.get('dev') != bind.get('dev') or proof.get('ino') != bind.get('ino'):
+        return
+    mount['privateRoot'] = dict(request)
+
+
+class ScriptJob(ChildJob):
+    action = 'open'
+
+    def __init__(self, rid, pid_fd, root_fd, identity, path, trusted_box_script=False, private_root=None):
+        ChildJob.__init__(self, rid, pid_fd, root_fd, identity, path,
+                          {'trustedBoxScript': trusted_box_script, 'privateRoot': private_root})
+        self.reserved = True
+
+    def complete(self, result, path_fd):
+        fd = None
+        try:
+            mount = classify_here(path_fd, self.pid_fd)
+            identity = result.get('bindIdentity')
+            if isinstance(identity, dict) and identity.get('mountId') == mount.get('id') \
+                    and all(isinstance(identity.get(key), str) and identity[key].isascii() and identity[key].isdigit()
+                            for key in ('dev', 'ino')):
+                mount['bindIdentity'] = {'dev': identity['dev'], 'ino': identity['ino']}
+            else:
+                mount['bindIdentity'] = None
+            attach_private_root(mount, result, self.spec.get('privateRoot'))
+            require_identity(self.pid_fd, self.identity[1], self.identity[2])
+            with WATCHDOG:
+                info = os.fstat(path_fd)
+                if not stat.S_ISREG(info.st_mode):
+                    raise Refusal('not-regular', 'file-type')
+                fd = reopen_for_reading(path_fd, State.fd_dir_fd)
+                again = os.fstat(fd)
+            if (again.st_dev, again.st_ino) != (info.st_dev, info.st_ino):
+                raise Refusal('identity-changed', 'file-replaced')
+            os.set_blocking(fd, True)
+        except (Refusal, OSError) as error:
+            close_quietly(fd)
+            refuse(self.rid, error if isinstance(error, Refusal) else refusal(error, 'reader-unavailable'))
+            return
+        finally:
+            close_quietly(path_fd)
+        dww = result.get('dirWorldWritable')
+        self.reserved = False
+        publish(self.rid, fd, self.identity, info, mount, dww if isinstance(dww, bool) else None)
+
+    def cleanup(self):
+        ChildJob.cleanup(self)
+        if self.reserved:
+            self.reserved = False
+            State.reserved -= 1
+
+
+class ExecutableJob(ChildJob):
+    action = 'dirmode'
+
+    def __init__(self, rid, pid_fd, root_fd, identity, link, fd, info, mount, private_root=None):
+        ChildJob.__init__(self, rid, pid_fd, root_fd, identity, link,
+                          {'dev': info.st_dev, 'ino': info.st_ino, 'mountId': mount['id'], 'privateRoot': private_root})
+        self.fd, self.info, self.mount = fd, info, mount
+
+    def complete(self, result, fd):
+        dww = result.get('dirWorldWritable')
+        identity = result.get('bindIdentity')
+        if isinstance(identity, dict) and identity.get('mountId') == self.mount['id'] \
+                and all(isinstance(identity.get(key), str) and identity[key].isascii() and identity[key].isdigit()
+                        for key in ('dev', 'ino')):
+            self.mount['bindIdentity'] = {'dev': identity['dev'], 'ino': identity['ino']}
+        if self.spec.get('privateRoot'):
+            try:
+                current = classify_here(self.fd, self.pid_fd)
+                if current.get('ownTableHash') != self.mount.get('ownTableHash'):
+                    self.failed(Refusal('reader-unavailable', 'mount-table-changed'))
+                    return
+                if all(current.get(key) == self.mount.get(key) for key in ('id', 'deviceId', 'rootB64', 'pointB64', 'fsTypeB64', 'ownTableHash')):
+                    attach_private_root(self.mount, result, self.spec['privateRoot'])
+            except Refusal as error:
+                if retryable_witness_refusal(error):
+                    self.failed(error)
+                    return
+            except OSError as error:
+                if error.errno in (errno.EINTR, errno.EAGAIN, errno.EIO, errno.ETIMEDOUT):
+                    self.failed(refusal(error, missing='reader-unavailable'))
+                    return
+        self.publish(dww if isinstance(dww, bool) else None)
+
+    def failed(self, error):
+        if self.spec.get('privateRoot'):
+            # A requested root witness is required for this open; preserve the reason so the sampler can retry.
+            refuse(self.rid, error)
+        else:
+            # Without a witness request, only the optional directory mode is unknown.
+            self.publish(None)
+
+    def publish(self, dww):
+        fd, self.fd = self.fd, None
+        publish(self.rid, fd, self.identity, self.info, self.mount, dww)
+
+    def cleanup(self):
+        ChildJob.cleanup(self)
+        if self.fd is not None:
+            close_quietly(self.fd)
+            self.fd = None
+            State.reserved -= 1
+
+
+class ConfirmJob(ChildJob):
+    action = 'lstat'
+
+    def __init__(self, rid, pid_fd, root_fd, handle, link):
+        ChildJob.__init__(self, rid, pid_fd, root_fd, (handle.pid, handle.start, handle.mark, handle.owner), link)
+        self.handle = handle
+
+    def complete(self, result, fd):
+        same = result.get('exists') is True \
+            and (result.get('dev'), result.get('ino')) == (self.handle.dev, self.handle.ino)
+        answer(self.rid, deleted=not same)
+
+
+# Operations ------------------------------------------------------------------------------
+
+def need_int(request, key, low, high):
+    value = request.get(key)
+    if type(value) is not int or not low <= value <= high:
+        raise Refusal('invalid-request', key)
+    return value
+
+
+def need_digits(request, key):
+    value = request.get(key)
+    if not isinstance(value, str) or not 0 < len(value) <= 20 or not value.isdigit() \
+            or (len(value) > 1 and value[0] == '0') or not value.isascii():
+        raise Refusal('invalid-request', key)
+    return value
+
+
+def need_bytes(request, key, limit):
+    value = request.get(key)
+    if not isinstance(value, str) or len(value) > (limit + 2) // 3 * 4:
+        raise Refusal('invalid-request', key)
+    try:
+        return base64.b64decode(value.encode('ascii'), validate=True)
+    except (ValueError, UnicodeEncodeError):
+        raise Refusal('invalid-request', key)
+
+
+def need_owner(request):
+    value = request.get('owner')
+    if not isinstance(value, str) or not value or len(value.encode('utf-8', 'surrogatepass')) > MAX_OWNER:
+        raise Refusal('invalid-request', 'owner')
+    return value
+
+
+def need_path(request, key, code):
+    data = need_bytes(request, key, 2 * MAX_PATH)
+    if not data or len(data) > MAX_PATH or b'\0' in data:
+        raise Refusal(code, 'invalid-path')
+    return data
+
+
+def need_handle(request):
+    hid = need_int(request, 'handle', 1, 2 ** 53)
+    handle = HANDLES.get(hid)
+    if handle is None:
+        raise Refusal('invalid-request', 'unknown-handle')
+    return hid, handle
+
+
+def require_platform():
+    if not LINUX or State.proc_fd is None or State.fd_dir_fd is None:
+        raise Refusal('reader-unavailable', 'unsupported-platform')
+    if os.getuid() != 0:
+        raise Refusal('reader-unavailable', 'not-in-user-namespace')
+
+
+def enqueue(job):
+    PENDING[job.rid] = job
+    CHILD_QUEUE.append(job)
+
+
+def open_executable(rid, pid, start, mark, owner, private_root=None):
+    reserve_handle()
+    pid_fd = root_fd = path_fd = fd = None
+    try:
+        pid_fd = open_process(pid)
+        require_identity(pid_fd, start, mark)
+        root_fd = trusted_root(pid_fd)
+        identity = (pid, start, mark, owner)
+        try:
+            link = os.readlink(b'exe', dir_fd=pid_fd)
+        except OSError as error:
+            if error.errno != errno.ENAMETOOLONG:
+                raise refusal(error, missing='exited')
+            link = None  # a path longer than the kernel will print: the directory stays unknown
+        try:
+            path_fd = os.open('exe', O_PATH | os.O_CLOEXEC, dir_fd=pid_fd)
+        except OSError as error:
+            raise refusal(error, missing='exited')
+        mount = classify_here(path_fd, pid_fd)
+        require_identity(pid_fd, start, mark)
+        with WATCHDOG:
+            info = os.fstat(path_fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise Refusal('not-regular', 'file-type')
+            fd = reopen_for_reading(path_fd, State.fd_dir_fd)
+            again = os.fstat(fd)
+        if (again.st_dev, again.st_ino) != (info.st_dev, info.st_ino):
+            raise Refusal('identity-changed', 'executable-replaced')
+        os.set_blocking(fd, True)
+    except BaseException:
+        for descriptor in (pid_fd, root_fd, path_fd, fd):
+            close_quietly(descriptor)
+        State.reserved -= 1
+        raise
+    close_quietly(path_fd)
+    job = ExecutableJob(rid, pid_fd, root_fd, identity, link, fd, info, mount, private_root)
+    if stalled(owner) or (link is None and private_root is None):
+        try:
+            if private_root is not None:
+                job.failed(Refusal('agent-stalled', 'owner-stalled'))
+            else:
+                job.publish(None)
+        finally:
+            job.cleanup()
+        return
+    enqueue(job)
+
+
+def open_script(rid, pid, start, mark, path, owner, trusted_box_script=False, private_root=None):
+    require_not_stalled(owner)
+    reserve_handle()
+    pid_fd = root_fd = None
+    try:
+        pid_fd = open_process(pid)
+        require_identity(pid_fd, start, mark)
+        root_fd = trusted_root(pid_fd)
+    except BaseException:
+        close_quietly(pid_fd)
+        close_quietly(root_fd)
+        State.reserved -= 1
+        raise
+    enqueue(ScriptJob(rid, pid_fd, root_fd, (pid, start, mark, owner), path, trusted_box_script, private_root))
+
+
+def confirm_deleted(rid, handle, link):
+    require_not_stalled(handle.owner)
+    pid_fd = open_process(handle.pid)
+    root_fd = None
+    try:
+        require_identity(pid_fd, handle.start, handle.mark)
+        root_fd = trusted_root(pid_fd)
+    except BaseException:
+        close_quietly(pid_fd)
+        close_quietly(root_fd)
+        raise
+    enqueue(ConfirmJob(rid, pid_fd, root_fd, handle, link))
+
+
+def fingerprint_job(rid, fd, max_bytes):
+    digest, offset = hashlib.sha256(), 0
+    while True:
+        with WATCHDOG:
+            chunk = os.pread(fd, min(HASH_STEP, max_bytes + 1 - offset), offset)
+        if not chunk:
+            break
+        offset += len(chunk)
+        if offset > max_bytes:
+            raise Refusal('too-large', 'limit')
+        digest.update(chunk)
+        yield
+    answer(rid, sha256=digest.hexdigest(), bytes=offset)
+
+
+def echo_job(rid, data, size):
+    """Self-test: the data back as D frames, one per scheduler turn, so two echoes interleave."""
+    prefix = struct.pack('>I', rid)
+    for offset in range(0, len(data), size):
+        frame(FRAME_D, prefix + data[offset:offset + size])
+        yield
+    send_end(rid)
+
+
+def read_chunk(rid, handle, offset, length, max_bytes):
+    if offset > max_bytes:
+        raise Refusal('too-large', 'limit')
+    try:
+        with WATCHDOG:
+            chunk = os.pread(handle.fd, min(length, max_bytes + 1 - offset), offset)
+    except OSError as error:
+        raise refusal(error, missing='reader-unavailable')
+    if offset + len(chunk) > max_bytes:
+        raise Refusal('too-large', 'limit')
+    send_data(rid, chunk)
+    send_end(rid)
+
+
+class GeneratorJob:
+    def __init__(self, rid, generator, fd=None):
+        self.rid, self.generator, self.fd = rid, generator, fd
+
+    def close(self):
+        GENERATORS.pop(self.rid, None)
+        self.generator.close()
+        close_quietly(self.fd)
+        self.fd = None
+
+    cancel = close
+
+
+def start_generator(rid, generator, fd=None):
+    job = GeneratorJob(rid, generator, fd)
+    PENDING[rid] = job
+    GENERATORS[rid] = job
+
+
+def dispatch(request, rid):
+    op = request.get('op')
+    keys = REQUEST_KEYS.get(op)
+    actual_keys = set(request)
+    if op == 'openScript' and 'trustedBoxScript' not in actual_keys:
+        actual_keys.add('trustedBoxScript')
+    if op in ('openExecutable', 'openScript') and 'privateRoot' not in actual_keys:
+        actual_keys.add('privateRoot')
+    if keys is None or actual_keys != keys:
+        raise Refusal('invalid-request', 'shape')
+    if op == 'ping':
+        return answer(rid)
+    if op == 'cancel':
+        job = PENDING.pop(need_int(request, 'target', 1, 0xFFFFFFFF), None)
+        if job is not None:
+            job.cancel()
+        return answer(rid)
+    if len(PENDING) >= MAX_PENDING:
+        raise Refusal('reader-unavailable', 'busy')
+    if op == 'echo':
+        data = need_bytes(request, 'data', MAX_ECHO)
+        return start_generator(rid, echo_job(rid, data, need_int(request, 'frame', 1, FRAME_DATA)))
+    if op == 'resolveMountSources':
+        paths = request_paths(request, 'paths', 8)
+        require_platform()
+        own_text = read_small(State.proc_fd, 'self/mountinfo', MAX_PROC_FILE)
+        return answer(rid, ownTableHash=hashlib.sha256(own_text).hexdigest(), entries=resolve_mount_sources(paths, own_text))
+    if op == 'describeProcessMounts':
+        pid = need_int(request, 'pid', 1, MAX_PID)
+        start = need_digits(request, 'start')
+        targets = request_paths(request, 'targets', 4)
+        require_platform()
+        pid_fd = open_process(pid)
+        root_fd = None
+        try:
+            before = identity_of(read_small(pid_fd, 'stat'))
+            if before[0] != start:
+                raise Refusal('identity-changed', 'start')
+            root_fd = open_root(pid_fd)
+            table = parse_mountinfo(read_small(pid_fd, 'mountinfo', MAX_PROC_FILE))
+            root = mount_tuple(table.get(mount_id_of(State.fdinfo_fd, root_fd)))
+            entries = []
+            for target in targets:
+                selected = select_mount(table, target, exact=True)
+                entries.append(selected[1] if selected else None)
+            own_text = read_small(State.proc_fd, 'self/mountinfo', MAX_PROC_FILE)
+            if identity_of(read_small(pid_fd, 'stat')) != before:
+                raise Refusal('identity-changed', 'start-or-mark')
+            return answer(rid, identity={'pid': pid, 'start': start}, root=root, entries=entries,
+                          ownTableHash=hashlib.sha256(own_text).hexdigest())
+        finally:
+            close_quietly(root_fd)
+            close_quietly(pid_fd)
+    if op in ('openExecutable', 'openScript'):
+        pid = need_int(request, 'pid', 1, MAX_PID)
+        start, mark = need_digits(request, 'start'), need_digits(request, 'mark')
+        owner = need_owner(request)
+        path = need_path(request, 'path', 'not-regular') if op == 'openScript' else None
+        private_root = request.get('privateRoot')
+        if private_root is not None and (not isinstance(private_root, dict) or set(private_root) != {'containerId', 'layerId'}
+                or any(not isinstance(private_root[key], str) or len(private_root[key]) != 64
+                       or any(c not in '0123456789abcdef' for c in private_root[key]) for key in ('containerId', 'layerId'))):
+            raise Refusal('invalid-request', 'privateRoot')
+        require_platform()
+        if path is None:
+            return open_executable(rid, pid, start, mark, owner, private_root)
+        if type(request.get('trustedBoxScript', False)) is not bool:
+            raise Refusal('invalid-request', 'trustedBoxScript')
+        return open_script(rid, pid, start, mark, path, owner, request.get('trustedBoxScript', False), private_root)
+    if op == 'confirmDeleted':
+        link = need_path(request, 'linkText', 'invalid-request')
+        require_platform()
+        return confirm_deleted(rid, need_handle(request)[1], link)
+    if op == 'release':
+        require_platform()
+        hid, handle = need_handle(request)
+        del HANDLES[hid]
+        close_quietly(handle.fd)  # on an accepted file system only
+        return answer(rid)
+    max_bytes = need_int(request, 'maxBytes', 0, MAX_BYTES)
+    if op == 'fingerprint':
+        require_platform()
+        # A private duplicate: a release during the hash cannot close or recycle this descriptor.
+        fd = os.dup(need_handle(request)[1].fd)
+        return start_generator(rid, fingerprint_job(rid, fd, max_bytes), fd)
+    offset, length = need_int(request, 'offset', 0, MAX_BYTES), need_int(request, 'length', 1, MAX_READ)
+    require_platform()
+    return read_chunk(rid, need_handle(request)[1], offset, length, max_bytes)
+
+
+def handle_line(line):
+    try:
+        request = json.loads(line)
+    except ValueError:
+        raise ProtocolError('malformed request')
+    rid = request.get('id') if isinstance(request, dict) else None
+    if type(rid) is not int or not 1 <= rid <= 0xFFFFFFFF or rid in PENDING:
+        raise ProtocolError('invalid request id')
+    try:
+        dispatch(request, rid)
+    except Refusal as error:
+        refuse(rid, error)
+    except OSError as error:
+        refuse(rid, refusal(error, missing='reader-unavailable'))
+
+
+# Main loop ---------------------------------------------------------------------------------
+
+def step_generators():
+    for rid in list(GENERATORS):
+        job = GENERATORS.get(rid)
+        if job is None:
+            continue
+        try:
+            next(job.generator)
+            continue
+        except StopIteration:
+            pass
+        except Refusal as error:
+            refuse(rid, error)
+        except OSError as error:
+            refuse(rid, refusal(error, missing='reader-unavailable'))
+        PENDING.pop(rid, None)
+        job.close()
+
+
+def finish_answered():
+    """Delivers every answer already waiting in a child's socket."""
+    if RUNNING:
+        readable, _, _ = select.select(list(RUNNING), [], [], 0)
+        for fd in readable:
+            if fd in RUNNING:
+                RUNNING[fd].finish()
+
+
+def service_children():
+    # An answer that has arrived is delivered before any deadline is applied, so a slow turn
+    # of this loop never turns it into a timeout.
+    finish_answered()
+    reap_children()
+    now = time.monotonic()
+    for job in list(RUNNING.values()):
+        if now >= job.deadline:
+            job.expire(Refusal('timeout', 'child-deadline'))
+    for job in list(CHILD_QUEUE):
+        decision = schedule(job, now)
+        if decision == 'refuse':
+            CHILD_QUEUE.remove(job)
+            job.expire(Refusal('agent-stalled', 'owner-stalled'))
+        elif decision == 'launch':
+            CHILD_QUEUE.remove(job)
+            job.launch()
+
+
+def loop_timeout():
+    if GENERATORS:
+        return 0
+    if RUNNING or CHILD_QUEUE or dying_children():
+        return 0.05
+    return 1.0 if CHILDREN else None
+
+
+def own_identity():
+    start = None
+    if LINUX and State.proc_fd is not None:
+        try:
+            start = identity_of(read_small(State.proc_fd, 'self/stat'))[0]
+        except (OSError, ValueError, IndexError):
+            start = None
+    return {'pid': os.getpid(), 'start': start, 'pgid': os.getpgrp(), 'sid': os.getsid(0)}
+
+
+def setup():
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    if not LINUX:
+        return
+    try:
+        State.proc_fd = os.open('/proc', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        State.fdinfo_fd = os.open('self/fdinfo', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=State.proc_fd)
+        State.fd_dir_fd = os.open('self/fd', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=State.proc_fd)
+    except OSError:
+        State.proc_fd = None
+        return
+    for name in ('overflowuid', 'overflowgid'):
+        try:
+            with open('/proc/sys/kernel/' + name, 'rb') as stream:
+                setattr(State, 'overflow_' + name[8:], int(stream.read().strip()))
+        except (OSError, ValueError):
+            pass
+
+
+def main():
+    setup()
+    ready = {'id': 0, 'ok': True, 'ready': True, 'protocol': PROTOCOL, 'platform': 'linux' if LINUX else 'other'}
+    ready.update(own_identity())
+    send_json(ready)
+    buffered = b''
+    while True:
+        service_children()
+        readable, _, _ = select.select([0] + list(RUNNING), [], [], loop_timeout())
+        for fd in readable:
+            if fd != 0 and fd in RUNNING:
+                RUNNING[fd].finish()
+        if 0 in readable:
+            chunk = os.read(0, 65536)
+            if not chunk:
+                return 0
+            buffered += chunk
+            while b'\n' in buffered:
+                line, buffered = buffered.split(b'\n', 1)
+                if len(line) > MAX_LINE:
+                    raise ProtocolError('request too long')
+                handle_line(line)
+            if len(buffered) > MAX_LINE:
+                raise ProtocolError('request too long')
+        step_generators()
+
+
+def shutdown():
+    # Only our own forked children are signalled; none is waited for, so a child stuck in
+    # the kernel cannot hold up the exit (it is reaped by whoever inherits it).
+    for job in list(RUNNING.values()):
+        job.stop_child()
+
+
+if __name__ == '__main__':
+    status = 1
+    try:
+        status = main()
+    except ProtocolError:
+        status = 2
+    except BrokenPipeError:
+        status = 0
+    finally:
+        shutdown()
+    sys.exit(status)

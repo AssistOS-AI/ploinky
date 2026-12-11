@@ -10,6 +10,30 @@ downloading anything. The Box distribution supplies Python (PSF license), libc
 and their notices; this repository adds no Python package or vendored source.
 Removing this exception requires an equivalent supported Node.js syscall API.
 
+The workspace-process reader (`cli/server/workspaceProcesses/readerHelper.py`) is a
+second exception of the same kind. The Router starts it with `readerClient.mjs` as
+`/usr/bin/podman unshare /usr/bin/python3 -I -S` with an empty environment, because the
+Router's own user cannot open files inside agent containers. It uses only the Python
+standard library; `ctypes` is needed for the libc `capset`, `capget` and `prctl` symbols,
+which clear every capability (and set no-new-privileges) in the forked child that enters
+a process's root with that process's own ids before it opens a script path, and for libc
+`syscall` to call `openat2` (Linux 5.6 or newer) with `RESOLVE_NO_MAGICLINKS`, which Python
+does not wrap; without it script lookups are refused. `os.chroot`,
+`os.setresuid`, `os.setresgid`, `os.setgroups`, `os.fork` and Unix socket descriptor
+passing come from Python itself. Node.js has no call to change root, change ids or clear
+capabilities, and the Box deliberately omits a compiler. The helper needs Linux `/proc`
+(`fdinfo` mount ids and per-process `mountinfo`), a rootless Podman user namespace and a
+kernel that allows `chroot` there; missing prerequisites make every read fail with
+`reader-unavailable` without installing or downloading anything. The Box distribution
+supplies Python (PSF license), libc and their notices; this repository adds no Python
+package or vendored source. Its unit tests run the helper with the system
+`/usr/bin/python3` and need no container engine; `tests/integration/workspace-processes/reader-box-check.sh`
+checks it inside a Box against two throwaway containers made from an image already
+present; only when given the argument `fuse` does it add a third one with `/dev/fuse` and
+`SYS_ADMIN` in its own user namespace, for a FUSE server (Perl, from that image) that never
+answers. Removing this exception requires Node.js equivalents of `chroot`, `setresuid`
+and `capset`, or a reader that runs as the agent's own process.
+
 The optional Apple CPU and measurement tests use Node.js built-ins and repository modules. They add no package or runtime dependency. Live execution uses the existing pinned Podman, Node.js, llama.cpp image and macOS observers through the owned process provider. Preparation checks executable and image pins before execution; it never installs a missing prerequisite. The fixed cache observer imports the path resolver of the pworker engine package by the absolute path `/code/node_modules/pworker/lib/local-llm/controller/downloader.mjs`, where Ploinky binds the agent's installed dependencies read-only (a bare package name would resolve from the exec's working directory), and reads only the controller's `/data/models/gguf` tree. Offline tests use the existing engine-spawn guard and need `PLOINKY_AGENTLIB_DIR` to name the canonical AchillesAgentLib checkout.
 
 The offline hardware-limits suites of the local-llms candidate run in a runner-owned scratch copy of the exact candidate (a clean candidate is archived from its commit, a dirty one is copied byte for byte and must match its configured digest first; a dirty candidate that already holds a `node_modules` is refused). The harness runs `npm --prefix local-llm install --ignore-scripts --no-bin-links --no-package-lock` in that copy on every tree without looking at the tree's layout: the command installs the pworker engine when `local-llm/package.json` pins it, which needs network access to the pinned commit, and does nothing for a tree without dependencies. The report records the install separately from the source identity (the pworker commit npm resolved, which must equal the pinned one, and a digest of the installed package; both null when nothing is installed). After the suites, the candidate and the copy are checked again, excluding only `local-llm/node_modules`, and the copy is removed. The candidate itself, the frozen live stage and the agent's `/code` never get a `node_modules`.

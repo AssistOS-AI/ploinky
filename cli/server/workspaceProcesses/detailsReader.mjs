@@ -1,0 +1,193 @@
+import { scriptMayBeOpened } from './fileRules.mjs';
+import { isTransientFailure, referenceKey, unavailableFromError } from './fingerprints.mjs';
+import { classifyLocation, LOCATION_RULES, proofStampCurrent } from './locations.mjs';
+import { DELETED_SUFFIX, nameOf, programId, publicProgram, readerOwner, scriptShape, setExePath } from './programState.mjs';
+
+// Reads what only the reader can see for one program: the open executable and its location, the script, and the
+// fingerprints. Never awaited by a poll beyond its bounded wait. Everything is re-checked when the reader answers:
+// a result for a program that was dropped, switched off or replaced meanwhile is released and discarded.
+
+export function createDetailsReader({ reader, fingerprints, isLive, ownerMonitored, deliverFingerprint, announce, emit, onDegraded, deps }) {
+    const locate = (mount, prog) => prog.ownerKind === 'agent' && !proofStampCurrent(reader, mount) ? 'unverified' : classifyLocation(mount, prog.container, {
+        ownerKind: prog.ownerKind, workspaceRoot: deps.workspaceRoot, rules: { ...LOCATION_RULES, ...(deps.locationRules || {}) },
+    });
+
+    // The reason of a failure about a file whose path is not published is the error code alone: the reader's message can quote the path.
+    const withheldReason = (prog, which, result) => {
+        const withheld = which === 'script' ? prog.scriptChoice?.pathWithheld : prog.exe?.pathWithheld;
+        if (!result.unavailable || !withheld) return result;
+        return { ...result, reason: result.unavailable === 'refused' ? String(result.reason).split(':')[0].slice(0, 64) : result.unavailable };
+    };
+
+    function waiterFor(prog, id, which, epoch, withheld, handleKey) {
+        const proof = prog.container?.mountProof;
+        return {
+            owner: prog.ownerKey, handleKey,
+            isCurrent: () => isLive(prog) && (prog.ownerKind !== 'agent' || proofStampCurrent(reader, proof))
+                && (prog.gen !== id.gen || prog.fileEpoch[which] === epoch),
+            deliver: (result) => deliverFingerprint(prog, id, which, withheldReason(withheld, which, result), epoch),
+        };
+    }
+
+    async function releaseQuietly(handle) {
+        try { await reader.release(handle); } catch { /* the helper may be gone */ }
+    }
+
+    // The answer for a failed open or hash: a failure the core will try again is flagged, and is not published as an answer.
+    const answerFor = (error) => (isTransientFailure(error) ? { ...unavailableFromError(error), transient: true } : unavailableFromError(error));
+
+    // true or false when the helper answered, null when it could not say (the caller asks again later).
+    async function confirmDeleted(handle, linkText, guard) {
+        try {
+            return (await reader.confirmDeleted(handle, linkText, guard)) === true;
+        } catch {
+            return null;
+        }
+    }
+
+    const optionalBoolean = (value) => (value === true || value === false ? value : null);
+
+    async function openExecutable(prog, eligible) {
+        let info;
+        try {
+            info = await reader.openExecutable(
+                { pid: prog.pid, start: prog.start, mark: prog.startStack, owner: readerOwner(prog), privateRoot: prog.container?.privateRoot },
+                eligible,
+            );
+        } catch (error) {
+            if (error?.code === 'cancelled') return { stale: true };
+            // An owner that has reached its limit of stuck readers: a final answer for that owner, not a temporary failure.
+            if (error?.code === 'agent-stalled') onDegraded(prog.ownerKey);
+            return { error, result: answerFor(error), info: null };
+        }
+        return { info };
+    }
+
+    async function readScript(prog, id, draft, eligible, observation) {
+        const scriptObservation = { ...observation, scriptChoice: draft.scriptChoice || observation.scriptChoice };
+        const path = scriptObservation.scriptChoice.openPath();
+        if (!scriptMayBeOpened({ ownerKind: prog.ownerKind, path, prefixes: deps.ploinkyScriptPrefixes })) {
+            draft.script.location = 'other';
+            deliverFingerprint(prog, id, 'script', { unavailable: 'restricted', reason: 'script of a Ploinky program outside its install and system folders' });
+            return;
+        }
+        let info;
+        try {
+            // The door looks again, when the request's turn comes, whether it is still wanted, and holds a script open for its owner
+            // only while it is dispatched.
+            info = await reader.openScript({ pid: prog.pid, start: prog.start, mark: observation.mark, path, owner: observation.owner, privateRoot: prog.container?.privateRoot, trustedBoxScript: prog.ownerKind === 'ploinky' }, eligible);
+        } catch (error) {
+            if (error?.code === 'cancelled' || !eligible()) return;
+            if (error?.code === 'slot-full') {
+                draft.script.location = 'other';
+                onDegraded(prog.ownerKey);
+                deliverFingerprint(prog, id, 'script', { unavailable: 'queue-full', reason: 'too many script reads wait for this agent' });
+                return;
+            }
+            if (error?.code === 'exited' || error?.code === 'identity-changed') draft.script.status = 'exited-before-read';
+            if (error?.code === 'agent-stalled') onDegraded(prog.ownerKey);
+            draft.script.location = 'other';
+            deliverFingerprint(prog, id, 'script', withheldReason(scriptObservation, 'script', answerFor(error)));
+            return;
+        }
+        if (!eligible()) {
+            await releaseQuietly(info.handle);
+            return;
+        }
+        draft.script.dirWorldWritable = optionalBoolean(info.dirWorldWritable);
+        draft.script.location = locate(info.mount, prog);
+        if (['ploinky-run', 'unverified'].includes(draft.script.location)) {
+            await releaseQuietly(info.handle);
+            if (!eligible()) return;
+            deliverFingerprint(prog, id, 'script', { unavailable: 'restricted', reason: draft.script.location === 'unverified'
+                ? 'mount origin could not be verified' : 'file provided by Ploinky for the agent run' });
+            return;
+        }
+        const tracked = fingerprints.track({ info, which: 'script', waiter: waiterFor(prog, id, 'script', observation.epoch.script, scriptObservation, referenceKey({ ...id, startStack: observation.mark, readerLabel: observation.owner }, 'script', info)) });
+        draft.files.script = { key: tracked.key, handleKey: tracked.handleKey, size: info.size, mount: info.mount, location: draft.script.location, path };
+    }
+
+    async function readDetails(prog) {
+        prog.detailsVersion += 1;
+        prog.retryDetails = false;
+        const version = prog.detailsVersion;
+        const id = programId(prog);
+        const observation = { exe: { ...prog.exe }, scriptChoice: prog.scriptChoice, owner: readerOwner(prog), mark: prog.startStack, cmd: prog.cmd, comm: prog.comm, scriptChoiceLiteral: prog.scriptChoiceLiteral, epoch: { ...prog.fileEpoch } };
+        const eligible = () => isLive(prog) && prog.gen === id.gen && prog.detailsVersion === version;
+        const draft = { exe: { ...prog.exe }, script: scriptShape(prog.scriptChoice), files: { exe: null, script: null } };
+        const opened = await openExecutable(prog, eligible);
+        if (opened.stale || !eligible()) {
+            if (opened.info) await releaseQuietly(opened.info.handle);
+            return;
+        }
+        if (opened.info) {
+            const { info } = opened;
+            draft.exe.dirWorldWritable = optionalBoolean(info.dirWorldWritable);
+            draft.exe.location = locate(info.mount, prog);
+            if (['ploinky-run', 'unverified'].includes(draft.exe.location)) {
+                // A run file or secret is never fingerprinted or held.
+                await releaseQuietly(info.handle);
+                if (!eligible()) return;
+                deliverFingerprint(prog, id, 'exe', { unavailable: 'restricted', reason: draft.exe.location === 'unverified'
+                    ? 'mount origin could not be verified' : 'file provided by Ploinky for the agent run' });
+            } else {
+                if (observation.exe.linkText.endsWith(DELETED_SUFFIX)) {
+                    const confirmed = await confirmDeleted(info.handle, observation.exe.linkText, eligible);
+                    if (confirmed === null) draft.confirmUnknown = true;
+                    else {
+                        draft.exe.deleted = confirmed;
+                        draft.exe.confirmedFor = observation.exe.linkText;
+                        // A file merely named with the suffix keeps its whole name, and the script rule sees that name.
+                        if (!confirmed) {
+                            setExePath(draft.exe, observation.exe.linkText);
+                            draft.name = nameOf({ executable: observation.exe.linkText, cmd: observation.cmd, comm: observation.comm });
+                            if (observation.scriptChoiceLiteral) {
+                                draft.scriptChoice = observation.scriptChoiceLiteral;
+                                draft.script = scriptShape(observation.scriptChoiceLiteral);
+                            }
+                        }
+                    }
+                    // The answer can come after the agent was switched off or the program replaced: the handle is not ours to keep then.
+                    if (!eligible()) { await releaseQuietly(info.handle); return; }
+                }
+                const tracked = fingerprints.track({ info, which: 'exe', waiter: waiterFor(prog, id, 'exe', observation.epoch.exe, observation, referenceKey({ ...id, startStack: observation.mark, readerLabel: observation.owner }, 'exe', info)) });
+                draft.files.exe = { key: tracked.key, handleKey: tracked.handleKey, size: info.size, mount: info.mount, location: draft.exe.location };
+            }
+        } else {
+            deliverFingerprint(prog, id, 'exe', withheldReason(observation, 'exe', opened.result));
+            if (opened.error?.code === 'exited' || opened.error?.code === 'identity-changed') return;
+            draft.exe.location = 'other';
+        }
+        if (draft.script.status === 'found') await readScript(prog, id, draft, eligible, observation);
+        if (!eligible()) return;
+        if (prog.exited) {
+            prog.exe = { location: draft.exe.location };
+            prog.script = { status: draft.script.status, location: draft.script.location };
+            prog.files = draft.files;
+            return;
+        }
+        prog.exe = draft.exe;
+        prog.script = draft.script;
+        prog.files = draft.files;
+        if (draft.name) prog.name = draft.name;
+        if (draft.scriptChoice) prog.scriptChoice = draft.scriptChoice;
+        // A program that exited while its details were read keeps what a late hand-over needs and is not announced.
+        prog.ready = true;
+        // A failure the core will try again (delivered as such, or an unanswered deleted check) is retried at the next
+        // five-second check; the change is announced once it succeeds.
+        if (draft.confirmUnknown) prog.retryDetails = true;
+        if (prog.pendingChange && !prog.retryDetails) {
+            // A retry reports a change only when a published field differs from before it.
+            const retry = prog.pendingChange === 'retry';
+            const differs = !retry || JSON.stringify(publicProgram(prog)) !== prog.retryBaseline;
+            prog.pendingChange = false;
+            prog.retryBaseline = null;
+            if (differs && prog.announced && ownerMonitored(prog.ownerKey)) {
+                emit('changed', { id: programId(prog), what: 'executable', program: publicProgram(prog) }, prog.ownerKey);
+            }
+        }
+        announce(prog);
+    }
+
+    return { readDetails, confirmDeleted };
+}
