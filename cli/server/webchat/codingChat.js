@@ -33,10 +33,10 @@ let canControl = false;
 let modelChanging = false;
 let loginOpening = false;
 const shown = new Map();
-let defaultNotice = 'Connecting to the coding session…';
+let defaultNotice = '';
 
 const notice = document.createElement('p');
-notice.className = 'coding-chat-notice';
+notice.className = 'coding-chat-notice coding-chat-notice-warning';
 notice.setAttribute('role', 'status');
 notice.textContent = defaultNotice;
 el('chatArea').prepend(notice);
@@ -170,19 +170,12 @@ const modelPicker = createCodingModelPicker({
     onSelect: changeModel, onLogin: openLogin, onOpen: () => {
         autocomplete.hide();
         void modelStatus.refresh(true);
-        if (capabilities?.commands?.find(command => command.name === 'model')?.persistence === 'agent-default') {
-            notice.textContent = 'Choosing a model also updates this agent’s default for future sessions of this robot.';
-        }
     },
 });
 el('cmd').addEventListener('keydown', event => autocomplete.handleKeydown(event), true);
 el('cmd').addEventListener('input', () => {
     codingFiles.onInputChange();
     autocomplete.onInputChange();
-    if (/^\/model(?:\s|$)/u.test(el('cmd').value)
-        && capabilities?.commands?.find(command => command.name === 'model')?.persistence === 'agent-default') {
-        notice.textContent = 'Choosing a model also updates this agent’s default for future sessions of this robot.';
-    }
 });
 
 async function poll() {
@@ -218,6 +211,14 @@ async function poll() {
         el('titleBar').textContent = codingSessionTitle(state);
         el('titleBar').title = el('titleBar').textContent;
         for (const message of state.messages) {
+            // Native intermediate messages can contain no displayable text.
+            if (message.role === 'assistant' && !message.text.trim()) {
+                if (shown.has(message.id)) {
+                    [...el('chatList').children].find(node => node.dataset.messageId === message.id)?.remove();
+                    shown.delete(message.id);
+                }
+                continue;
+            }
             messages.setMessageTimestamp(message.id, message.timestamp);
             if (shown.get(message.id) === message.text) continue;
             if (shown.has(message.id) && message.role === 'assistant') {
@@ -263,7 +264,6 @@ async function poll() {
 }
 
 function showTermination({ reason, closure }) {
-    notice.classList.add('coding-chat-notice-warning');
     busy = false;
     canControl = false;
     modelPicker.setEnabled(false);
@@ -277,7 +277,7 @@ function showTermination({ reason, closure }) {
     el('connBanner').classList.remove('show', 'error');
     if (closure === 'pending') {
         status('Closing');
-        notice.textContent = 'The session is closing…';
+        notice.textContent = '';
         return;
     }
     terminalEnded = true;
@@ -288,22 +288,23 @@ function showTermination({ reason, closure }) {
         return;
     }
     const timerMessages = {
-        timer_no_work: 'Task completed. The session was closed.',
         timer_delivery_error: 'The session was closed because the completion check could not be sent.',
         timer_response_timeout: 'The session was closed because the agent did not answer the completion check within 10 minutes.',
         timer_agent_error: 'The session was closed because an error occurred while checking whether the task was complete.',
     };
     status(reason === 'timer_no_work' ? 'Completed' : 'Closed', Object.hasOwn(timerMessages, reason) && reason !== 'timer_no_work');
-    notice.textContent = timerMessages[reason] || 'The session was closed.';
+    notice.textContent = reason === 'timer_no_work' ? '' : timerMessages[reason] || 'The session was closed.';
 }
 
 function commandHelp(text) {
     const name = text.trim().split(/\s/u)[0].slice(1);
     const command = capabilities?.commands?.find(entry => entry.name === name || entry.nativeCommand === `/${name}`);
-    notice.textContent = name === 'model' || command?.name === 'model' ? 'Use /model to browse models, or /model <id> [effort|default] to select one.'
+    const textHelp = name === 'model' || command?.name === 'model' ? 'Use /model to browse models, or /model <id> [effort|default] to select one.'
         : name === 'help' ? 'Use /model to choose a model and /status to view usage limits. Open terminal for approvals and provider login.'
         : command ? `${command.name === 'login' ? 'Provider login' : 'Model selection'} uses the native interface.${command.nativeCommand ? ` Open the terminal and run ${command.nativeCommand}.` : capabilities?.terminalMode === 'simplified' ? ' Run the original agent CLI to configure it, then reopen the session.' : ' Open the terminal to configure it.'}`
             : 'Native slash commands run in the terminal. Use Open terminal; /model lists available models and /login shows setup guidance.';
+    if (name === 'help') messages.addServerMsg(textHelp);
+    else notice.textContent = textHelp;
 }
 async function changeModel(model, effort) {
     if (!canControl || busy || modelChanging) return false;
@@ -315,9 +316,7 @@ async function changeModel(model, effort) {
     try {
         const result = await api('chat-model-set', { model, ...(effort !== undefined ? { effort } : {}) });
         modelStatus.setModel(result.model, result.effort);
-        notice.textContent = result.pending ? `Model ${result.model} will be used for the next message.` : `Model changed to ${result.model}.`;
-        if (result.effort) notice.textContent += ` Effort: ${result.effort}.`;
-        if (result.persistence === 'agent-default') notice.textContent += ' The agent also saved this as its default for this robot.';
+        notice.textContent = defaultNotice;
         modelProvider.refresh(); autocomplete.hide();
         return true;
     } catch (error) { notice.textContent = error.message; return false; }
@@ -387,7 +386,8 @@ composer.setCancelHandler(async () => {
             }
             updateActivity();
         }
-        notice.textContent = result.stoppedConfirmed ? 'Generation stopped.' : 'Stop requested. Waiting for the agent to stop.';
+        notice.textContent = defaultNotice;
+        if (!result.stoppedConfirmed) status('Stopping');
     }
     catch (error) { notice.textContent = error.message; }
 });
@@ -410,7 +410,7 @@ async function openLogin() {
         }
         if (!/^[A-Za-z0-9_-]{32}$/u.test(result.attach || '')) throw new Error('Invalid login terminal handoff.');
         popup.location.replace(`/webtty/#attach=${encodeURIComponent(result.attach)}`);
-        notice.textContent = 'Sign in in the terminal, then close that tab. The login terminal will stop; this conversation stays open.';
+        notice.textContent = defaultNotice;
     } catch (error) { popup.close(); notice.textContent = error.message; }
     finally { loginOpening = false; modelPicker.setEnabled(canControl && !busy && !terminalEnded); }
 }
@@ -439,12 +439,10 @@ async function start() {
         while (!stopped) {
             const readiness = await request('/webtty/coding-sessions/readiness');
             if (readiness.ready === true) break;
-            notice.textContent = readiness.message || 'Preparing coding-session services…';
             if (Date.now() >= deadline) throw new Error('Coding-session services are still preparing. Refresh this page to try again.');
             await new Promise(resolve => setTimeout(resolve, 1000));
         }
         if (stopped) return;
-        notice.textContent = 'Opening the saved coding session…';
         // A resume may prepare the agent after a cold start. Never retry a launch
         // after an ambiguous response; refreshing reuses any running conversation.
         const result = await request('/webtty/coding-sessions', codingChatOpenRequest(savedLink), true, 150000);

@@ -135,6 +135,78 @@ test('cleanup captures native descendants and private namespace PID 1 without gr
     assert.equal(await agentCleanupScopeAbsent(scope, f.options), true);
 });
 
+test('a descendant reaped during capture remains recorded until the final absence proof', async () => {
+    const f = cleanupFixture();
+    const read = f.options.readIdentity;
+    let childReads = 0;
+    f.options.readIdentity = async pid => {
+        if (pid === f.child.pid && ++childReads === 2) f.records.delete(pid);
+        return read(pid);
+    };
+    const scope = await captureAgentCleanupScope(f.record, f.options);
+    assert.ok(scope.descendants.some(entry => entry.pid === f.child.pid));
+    assert.deepEqual(scope.privateNamespaces, [f.privateInit.pidNamespace]);
+    assert.equal(await agentCleanupScopeAbsent(scope, f.options), false);
+    for (const pid of [f.wrapper.pid, f.privateInit.pid]) f.records.delete(pid);
+    assert.equal(await agentCleanupScopeAbsent(scope, f.options), true);
+});
+
+test('a private namespace captured before its init exits still vetoes a surviving child', async () => {
+    const f = cleanupFixture();
+    const read = f.options.readIdentity;
+    let initReads = 0;
+    f.options.readIdentity = async pid => {
+        if (pid === f.privateInit.pid && ++initReads === 2) f.records.delete(pid);
+        return read(pid);
+    };
+    const scope = await captureAgentCleanupScope(f.record, f.options);
+    f.records.delete(f.wrapper.pid);
+    f.records.delete(f.child.pid);
+    f.records.set(5010, identity({ pid: 5010, parentPid: 1,
+        namespace: f.privateInit.pidNamespace, nspid: [5010, 50, 3] }));
+    assert.equal(await agentCleanupScopeAbsent(scope, f.options), false);
+});
+
+test('a partial cleanup read needs a fresh missing stat to prove process disappearance', async () => {
+    for (const missingLeaf of ['ns/pid', 'status', 'stat']) {
+        let stats = 0;
+        let vanished = false;
+        const missing = () => Object.assign(new Error('gone'), { code: 'ENOENT' });
+        const failLeaf = leaf => {
+            if (leaf === missingLeaf) { vanished = true; throw missing(); }
+        };
+        assert.equal(await readAgentCleanupProcessIdentity(5002, { fsApi: {
+            readFile: async file => {
+                if (file.endsWith('/stat')) {
+                    stats++;
+                    if (vanished) throw missing();
+                    if (stats > 1) failLeaf('stat');
+                    return Buffer.from(procStat(5002));
+                }
+                failLeaf('status');
+                return Buffer.from('NSpid:\t5002\t42\n');
+            },
+            readlink: async () => { failLeaf('ns/pid'); return 'pid:[9001]'; },
+        } }), null, missingLeaf);
+        assert.ok(stats >= 2, 'absence must be checked after the partial read');
+    }
+});
+
+test('a partial cleanup read never hides PID reuse or an unreadable final stat', async () => {
+    for (const scenario of ['replaced', 'denied', 'io-error']) {
+        let stats = 0;
+        await assert.rejects(readAgentCleanupProcessIdentity(5002, { fsApi: {
+            readFile: async () => {
+                if (++stats === 1) return Buffer.from(procStat(5002));
+                if (scenario === 'replaced') return Buffer.from(procStat(5002, { start: 99999 }));
+                throw Object.assign(new Error('unreadable'), { code: scenario === 'denied' ? 'EACCES' : 'EIO' });
+            },
+            readlink: async () => { throw Object.assign(new Error('gone'), { code: 'ENOENT' }); },
+        } }), scenario === 'replaced' ? { category: 'cleanup-process-replaced' }
+            : { code: scenario === 'denied' ? 'EACCES' : 'EIO' });
+    }
+});
+
 test('cleanup capture retains stable private zombies until they positively disappear', async (t) => {
     for (const role of ['private-init', 'private-child']) {
         await t.test(role, async () => {
@@ -250,7 +322,7 @@ test('cleanup absence never turns persistent read failures or incomplete scans i
     { code: 'EACCES' });
 });
 
-test('absence reader accepts only initial missing stat, preserves partial-read errors and detects parent changes', async () => {
+test('absence reader preserves partial-read errors while stat exists and detects parent changes', async () => {
     const missing = Object.assign(new Error('gone'), { code: 'ENOENT' });
     assert.equal(await readAgentCleanupProcessIdentity(5002, {
         fsApi: { readFile: async () => { throw missing; } },

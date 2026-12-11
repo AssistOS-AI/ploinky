@@ -612,7 +612,7 @@ export async function listAgentRecordedNamespaceMarkerProcesses(record, marker, 
 }
 
 // Absence evidence deliberately needs no argv, UID mapping or signal authority.
-// Only a missing initial stat is positive absence; a partial read is unknown.
+// A partial read is unknown until a fresh stat proves that the process is gone.
 export async function readAgentCleanupProcessIdentity(pid, {
     procRoot = '/proc', fsApi = fs,
 } = {}) {
@@ -638,25 +638,40 @@ export async function readAgentCleanupProcessIdentity(pid, {
             throw error;
         }
     };
-    const namespaceBefore = await namespaceLink();
-    if (namespaceBefore === null) return null;
-    const status = await boundedProcFile(fsApi, path.join(directory, 'status'), {
-        encoding: 'utf8', category: 'proc-status',
-    });
-    const namespaceAfter = await namespaceLink();
-    if (namespaceAfter === null) return null;
-    const after = parseAgentLinuxProcStat(await boundedProcFile(fsApi, statPath, {
-        encoding: 'utf8', category: 'proc-stat',
-    }), pid);
-    if (before.startToken !== after.startToken || namespaceBefore !== namespaceAfter) {
-        throw agentProcessIdentityError('cleanup-process-replaced');
+    try {
+        const namespaceBefore = await namespaceLink();
+        if (namespaceBefore === null) return null;
+        const status = await boundedProcFile(fsApi, path.join(directory, 'status'), {
+            encoding: 'utf8', category: 'proc-status',
+        });
+        const namespaceAfter = await namespaceLink();
+        if (namespaceAfter === null) return null;
+        const after = parseAgentLinuxProcStat(await boundedProcFile(fsApi, statPath, {
+            encoding: 'utf8', category: 'proc-stat',
+        }), pid);
+        if (before.startToken !== after.startToken || namespaceBefore !== namespaceAfter) {
+            throw agentProcessIdentityError('cleanup-process-replaced');
+        }
+        if (before.parentPid !== after.parentPid) {
+            throw agentProcessIdentityError('cleanup-process-changed');
+        }
+        const nspid = parseStatusVector(status, 'NSpid');
+        if (nspid[0] !== pid) throw agentProcessIdentityError('cleanup-namespace-topology');
+        return Object.freeze({ ...after, pidNamespace: namespaceAfter, nspid });
+    } catch (error) {
+        if (!['ENOENT', 'ESRCH'].includes(error?.code)) throw error;
+        let current;
+        try {
+            current = parseAgentLinuxProcStat(await boundedProcFile(fsApi, statPath, {
+                encoding: 'utf8', category: 'proc-stat',
+            }), pid);
+        } catch (confirmationError) {
+            if (['ENOENT', 'ESRCH'].includes(confirmationError?.code)) return null;
+            throw confirmationError;
+        }
+        if (current.startToken !== before.startToken) throw agentProcessIdentityError('cleanup-process-replaced');
+        throw error;
     }
-    if (before.parentPid !== after.parentPid) {
-        throw agentProcessIdentityError('cleanup-process-changed');
-    }
-    const nspid = parseStatusVector(status, 'NSpid');
-    if (nspid[0] !== pid) throw agentProcessIdentityError('cleanup-namespace-topology');
-    return Object.freeze({ ...after, pidNamespace: namespaceAfter, nspid });
 }
 
 function validateCleanupProcess(identity, pid) {
@@ -758,6 +773,10 @@ export async function captureAgentCleanupScope(record, options = {}) {
     const deadline = { deadlineAt: Date.now() + PROC_SCAN_TIMEOUT_MS };
     for (const expected of descendants) {
         const current = await boundedProcScanCall(readIdentity(expected.pid, options), deadline);
+        // Keep the captured identity and namespace even if this descendant was
+        // reaped meanwhile. Final cleanup still checks both for survivors.
+        // The live wrapper itself is revalidated again below.
+        if (current === null && expected.pid !== anchor.pid) continue;
         const privateMember = expected.pidNamespace !== record.pidNamespace
             && expected.nspid.length > record.nspid.length
             && capturedPrivateNamespaces.has(expected.pidNamespace);
