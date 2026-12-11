@@ -36,6 +36,7 @@ function location(root, file, text, needle) {
 }
 export function expectedTool(agent, name) {
     if (agent === 'workspaceMonitorAgent') return adminRole;
+    if (agent === 'securityMonitorAgent') return adminRole;
     if (agent === 'emailAgent') return ['email_config_get', 'email_config_set', 'email_provider_status', 'email_send_test'].includes(name) ? adminRole : serviceRole;
     if (agent === 'userPersistoAgent') {
         if (['userpersisto_authorize_capability', 'userpersisto_billing_stripe_webhook_process'].includes(name)) return serviceRole;
@@ -50,6 +51,7 @@ export function expectedTool(agent, name) {
 }
 function authorizationBasis(agent, name) {
     if (agent === 'userPersistoAgent') return 'userPersistoAgent/tools/registry.mjs: requireActiveActor, capability checks and own-user binding; callback/capability internal boundaries require separate verification';
+    if (agent === 'securityMonitorAgent') return 'securityMonitorAgent/tools/security_monitor_tool.mjs assertAdministrator and lib/admin.mjs isAdministrator: verified user actor with the persisted admin role and no guest role; a user name, user id or principal id never stands in for the role (no username shortcut)';
     if (agent === 'emailAgent') return 'emailAgent/tools/invocation-context.mjs: admin role or verified agent invocation';
     if (agent === 'workspaceMonitorAgent') return 'workspaceMonitorAgent/tools/workspace_monitor_tool.mjs:31 and lib/admin.mjs:5; intended persisted admin role (legacy username shortcut is a candidate vulnerability)';
     if (agent === 'webmeetAgent' && ['webmeet_room_list', 'webmeet_room_events_list'].includes(name)) return WEBMEET_LISTING_BASIS;
