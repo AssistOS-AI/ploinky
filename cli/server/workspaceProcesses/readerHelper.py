@@ -365,7 +365,12 @@ def require_identity(pid_fd, start, mark):
         text = read_small(pid_fd, 'stat')
     except OSError as error:
         raise refusal(error, missing='exited')
-    if identity_of(text) != (start, mark):
+    seen = identity_of(text)
+    if seen != (start, mark):
+        # The kernel shows a start-of-stack of 0 to a reader that may not inspect the process (one of the Box's own processes,
+        # seen from podman's user namespace): the same start time with a hidden mark is a refusal, never taken as a match.
+        if seen[0] == start and seen[1] == '0' and mark != '0':
+            raise Refusal('permission', 'process-not-inspectable')
         raise Refusal('identity-changed', 'start-or-mark')
 
 

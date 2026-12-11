@@ -1,7 +1,8 @@
 // Ties each process to the agent container that owns it, from nothing but the process table and the container list.
 // The order is: (1) the process shares an agent's PID namespace, (2) an outer namespace on its ancestry does (nested),
 // (3) its namespace starts under a trusted `conmon` whose container is not listed yet (pending, for a limited time),
-// (4) it lives under the Box's first process (owner `ploinky`), (5) otherwise unknown.
+// (4) it lives under the Box's first process, or in its namespace (owner `ploinky`; `origin: exec` for a process run into the Box
+// from outside, whose chain ends at a parentless process other than the Box's first one), (5) otherwise unknown.
 //
 // The table is analysed once per poll in one memoized pass from the top of every ancestor chain down: there is no depth
 // limit, a cycle is cut where it closes, and a chain that does not reach a root is marked incomplete instead of being
@@ -139,7 +140,10 @@ export function resolveOwners({
             if (attributed.kind === 'agent') return { kind: 'agent', container: attributed.container, nested: false, origin };
             return { kind: attributed.kind, container: null, nested: false, origin: 'tree' };
         }
-        if (facts.reachesBox || (boxFirst && entry.ns === boxFirst.ns)) return { kind: 'ploinky', container: null, nested: false, origin: 'tree' };
+        if (facts.reachesBox) return { kind: 'ploinky', container: null, nested: false, origin: 'tree' };
+        // In the Box's namespace with a whole chain that does not reach the Box's first process: run into the Box from outside it
+        // (`podman exec`), an exec session of Ploinky's own. A chain that could not be followed keeps the tree answer.
+        if (boxFirst && entry.ns === boxFirst.ns) return { kind: 'ploinky', container: null, nested: false, origin: facts.complete ? 'exec' : 'tree' };
         return { kind: 'unknown', container: null, nested: false, origin: 'tree' };
     }
 }

@@ -41,6 +41,20 @@ export function createDetailsReader({ reader, fingerprints, isLive, ownerMonitor
         ? classifyPathLocation(path, prog.container, { ownerKind: prog.ownerKind, workspaceRoot: deps.workspaceRoot, rules: { ...LOCATION_RULES, ...(deps.locationRules || {}) } })
         : null);
 
+    // The reader's word that a program exited or was replaced, when its executable is opened, is taken only when the Router's own
+    // process table agrees. The helper looks from podman's user namespace, where the kernel hides the start-of-stack mark of a
+    // process it may not inspect (the Box's own processes, and anything run into the Box with `podman exec`): a program the table
+    // still shows unchanged must never stay unannounced, so its executable is answered as refused and its details are completed. A
+    // real exit or replacement keeps its path (the poll sees it). A script never holds up the announcement and keeps its answers.
+    const GONE = new Set(['exited', 'identity-changed']);
+    function readerDisagrees(prog, mark, error) {
+        if (!GONE.has(error?.code)) return false;
+        let stat = null;
+        try { stat = deps.procfs?.readStat?.(prog.pid) ?? null; } catch { stat = null; }
+        return Boolean(stat) && stat.start === prog.start && stat.startStack === mark;
+    }
+    const disagreement = (error) => ({ unavailable: 'refused', reason: `${error.code}: the process table still shows this process unchanged` });
+
     // The reason of a failure about a file whose path is not published is the error code alone: the reader's message can quote the path.
     const withheldReason = (prog, which, result) => {
         const withheld = which === 'script' ? prog.scriptChoice?.pathWithheld : prog.exe?.pathWithheld;
@@ -192,9 +206,10 @@ export function createDetailsReader({ reader, fingerprints, isLive, ownerMonitor
                 draft.files.exe = { key: tracked.key, handleKey: tracked.handleKey, size: info.size, mount: info.mount, location: draft.exe.location };
             }
         } else {
+            const disagrees = readerDisagrees(prog, observation.mark, opened.error);
             endProofWait(prog, id, 'exe');
-            deliverFingerprint(prog, id, 'exe', withheldReason(observation, 'exe', opened.result));
-            if (opened.error?.code === 'exited' || opened.error?.code === 'identity-changed') return;
+            deliverFingerprint(prog, id, 'exe', withheldReason(observation, 'exe', disagrees ? disagreement(opened.error) : opened.result));
+            if (GONE.has(opened.error?.code) && !disagrees) return;
             draft.exe.location = 'other';
         }
         if (draft.script.status === 'found') await readScript(prog, id, draft, eligible, observation);
