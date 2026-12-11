@@ -1,7 +1,7 @@
 import { scriptMayBeOpened } from './fileRules.mjs';
 import { isTransientFailure, referenceKey, unavailableFromError } from './fingerprints.mjs';
 import { classifyLocation, classifyPathLocation, LOCATION_RULES, proofCurrentFor, proofStampCurrent, runFileLocation } from './locations.mjs';
-import { DELETED_SUFFIX, nameOf, programId, publicProgram, readerOwner, scriptShape, setExePath } from './programState.mjs';
+import { DELETED_SUFFIX, nameOf, processIdentity, programId, publicProgram, readerOwner, scriptShape, setExePath } from './programState.mjs';
 
 // Reads what only the reader can see for one program: the open executable and its location, the script, and the
 // fingerprints. Never awaited by a poll beyond its bounded wait. Everything is re-checked when the reader answers:
@@ -163,7 +163,7 @@ export function createDetailsReader({ reader, fingerprints, isLive, ownerMonitor
         prog.retryDetails = false;
         const version = prog.detailsVersion;
         const id = programId(prog);
-        const observation = { exe: { ...prog.exe }, scriptChoice: prog.scriptChoice, owner: readerOwner(prog), mark: prog.startStack, cmd: prog.cmd, comm: prog.comm, scriptChoiceLiteral: prog.scriptChoiceLiteral, epoch: { ...prog.fileEpoch } };
+        const observation = { exe: { ...prog.exe }, scriptChoice: prog.scriptChoice, owner: readerOwner(prog), mark: prog.startStack, cmd: prog.cmd, comm: prog.comm, scriptChoiceLiteral: prog.scriptChoiceLiteral, epoch: { ...prog.fileEpoch }, mountRevision: prog.container?.mountRevision, proof: prog.container?.mountProof };
         const eligible = () => isLive(prog) && prog.gen === id.gen && prog.detailsVersion === version;
         const draft = { exe: { ...prog.exe }, script: scriptShape(prog.scriptChoice), files: { exe: null, script: null } };
         const opened = await openExecutable(prog, eligible);
@@ -220,6 +220,17 @@ export function createDetailsReader({ reader, fingerprints, isLive, ownerMonitor
             prog.files = draft.files;
             return;
         }
+        // Keep only handle-bound historical facts for an exit the next table has yet to observe; never publish this draft live.
+        const identity = processIdentity(deps.procfs, { ...id, startStack: observation.mark });
+        if (identity !== 'same') {
+            prog.pendingHistorical = { id, owner: observation.owner, ownerKey: prog.ownerKey, mountRevision: observation.mountRevision, proof: observation.proof, epoch: observation.epoch, exe: draft.exe, script: draft.script, files: draft.files };
+            if (identity === 'unreadable') {
+                prog.retryDetails = true;
+                onDegraded(prog.ownerKey);
+            }
+            return;
+        }
+        delete prog.pendingHistorical;
         prog.exe = draft.exe;
         prog.script = draft.script;
         prog.files = draft.files;

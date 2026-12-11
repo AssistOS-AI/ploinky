@@ -297,7 +297,7 @@ test('cost 1: the table is read in chunks with a turn of the event loop between 
     assert.equal(third.get(501), second.get(501));
 });
 
-test('cost 4: one poll over unchanged programs costs one status read per process, no asynchronous file work on the main thread, and one batch of the command lines that are due', async () => {
+test('cost 4: unchanged programs use one table read plus bounded identity checks for due work, and one command-line batch', async () => {
     const rig = createRig({ batch: true });
     rig.inventory.setPolicy({ revision: 1, off: [] }, { setBy: 'admin' });
     const alpha = rig.addAgent('repo/alpha', { firstPid: 100 });
@@ -313,7 +313,6 @@ test('cost 4: one poll over unchanged programs costs one status read per process
         const batchesBefore = rig.batch.batches.length;
         await rig.tick(1000);
         const { syncBy, asyncBy } = rig.proc.ops;
-        assert.equal(syncBy.stat, total, 'exactly one synchronous status read per process');
         assert.equal(syncBy.list, 1);
         assert.equal(syncBy['ns/pid'] || 0, 0, 'no namespace read for a program whose identity did not change');
         assert.equal((syncBy.status || 0) + (syncBy.uid_map || 0), 0, 'no user id read');
@@ -321,6 +320,7 @@ test('cost 4: one poll over unchanged programs costs one status read per process
         const sent = rig.batch.batches.slice(batchesBefore);
         assert.ok(sent.length <= 1, `at most one batch message, saw ${sent.length}`);
         const due = sent.flat().length;
+        assert.equal(syncBy.stat, total + 4 * due, 'one table read per process and four identity reads per due deep check');
         assert.ok(classSizes.has(due), `${due} command lines are due in this poll, a fifth of the programs`);
         assert.equal(syncBy.exe || 0, due, 'the executable link is read exactly with its command line');
         assert.equal(syncBy.owner || 0, due, 'one status call of the process directory notices a changed user id, only for the programs that are due');

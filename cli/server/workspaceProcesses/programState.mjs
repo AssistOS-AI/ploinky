@@ -19,14 +19,28 @@ export function programKey(pid, start) {
     return `${pid}:${start}`;
 }
 
+// Router-visible identity: zero is a valid stack mark even when the helper cannot inspect it.
+export function sameProcess(procfs, identity) {
+    return processIdentity(procfs, identity) === 'same';
+}
+
+export function processIdentity(procfs, identity) {
+    try {
+        const stat = procfs.readStat(identity.pid);
+        if (!stat) return 'gone';
+        return stat.pid === identity.pid && stat.start === identity.start && stat.startStack === identity.startStack ? 'same' : 'changed';
+    } catch { return 'unreadable'; }
+}
+
 // What the poll reads when it first sees a program, sees it replaced, or checks it. A read that fails for any reason other than
 // the process being gone (a permission error, for example) leaves that part empty and flags the details as unreadable; it never
 // fails the poll. With `analyze: false` (the periodic check) only a digest of the command line is asked for: the bytes are
 // requested for a program that is new or whose digest changed, and then with the most the owner's budget still allows, so that a
 // longer line is not even copied (`deferred`).
 export async function readDirectDetails(procfs, pid, {
-    previousUid = null, previousOwnerId = null, analyze = true, budget = null, withholdEngine = false, inlineDigest = null,
+    previousUid = null, previousOwnerId = null, analyze = true, budget = null, withholdEngine = false, inlineDigest = null, identity = null, active = () => true,
 } = {}) {
+    if (!active() || (identity && !sameProcess(procfs, identity))) return null;
     let cmdline;
     let unreadable = false;
     const cap = budget && budget.remaining < budget.initial ? Math.min(MAX_RAW_COMMAND_BYTES, budget.remaining) : MAX_RAW_COMMAND_BYTES;
@@ -36,9 +50,10 @@ export async function readDirectDetails(procfs, pid, {
         cmdline = { bytes: Buffer.alloc(0), digest: digestOf(Buffer.alloc(0)), overLimit: false };
         unreadable = true;
     }
-    if (!cmdline) return null;
+    if (!active() || !cmdline) return null;
     let linkText = '';
     try { linkText = (await procfs.readExeLink(pid)) || ''; } catch { linkText = ''; }
+    if (!active()) return null;
     // The user id is read when it was never read, when the process was replaced, and when the owner of its directory changed.
     let ownerId = null;
     try { ownerId = procfs.readOwnerId(pid); } catch { ownerId = null; }
@@ -46,6 +61,7 @@ export async function readDirectDetails(procfs, pid, {
     if (previousOwnerId === null || ownerId !== previousOwnerId) {
         try { uid = await procfs.readUid(pid); } catch { uid = null; }
     }
+    if (!active() || (identity && !sameProcess(procfs, identity))) return null;
     const executable = stripDeleted(linkText);
     if (!analyze) return { linkText, executable, uid, ownerId, digest: cmdline.digest, analysis: null, unreadable };
     const digest = cmdline.tooBig ? null : digestOf(cmdline.bytes);

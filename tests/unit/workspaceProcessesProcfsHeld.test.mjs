@@ -5,7 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { createProcfs, defaultProcFs, MAX_HELD_STAT_FILES } from '../../cli/server/workspaceProcesses/procfs.mjs';
-import { createFakeProc, createRig, sha256Of } from './workspaceProcessesKit.test.mjs';
+import { createFakeProc, createRig, deferred, settle, sha256Of } from './workspaceProcessesKit.test.mjs';
 
 // The status line of a process is read through a descriptor that stays open between polls. These tests give the sampler a fake
 // file system that models what Linux does with such a descriptor (observed in a throwaway container, see the performance notes):
@@ -257,4 +257,61 @@ test('held 11: the real file-system adapter reads a held descriptor from offset 
     procfs.clearCache();
     assert.equal(procfs.readStat(40).utime, 9);
     assert.equal(opens, 2, 'a cleared cache holds nothing, so the next read opens again');
+});
+
+for (const restartFirst of [false, true]) {
+    test(`a stopped sampler cannot reopen or clear status descriptors when a pending read rejects ${restartFirst ? 'after restart' : 'before restart'}`, async () => {
+        let rig = null;
+        const held = withDescriptors(() => rig.proc);
+        rig = createRig({ batch: true, deps: { fs: held.fs, graceMs: 0 } });
+        rig.inventory.setPolicy({ revision: 1, off: [] });
+        const agent = rig.addAgent('repo/alpha', { firstPid: 100 });
+        agent.spawn(150, { exe: '/tmp/first', args: ['/tmp/first'] });
+        const first = await rig.open();
+        const pending = deferred();
+        let requested = false;
+        const read = rig.batch.read;
+        rig.batch.read = (pid, max, options) => {
+            if (pid === 150 && options?.digestOnly) { requested = true; return pending.promise; }
+            return read(pid, max, options);
+        };
+        await rig.tick(5000);
+        assert.equal(requested, true);
+        first.subscription.close();
+        await rig.scheduler.advance(0);
+        assert.equal(held.open.size, 0);
+        let second;
+        if (restartFirst) {
+            rig.batch.read = read;
+            second = await rig.open();
+        }
+        const count = held.open.size;
+        const closed = held.stats.closed;
+        pending.reject(new Error('stopped read'));
+        await settle();
+        assert.equal(held.open.size, count);
+        assert.equal(held.stats.closed, closed, 'the old run cannot clear descriptors owned by a new run');
+        second?.subscription.close();
+        rig.inventory.close();
+        assert.equal(held.open.size, 0);
+    });
+}
+
+test('an old interrupted table cannot clear the restarted sampler descriptors', async () => {
+    let rig = null;
+    const held = withDescriptors(() => rig.proc);
+    rig = createRig({ batch: true, deps: { fs: held.fs, graceMs: 0 } });
+    rig.inventory.setPolicy({ revision: 1, off: [] });
+    const agent = rig.addAgent('repo/alpha', { firstPid: 100 });
+    for (let pid = 200; pid < 350; pid += 1) agent.spawn(pid, { exe: '/tmp/worker', args: ['worker'] });
+    const first = rig.subscribe();
+    first.subscription.close();
+    await rig.scheduler.advance(0);
+    assert.equal(held.open.size, 0);
+    const second = rig.subscribe();
+    await settle();
+    assert.equal(held.open.size, rig.proc.pids().length, 'all descriptors belong to the restarted sampler');
+    second.subscription.close();
+    rig.inventory.close();
+    assert.equal(held.open.size, 0);
 });

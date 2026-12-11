@@ -3,9 +3,10 @@ import { createDeepCheck } from './deepCheck.mjs';
 import { createDetailsReader } from './detailsReader.mjs';
 import { createExitedStore } from './exitedStore.mjs';
 import { createFingerprintService } from './fingerprints.mjs';
+import { proofStampCurrent } from './locations.mjs';
 import { analyzeTable, PENDING_MS, resolveOwners } from './ownership.mjs';
 import {
-    newProgram, nameOf, programId, programKey, publicProgram, readDirectDetails, readerLabel, scriptShape, setExeMemory, setExePath,
+    newProgram, nameOf, programId, programKey, publicProgram, readDirectDetails, readerLabel, sameProcess, scriptShape, setExeMemory, setExePath,
 } from './programState.mjs';
 import { createReaderGate } from './readerGate.mjs';
 import { createRecordLog, createTimeIndex } from './records.mjs';
@@ -31,6 +32,8 @@ import { createTableReader } from './tableReader.mjs';
 // Started by the poll and left; the result is applied when it arrives, if still wanted
 //   the five-second check: digest, link, deleted-check, re-open, ..... one per program at a time (`checking`); the door's per-owner
 //   argument report, retry                                              share and guard decide when each request leaves
+//                                                                       synchronous identity reads bracket due work and its commits;
+//                                                                       unchanged programs not due incur no extra reads
 //   details of a program: executable, script, fingerprints ........... the door (readerGate.mjs): 48 in all, 2 per owner, a script
 //                                                                       open only when its owner's share and one of 4 lanes are free
 //   hashing ........................................................... queue 256, 8 at a time, one per owner (fingerprints.mjs)
@@ -409,8 +412,8 @@ export function createSampler(deps) {
 
     // Returns the new program, null when the process is gone, or 'deferred' when the owner's analysis budget for this poll is spent.
     async function discover(entry, owner, t, via) {
-        const direct = await readDirectDetails(via, entry.pid, { budget: budgetFor(owner.key), withholdEngine: owner.kind === 'ploinky', inlineDigest: digestFor(owner.key) });
-        if (!running || !direct) return null;
+        const direct = await readDirectDetails(via, entry.pid, { identity: entry, active: () => running, budget: budgetFor(owner.key), withholdEngine: owner.kind === 'ploinky', inlineDigest: digestFor(owner.key) });
+        if (!running || !direct || !sameProcess(procfs, entry)) return null;
         if (direct.deferred) return 'deferred';
         const prog = newProgram({ entry, owner, direct, now: t });
         prog.rootId = deps.readRootId && !owner.nested ? deps.readRootId(entry.pid) : null;
@@ -425,23 +428,29 @@ export function createSampler(deps) {
         emitDegraded(prog.ownerKey, 'command line was read late');
         const gen = prog.gen;
         const epoch = prog.commandEpoch;
+        const identity = { pid: prog.pid, start: prog.start, startStack: prog.startStack };
         real.then(async (cmdline) => {
-            if (!cmdline || prog.gen !== gen || prog.commandEpoch !== epoch || prog.exited || !isLive(prog)) return;
+            if (!cmdline || !isLive(prog) || prog.exited || prog.gen !== gen || prog.commandEpoch !== epoch || !sameProcess(procfs, identity)) return;
             const again = await readDirectDetails({ ...procfs, readCmdline: async () => cmdline }, prog.pid, {
-                previousUid: prog.uid, previousOwnerId: prog.ownerId, budget: budgetFor(prog.ownerKey), withholdEngine: prog.ownerKind === 'ploinky', inlineDigest: digestFor(prog.ownerKey),
+                identity, active: () => isLive(prog) && !prog.exited, previousUid: prog.uid, previousOwnerId: prog.ownerId, budget: budgetFor(prog.ownerKey), withholdEngine: prog.ownerKind === 'ploinky', inlineDigest: digestFor(prog.ownerKey),
             });
-            if (!again?.analysis || prog.gen !== gen || prog.commandEpoch !== epoch || prog.exited || !isLive(prog)) return;
+            if (!again?.analysis || !isLive(prog) || prog.exited || prog.gen !== gen || prog.commandEpoch !== epoch || !sameProcess(procfs, identity)) return;
             prog.argChanges = 0;
             deepCheck.adopt(prog, again.analysis, again.digest, now(), 1);
         }, () => {});
     }
 
     async function handleReplaced(prog, entry, via) {
-        const direct = await readDirectDetails(via, entry.pid, { budget: budgetFor(prog.ownerKey), withholdEngine: prog.ownerKind === 'ploinky', inlineDigest: digestFor(prog.ownerKey) });
-        if (!running || !direct) return null;
+        const gen = prog.gen;
+        const version = prog.detailsVersion;
+        const epoch = prog.commandEpoch;
+        const direct = await readDirectDetails(via, entry.pid, { identity: entry, active: () => isLive(prog) && !prog.exited, budget: budgetFor(prog.ownerKey), withholdEngine: prog.ownerKind === 'ploinky', inlineDigest: digestFor(prog.ownerKey) });
+        if (!running || !direct || !isLive(prog) || prog.exited || prog.gen !== gen || prog.detailsVersion !== version
+            || prog.commandEpoch !== epoch || !sameProcess(procfs, entry)) return null;
         if (direct.deferred) { emitDegraded(prog.ownerKey); return null; }
         // The files of the replaced generation that still waited for the proof get their final answer under its own id.
         settleProofWait(prog, now(), true);
+        delete prog.pendingHistorical;
         prog.gen += 1;
         prog.fileEpoch = { exe: 0, script: 0 };
         prog.proofWait = null;
@@ -468,6 +477,16 @@ export function createSampler(deps) {
 
     function exitProgram(prog, t) {
         programs.delete(prog.key);
+        const historical = prog.pendingHistorical;
+        if (historical && historical.id.gen === prog.gen && historical.ownerKey === prog.ownerKey && historical.owner === prog.readerLabel
+            && historical.mountRevision === prog.container?.mountRevision
+            && (prog.ownerKind !== 'agent' || proofStampCurrent(reader, historical.proof))
+            && historical.epoch.exe === prog.fileEpoch.exe && historical.epoch.script === prog.fileEpoch.script) {
+            prog.exe = historical.exe;
+            prog.script = historical.script;
+            prog.files = historical.files;
+        }
+        delete prog.pendingHistorical;
         const monitored = ownerMonitored(prog.ownerKey);
         const partial = !prog.announced;
         const id = programId(prog);
@@ -582,7 +601,7 @@ export function createSampler(deps) {
             let pids;
             try { pids = procfs.listPids(); } catch { return false; }
             const table = await tables.buildTable(pids);
-            if (!running) { rawProcfs.clearCache?.(); return false; }
+            if (!running) return false;
             if (tables.takeUnreadable() > 0) emitDegraded('all', 'process status could not be read');
             const policy = policyState();
             analysisBudgets.clear();
@@ -674,6 +693,8 @@ export function createSampler(deps) {
                             }
                         } catch { /* the next poll sees the same change and tries again */ }
                     });
+                } else if (!prog.ready && !prog.detailsPending) {
+                    fresh.add(prog);
                 }
             }
             // The command lines of new and replaced programs: owners side by side, one program of an owner at a time, so that the
@@ -699,7 +720,12 @@ export function createSampler(deps) {
                 }
             }
             exited.expire(t);
-            const tasks = Array.from(fresh, (prog) => readDetails(prog).catch(() => {}));
+            const tasks = Array.from(fresh, (prog) => {
+                const task = readDetails(prog).catch(() => {});
+                prog.detailsPending = task;
+                void task.finally(() => { if (prog.detailsPending === task) prog.detailsPending = null; });
+                return task;
+            });
             // The checks that are due are started in one go, so that their digests travel in one batch, and are left: a check that
             // needs the reader finishes when the reader answers, never holding up the poll.
             for (const prog of programs.values()) {

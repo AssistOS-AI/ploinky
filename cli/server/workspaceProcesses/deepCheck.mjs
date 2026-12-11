@@ -1,6 +1,6 @@
 import { sameScript } from './commandLine.mjs';
 import {
-    DELETED_SUFFIX, nameOf, programId, publicProgram, publishableText, readDirectDetails, readerOwner, scriptShape, setExeMemory, setExePath,
+    DELETED_SUFFIX, nameOf, programId, publicProgram, publishableText, readDirectDetails, readerOwner, sameProcess, scriptShape, setExeMemory, setExePath,
 } from './programState.mjs';
 
 // The five-second check of one program: the executable link (deleted, moved), a digest of the raw command line and, at most
@@ -74,7 +74,8 @@ export function createDeepCheck({ procfs, reader, fingerprints, config, isLive, 
     }
 
     async function reportArguments(prog, t, current) {
-        const again = await readDirectDetails(procfs, prog.pid, { previousUid: prog.uid, budget: budgetFor(prog.ownerKey), withholdEngine: prog.ownerKind === 'ploinky', inlineDigest: digestFor(prog.ownerKey) });
+        const identity = { pid: prog.pid, start: prog.start, startStack: prog.startStack };
+        const again = await readDirectDetails(procfs, prog.pid, { identity, active: () => isLive(prog) && !prog.exited, previousUid: prog.uid, budget: budgetFor(prog.ownerKey), withholdEngine: prog.ownerKind === 'ploinky', inlineDigest: digestFor(prog.ownerKey) });
         if (!again || !current()) return;
         if (again.deferred) { emitDegraded(prog.ownerKey); return; }
         const count = prog.argChanges;
@@ -114,9 +115,10 @@ export function createDeepCheck({ procfs, reader, fingerprints, config, isLive, 
         const gen = prog.gen;
         const version = prog.detailsVersion;
         const commandEpoch = prog.commandEpoch;
+        const identity = { pid: prog.pid, start: prog.start, startStack: prog.startStack };
         const current = () => isLive(prog) && !prog.exited && prog.gen === gen
-            && prog.detailsVersion === version && prog.commandEpoch === commandEpoch;
-        const direct = await readDirectDetails(procfs, prog.pid, { previousUid: prog.uid, previousOwnerId: prog.ownerId, analyze: false });
+            && prog.detailsVersion === version && prog.commandEpoch === commandEpoch && sameProcess(procfs, identity);
+        const direct = await readDirectDetails(procfs, prog.pid, { identity, active: () => isLive(prog) && !prog.exited, previousUid: prog.uid, previousOwnerId: prog.ownerId, analyze: false });
         if (!direct || !current()) return;
         prog.lastDeepAt = t;
         prog.uid = direct.uid;
