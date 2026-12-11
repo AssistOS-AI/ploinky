@@ -54,6 +54,16 @@ export function proofStampCurrent(reader, proof) {
     return Boolean(stamp && proof && stamp.generation === proof.generation && stamp.ownTableHash === proof.ownTableHash);
 }
 
+// True when the container's proof was built from the mount table the reader answered from: complete (or in the legacy
+// private-root mode) and stamped with the opened mount's helper generation and own-table hash. An `unverified` verdict under
+// such a proof is final. Under any other it only says that the proof has not caught up with the table yet (a container was
+// started meanwhile, or a peer's launch record was still being written): the list is read again and the file with it.
+export function proofCurrentFor(mount, container) {
+    const proof = container?.mountProof;
+    return Boolean(proof && (proof.complete === true || proof.privateRootOnly === true) && proof.generation && proof.ownTableHash
+        && mount?.generation === proof.generation && mount?.ownTableHash === proof.ownTableHash);
+}
+
 export function sameMountOrigin(a, b) {
     return validOrigin(a) && validOrigin(b) && a.deviceId === b.deviceId
         && a.rootB64 === b.rootB64 && a.fsTypeB64 === b.fsTypeB64;

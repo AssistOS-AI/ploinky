@@ -72,6 +72,7 @@ export const SAMPLER_DEFAULTS = Object.freeze({
     maxExitedPerOwner: 256,
     scriptWaitPerAgent: 32,
     transientRetries: 3,
+    proofWaitMs: 120_000,
     gateSlowMs: 2000,
     coverageBlockerDelayMs: 10_000,
     transientListRetryMs: 5000,
@@ -246,9 +247,36 @@ export function createSampler(deps) {
         } else if (id.gen === prog.gen && !settled.unavailable && prog.failures) {
             prog.failures[which] = 0;
         }
-        if (id.gen === prog.gen) prog.fingerprints[which] = result;
+        if (id.gen === prog.gen) {
+            prog.fingerprints[which] = result;
+            if (prog.proofWait) delete prog.proofWait[which];
+        }
         if (!prog.announced && !prog.exited) prog.pendingFingerprints.push({ id, which, result, epoch });
         else emitFingerprint(prog, id, which, result);
+    }
+
+    // An agent file found `unverified` before its container's proof caught up with the mount table (see detailsReader.mjs) waits
+    // for the next mount revision, which reads it again, for at most `proofWaitMs` from the first such verdict. Then, or when the
+    // program exits first, the final answer is the one a current proof would have given: `restricted`. Decided on the poll, with no
+    // reader work; a program that already has its answer is left alone.
+    const UNVERIFIED = Object.freeze({ unavailable: 'restricted', reason: 'mount origin could not be verified' });
+    function awaitProof(prog, id, which) {
+        if (id.gen !== prog.gen || prog.fingerprints[which]) return;
+        if (prog.exited) { deliverFingerprint(prog, id, which, UNVERIFIED); return; }
+        prog.proofWait ||= {};
+        if (prog.proofWait[which] === undefined) prog.proofWait[which] = now();
+    }
+    function endProofWait(prog, id, which) {
+        if (id.gen === prog.gen && prog.proofWait) delete prog.proofWait[which];
+    }
+    function settleProofWait(prog, t) {
+        if (!prog.proofWait) return;
+        for (const which of ['exe', 'script']) {
+            const since = prog.proofWait[which];
+            if (since === undefined || (!prog.exited && t - since < config.proofWaitMs)) continue;
+            delete prog.proofWait[which];
+            if (!prog.fingerprints[which]) deliverFingerprint(prog, programId(prog), which, UNVERIFIED);
+        }
     }
 
     function snapshotPendingFor(ownerKey) {
@@ -266,7 +294,7 @@ export function createSampler(deps) {
     // ----- reading the details of one program through the reader -----
 
     const details = createDetailsReader({
-        reader, fingerprints, isLive, ownerMonitored, deliverFingerprint, announce, emit, deps,
+        reader, fingerprints, isLive, ownerMonitored, deliverFingerprint, awaitProof, endProofWait, announce, emit, deps,
         onDegraded: (scope) => emitDegraded(scope),
     });
     const { readDetails, confirmDeleted } = details;
@@ -413,6 +441,7 @@ export function createSampler(deps) {
         if (direct.deferred) { emitDegraded(prog.ownerKey); return null; }
         prog.gen += 1;
         prog.fileEpoch = { exe: 0, script: 0 };
+        prog.proofWait = null;
         prog.startStack = entry.startStack;
         prog.rootId = deps.readRootId && !prog.nested ? deps.readRootId(entry.pid) : null;
         prog.uid = direct.uid;
@@ -443,6 +472,8 @@ export function createSampler(deps) {
         if (!monitored) return;
         emit('exited', partial ? { id, partial: true } : { id }, prog.ownerKey);
         if (partial) prog.pendingFingerprints.splice(0).forEach((item) => emitFingerprint(prog, item.id, item.which, item.result));
+        // A file still waiting for its container's proof gets its final answer now: it will not be read again.
+        settleProofWait(prog, t);
         // A file whose fingerprint failed in a way that was to be tried again gets its final answer now: there will be no retry.
         for (const which of ['exe', 'script']) {
             if (prog.failures[which] > 0 && !prog.fingerprints[which]) {
@@ -668,6 +699,7 @@ export function createSampler(deps) {
             // The checks that are due are started in one go, so that their digests travel in one batch, and are left: a check that
             // needs the reader finishes when the reader answers, never holding up the poll.
             for (const prog of programs.values()) {
+                settleProofWait(prog, t);
                 if (!prog.ready || prog.checking || t - prog.lastDeepAt < config.deepIntervalMs) continue;
                 prog.checking = true;
                 deepCheck(prog, t).catch(() => {}).finally(() => { prog.checking = false; });

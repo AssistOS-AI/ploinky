@@ -1,16 +1,29 @@
 import { scriptMayBeOpened } from './fileRules.mjs';
 import { isTransientFailure, referenceKey, unavailableFromError } from './fingerprints.mjs';
-import { classifyLocation, classifyPathLocation, LOCATION_RULES, proofStampCurrent } from './locations.mjs';
+import { classifyLocation, classifyPathLocation, LOCATION_RULES, proofCurrentFor, proofStampCurrent } from './locations.mjs';
 import { DELETED_SUFFIX, nameOf, programId, publicProgram, readerOwner, scriptShape, setExePath } from './programState.mjs';
 
 // Reads what only the reader can see for one program: the open executable and its location, the script, and the
 // fingerprints. Never awaited by a poll beyond its bounded wait. Everything is re-checked when the reader answers:
 // a result for a program that was dropped, switched off or replaced meanwhile is released and discarded.
 
-export function createDetailsReader({ reader, fingerprints, isLive, ownerMonitored, deliverFingerprint, announce, emit, onDegraded, deps }) {
+export function createDetailsReader({ reader, fingerprints, isLive, ownerMonitored, deliverFingerprint, awaitProof = null, endProofWait = () => {}, announce, emit, onDegraded, deps }) {
     const locate = (mount, prog) => prog.ownerKind === 'agent' && !proofStampCurrent(reader, mount) ? 'unverified' : classifyLocation(mount, prog.container, {
         ownerKind: prog.ownerKind, workspaceRoot: deps.workspaceRoot, rules: { ...LOCATION_RULES, ...(deps.locationRules || {}) },
     });
+
+    // An agent file found `unverified` while its container's proof had not caught up with the mount table the reader answered from
+    // has no answer yet: the file is released, nothing is said, and the sampler reads it again when the list it adopts next gives the
+    // container a new mount revision (or says the final `restricted` once the wait is over, see `awaitProof`). Under a proof that is
+    // current, `unverified` is final at once. Nothing is fingerprinted or handed over either way.
+    const answerUnverified = (prog, id, which, mount) => {
+        if (awaitProof && prog.ownerKind === 'agent' && (!proofStampCurrent(reader, mount) || !proofCurrentFor(mount, prog.container))) {
+            awaitProof(prog, id, which);
+            return;
+        }
+        endProofWait(prog, id, which);
+        deliverFingerprint(prog, id, which, { unavailable: 'restricted', reason: 'mount origin could not be verified' });
+    };
 
     // The location of a script that was never opened, from its path and the container's mounts (see `classifyPathLocation`): `null`
     // when the origin of the mount cannot be verified now. It is a statement about a path only: the file is never read, so it
@@ -103,6 +116,7 @@ export function createDetailsReader({ reader, fingerprints, isLive, ownerMonitor
                 const byPath = locateByPath(prog, path);
                 if (byPath) Object.assign(draft.script, { location: byPath, locationByPath: true });
             }
+            endProofWait(prog, id, 'script');
             deliverFingerprint(prog, id, 'script', withheldReason(scriptObservation, 'script', answerFor(error)));
             return;
         }
@@ -115,10 +129,12 @@ export function createDetailsReader({ reader, fingerprints, isLive, ownerMonitor
         if (['ploinky-run', 'unverified'].includes(draft.script.location)) {
             await releaseQuietly(info.handle);
             if (!eligible()) return;
-            deliverFingerprint(prog, id, 'script', { unavailable: 'restricted', reason: draft.script.location === 'unverified'
-                ? 'mount origin could not be verified' : 'file provided by Ploinky for the agent run' });
+            if (draft.script.location === 'unverified') answerUnverified(prog, id, 'script', info.mount);
+            else deliverFingerprint(prog, id, 'script', { unavailable: 'restricted', reason: 'file provided by Ploinky for the agent run' });
             return;
         }
+        // A read that judged the file under a current proof ends any wait for it, whatever its hash answers later.
+        endProofWait(prog, id, 'script');
         const tracked = fingerprints.track({ info, which: 'script', waiter: waiterFor(prog, id, 'script', observation.epoch.script, scriptObservation, referenceKey({ ...id, startStack: observation.mark, readerLabel: observation.owner }, 'script', info)) });
         draft.files.script = { key: tracked.key, handleKey: tracked.handleKey, size: info.size, mount: info.mount, location: draft.script.location, path };
     }
@@ -144,8 +160,8 @@ export function createDetailsReader({ reader, fingerprints, isLive, ownerMonitor
                 // A run file or secret is never fingerprinted or held.
                 await releaseQuietly(info.handle);
                 if (!eligible()) return;
-                deliverFingerprint(prog, id, 'exe', { unavailable: 'restricted', reason: draft.exe.location === 'unverified'
-                    ? 'mount origin could not be verified' : 'file provided by Ploinky for the agent run' });
+                if (draft.exe.location === 'unverified') answerUnverified(prog, id, 'exe', info.mount);
+                else deliverFingerprint(prog, id, 'exe', { unavailable: 'restricted', reason: 'file provided by Ploinky for the agent run' });
             } else {
                 if (observation.exe.linkText.endsWith(DELETED_SUFFIX)) {
                     const confirmed = await confirmDeleted(info.handle, observation.exe.linkText, eligible);
@@ -166,10 +182,12 @@ export function createDetailsReader({ reader, fingerprints, isLive, ownerMonitor
                     // The answer can come after the agent was switched off or the program replaced: the handle is not ours to keep then.
                     if (!eligible()) { await releaseQuietly(info.handle); return; }
                 }
+                endProofWait(prog, id, 'exe');
                 const tracked = fingerprints.track({ info, which: 'exe', waiter: waiterFor(prog, id, 'exe', observation.epoch.exe, observation, referenceKey({ ...id, startStack: observation.mark, readerLabel: observation.owner }, 'exe', info)) });
                 draft.files.exe = { key: tracked.key, handleKey: tracked.handleKey, size: info.size, mount: info.mount, location: draft.exe.location };
             }
         } else {
+            endProofWait(prog, id, 'exe');
             deliverFingerprint(prog, id, 'exe', withheldReason(observation, 'exe', opened.result));
             if (opened.error?.code === 'exited' || opened.error?.code === 'identity-changed') return;
             draft.exe.location = 'other';

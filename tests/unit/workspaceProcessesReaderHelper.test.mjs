@@ -947,7 +947,7 @@ function describeMounts(mountinfo, rootMountId, targets) {
 import base64, importlib.util, json, os, sys
 spec = importlib.util.spec_from_file_location('helper', sys.argv[1])
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
-request = json.loads(sys.argv[2])
+request = json.loads(sys.stdin.read())
 mounts = base64.b64decode(request['mountinfo'])
 m.require_platform = lambda: None
 m.State.proc_fd = 91; m.State.fdinfo_fd = 92
@@ -969,7 +969,8 @@ print(json.dumps({'described': answers[0], 'own': own}))
 `;
     const input = JSON.stringify({ mountinfo: Buffer.from(mountinfo).toString('base64'), root: rootMountId, targets });
     return new Promise((resolve, reject) => {
-        const child = spawn(PYTHON, ['-I', '-S', '-c', script, HELPER, input], { cwd: '/', env: {}, stdio: ['ignore', 'pipe', 'pipe'] });
+        const child = spawn(PYTHON, ['-I', '-S', '-c', script, HELPER], { cwd: '/', env: {}, stdio: ['pipe', 'pipe', 'pipe'] });
+        child.stdin.end(input);
         let stdout = '', stderr = '';
         child.stdout.on('data', (chunk) => { stdout += chunk; });
         child.stderr.on('data', (chunk) => { stderr += chunk; });
@@ -1017,6 +1018,23 @@ test('process mount description refuses siblings, hidden mounts, broken chains a
         const output = await describeMounts(mountinfo, 1, [target]);
         assert.equal(shown(output.described.entries[0]), expected, name);
     }
+});
+
+// One shared helper serves every agent: a process that stacks many mounts at one point must not make it slow for the others.
+test('process mount description refuses a stack deeper than any launch makes, quickly', async () => {
+    const lines = ['1 0 0:1 / / rw - ext4 x rw', '2 1 0:9 /a /w rw - ext4 x rw'];
+    for (let id = 3; id < 20_003; id += 1) lines.push(`${id} ${id - 1} 0:${id} /l${id} /w rw - ext4 x rw`);
+    const started = process.hrtime.bigint();
+    const output = await describeMounts(`${lines.join('\n')}\n`, 1, ['/w', '/w/x', '/w', '/w']);
+    const seconds = Number(process.hrtime.bigint() - started) / 1e9;
+    assert.deepEqual(output.described.entries, [null, null, null, null]);
+    assert.ok(seconds < 5, `decided in ${seconds.toFixed(2)} s`);
+    // At the cap a single chain is still followed to its top.
+    const capped = ['1 0 0:1 / / rw - ext4 x rw'];
+    for (let id = 2; id < 66; id += 1) capped.push(`${id} ${id - 1} 0:${id} /l${id} /w rw - ext4 x rw`);
+    assert.equal(shown((await describeMounts(`${capped.join('\n')}\n`, 1, ['/w'])).described.entries[0]), '0:65 /l65 ext4');
+    capped.push('66 65 0:66 /l66 /w rw - ext4 x rw');
+    assert.equal((await describeMounts(`${capped.join('\n')}\n`, 1, ['/w'])).described.entries[0], null);
 });
 
 test('private overlay witness rejects aliases, changed roots, nested mounts and changed mount tables', async () => {

@@ -86,6 +86,11 @@ test('root identity of a rootless Podman container is read inside the engine nam
     assert.equal(unshare.command, '/usr/bin/podman');
     assert.deepEqual([unshare.args.slice(0, 4), unshare.args.at(-1)], [['unshare', '/usr/bin/python3', '-I', '-S'], '/proc/1553/root']);
     assert.deepEqual(unshare.options.env, {});
+    assert.equal(unshare.options.timeout, 10000, 'the namespace read is bounded');
+    // EPERM is the same refusal as EACCES.
+    const eperm = engine({ status: 0, stdout: '70 96599702\n' });
+    eperm.files.statSync = () => { throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' }); };
+    assert.deepEqual(captureWorkspaceProcessRoot('podman', 'abc', eperm), { dev: '70', ino: '96599702' });
     // The engine may be named by its path, as the Box checks do.
     assert.deepEqual(captureWorkspaceProcessRoot('/usr/bin/podman', 'abc', engine({ status: 0, stdout: '70 96599702\n' })), { dev: '70', ino: '96599702' });
     // Anything but one exact answer is no identity.

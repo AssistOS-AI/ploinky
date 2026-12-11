@@ -83,6 +83,8 @@ MAX_ANSWER = 65536
 MAX_PATH = 4096
 MAX_POINT = 4096
 MAX_FSTYPE = 255
+# Mounts stacked at one point of a process's path (see select_visible_mount): a launch makes two or three.
+MAX_STACKED_MOUNTS = 64
 # The sampler holds at most 512 files and has at most 48 requests in flight; the helper's own
 # cap sits clearly above that, so the sampler can evict before the helper ever refuses an open.
 MAX_HANDLES = 1024
@@ -518,7 +520,9 @@ def select_visible_mount(table, path):
     parent links: where mounts are stacked at one point (an inherited submount masked by a later
     bind), only the top of a single parent chain is visible. The chain's bottom must hang from the
     mount visible at the nearest ancestor point, or the mount is hidden. A tuple that cannot be
-    read, siblings stacked on one parent, a hidden mount or a broken chain is no answer."""
+    read, siblings stacked on one parent, a hidden mount, a broken chain or a stack deeper than
+    MAX_STACKED_MOUNTS (which no launch makes, and which an agent could otherwise use to make the
+    shared helper slow) is no answer. Linear in the table: each group is indexed once by parent."""
     groups = {}
     for mount_id, entry in table.items():
         point = unescape(entry[1])
@@ -526,24 +530,29 @@ def select_visible_mount(table, path):
             identity = mount_tuple(entry)
             if identity is None or not entry[5].isdigit():
                 return None
-            groups.setdefault(point, []).append((mount_id, int(entry[5]), identity))
+            members = groups.setdefault(point, [])
+            if len(members) >= MAX_STACKED_MOUNTS:
+                return None
+            members.append((mount_id, int(entry[5]), identity))
     if b'/' not in groups or path not in groups:
         return None
     visible = None
     for point in sorted(groups, key=len):
         members = groups[point]
         ids = set(mount_id for mount_id, _, _ in members)
+        above = {}
+        for member in members:
+            above.setdefault(member[1], []).append(member)
         bottoms = [member for member in members if member[1] not in ids]
         if len(bottoms) != 1 or (visible is not None and bottoms[0][1] != visible[0]):
             return None
         top, seen = bottoms[0], 1
-        while True:
-            above = [member for member in members if member[1] == top[0]]
-            if not above:
-                break
-            if len(above) != 1:
+        while top[0] in above:
+            if len(above[top[0]]) != 1:
                 return None
-            top, seen = above[0], seen + 1
+            top, seen = above[top[0]][0], seen + 1
+            if seen > len(members):
+                return None
         if seen != len(members):
             return None
         visible = top

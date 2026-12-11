@@ -37,13 +37,25 @@ test('only the attested code mount reaches the hashing and byte readers', async 
             assert.equal(result.ok, true);
             result.stream.destroy();
         } else {
-            assert.equal(fp.unavailable, 'restricted', name);
+            // A view from another helper generation or mount table than the proof's is not judged until the proof catches up
+            // (workspaceProcessesProofWait.test.mjs): no answer yet. Every other one is final at once.
+            if (name === 'old-generation' || name === 'old-table') assert.equal(fp, undefined, name);
+            else assert.equal(fp.unavailable, 'restricted', name);
             assert.equal(result.code, 'restricted_location', name);
             assert.ok(rig.reader.released.includes(handle), name);
             assert.ok(!rig.reader.calls.includes(`fingerprint:${handle}`), name);
             assert.ok(!rig.reader.calls.includes(`read:${handle}`), name);
         }
     }
+    // A proof that never catches up gives them the final answer at the deadline, with no file read.
+    await rig.run(120_000);
+    for (const pid of [152, 153]) {
+        const fp = rig.of('fingerprint').filter((entry) => entry.id.pid === pid && entry.which === 'script');
+        assert.deepEqual(fp.map((entry) => entry.unavailable), ['restricted'], String(pid));
+    }
+    const scripts = new Set(fixtures.slice(1).map(([name]) => name));
+    const offending = rig.reader.calls.filter((call) => /^(fingerprint|read):/.test(call) && scripts.has(rig.reader.handles.get(call.split(':')[1])?.content.toString()));
+    assert.deepEqual(offending, [], 'no file but the attested one was hashed or read');
 });
 
 test('a change in helper mount evidence denies a pending handover even if the file digest still matches', async (t) => {

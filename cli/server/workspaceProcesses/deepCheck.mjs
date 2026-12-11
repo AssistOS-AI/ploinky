@@ -100,6 +100,7 @@ export function createDeepCheck({ procfs, reader, fingerprints, config, isLive, 
             prog.pendingFingerprints = prog.pendingFingerprints.filter((item) => item.which !== 'script');
             prog.fingerprints.script = null;
             prog.files.script = null;
+            if (prog.proofWait) delete prog.proofWait.script;
             prog.failures.script = 0;
             prog.lastFailure.script = '';
             prog.script = scriptShape(prog.scriptChoice);

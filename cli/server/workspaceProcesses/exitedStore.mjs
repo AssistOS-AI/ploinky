@@ -3,7 +3,7 @@
 
 const KEPT_FIELDS = [
     'key', 'pid', 'start', 'gen', 'ownerKey', 'ownerKind', 'container', 'exe', 'script', 'files', 'fingerprints',
-    'pendingFingerprints', 'fileEpoch', 'announced', 'partial', 'exited', 'exitedAt', 'dropped', 'detailsVersion', 'retryDetails', 'pendingChange', 'failures', 'lastFailure', 'readerLabel',
+    'pendingFingerprints', 'fileEpoch', 'announced', 'partial', 'exited', 'exitedAt', 'dropped', 'detailsVersion', 'retryDetails', 'pendingChange', 'failures', 'lastFailure', 'readerLabel', 'proofWait',
 ];
 
 function slim(prog) {
