@@ -423,7 +423,8 @@ def unescape(field):
     return bytes(out)
 
 
-MOUNT_CACHE_MAX_ENTRIES = 4
+# Room for the helper table and multiple active agent namespaces. The byte limit applies across all entries.
+MOUNT_CACHE_MAX_ENTRIES = 16
 MOUNT_CACHE_MAX_BYTES = 2 * 1024 * 1024
 MOUNT_CACHE_MAX_SOURCE = 128 * 1024
 MOUNT_CACHE = OrderedDict()

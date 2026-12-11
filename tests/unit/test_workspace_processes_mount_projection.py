@@ -74,8 +74,14 @@ class ProjectionTest(unittest.TestCase):
         stacked = b'1 0 0:1 / / rw - ext4 x rw\n2 1 0:2 / /x rw - ext4 x rw\n3 1 0:3 / /x rw - ext4 x rw\n'
         self.assertIsNone(reader.select_mount(reader.parse_mountinfo(stacked), b'/x/file'))
 
+    def test_rotating_small_agent_tables_reuse_their_exact_projection(self):
+        tables = [raw(64, str(i).encode()) for i in range(9)]
+        first = [reader.parse_mountinfo(data) for data in tables]
+        for data, prior in zip(tables, first):
+            self.assertIs(reader.parse_mountinfo(memoryview(data).tobytes()), prior)
+
     def test_cache_bounds_and_oversize_bypass(self):
-        for i in range(12):
+        for i in range(reader.MOUNT_CACHE_MAX_ENTRIES + 4):
             reader.parse_mountinfo(raw(64, str(i).encode()))
             self.assertLessEqual(len(reader.MOUNT_CACHE), reader.MOUNT_CACHE_MAX_ENTRIES)
             self.assertLessEqual(reader.MOUNT_CACHE_BYTES, reader.MOUNT_CACHE_MAX_BYTES)
