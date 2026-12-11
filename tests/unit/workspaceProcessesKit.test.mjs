@@ -125,6 +125,10 @@ export function createFakeProc(root = '/proc') {
                 if (proc.exe === null) throw enoent(path);
                 return proc.exe;
             }
+            // The text of the root link: the same for every process unless a test gives `rootLink` (a chroot).
+            if (name === 'root') return proc.rootLink ?? '/';
+            // The mount namespace link: the same for every process unless a test gives `mntNs` (a program that unshared its mounts).
+            if (name === 'ns/mnt') return proc.mntNs ?? 'mnt:[4026531841]';
             throw enoent(path);
         },
         async readPrefix(path, max) {

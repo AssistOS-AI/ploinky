@@ -151,6 +151,29 @@ export function classifyLocation(mount, container, { workspaceRoot = '', rules =
     return 'unverified';
 }
 
+// The location of a file that was never opened (a script that exited before it was read), from its path alone: the most specific
+// mount of the container that declares the path's place, judged by `classifyLocation` itself on a mount shaped from what the
+// protected proof says of that declared mount, so that precedence and protected origins cannot drift from the opened-file rule.
+// `null` when nothing can be said: a program of Ploinky, a path that is not absolute and plain, no declared mount around it (the
+// path cannot tell the root layer from an undeclared tmpfs), a proof that is not current and complete, or a mount without a
+// proven origin. The result is a statement about the path, not about a file: a symbolic link inside a mount can lead elsewhere,
+// which is why the caller marks it as "by path", and it never makes a file readable.
+export function classifyPathLocation(path, container, { workspaceRoot = '', rules = LOCATION_RULES, ownerKind = 'agent' } = {}) {
+    if (ownerKind !== 'agent' || typeof path !== 'string' || !path.startsWith('/') || path.includes('\0')
+        || path.split('/').some((part) => part === '.' || part === '..') || !Array.isArray(container?.mounts)) return null;
+    const proof = container.mountProof;
+    // A proof in the legacy private-root mode proves only the root layer, never a mount; it is refused here, not left to chance.
+    if (!proof || proof.privateRootOnly === true || !proof.complete) return null;
+    const declared = owningMount(path, container.mounts);
+    if (!declared || !validOrigin(declared.origin) || !validIdentity(declared.bindIdentity)) return null;
+    const fstype = Buffer.from(declared.origin.fsTypeB64, 'base64').toString('utf8');
+    const point = trimSlash(declared.target);
+    const mount = { ...declared.origin, point, pointB64: Buffer.from(point).toString('base64'), fstype, bindIdentity: declared.bindIdentity,
+        generation: proof.generation, ownTableHash: proof.ownTableHash };
+    const location = classifyLocation(mount, container, { workspaceRoot, rules, ownerKind });
+    return ['unverified', 'agent-root', 'temp'].includes(location) ? null : location;
+}
+
 // The source folder of an agent's code: the host path behind its code mount.
 export function codeSourceOf(container, rules = LOCATION_RULES) {
     for (const mount of container?.mounts || []) {

@@ -1,6 +1,6 @@
 import { scriptMayBeOpened } from './fileRules.mjs';
 import { isTransientFailure, referenceKey, unavailableFromError } from './fingerprints.mjs';
-import { classifyLocation, LOCATION_RULES, proofStampCurrent } from './locations.mjs';
+import { classifyLocation, classifyPathLocation, LOCATION_RULES, proofStampCurrent } from './locations.mjs';
 import { DELETED_SUFFIX, nameOf, programId, publicProgram, readerOwner, scriptShape, setExePath } from './programState.mjs';
 
 // Reads what only the reader can see for one program: the open executable and its location, the script, and the
@@ -11,6 +11,17 @@ export function createDetailsReader({ reader, fingerprints, isLive, ownerMonitor
     const locate = (mount, prog) => prog.ownerKind === 'agent' && !proofStampCurrent(reader, mount) ? 'unverified' : classifyLocation(mount, prog.container, {
         ownerKind: prog.ownerKind, workspaceRoot: deps.workspaceRoot, rules: { ...LOCATION_RULES, ...(deps.locationRules || {}) },
     });
+
+    // The location of a script that was never opened, from its path and the container's mounts (see `classifyPathLocation`): `null`
+    // when the origin of the mount cannot be verified now. It is a statement about a path only: the file is never read, so it
+    // never enables a fingerprint or a hand-over, and the path itself is published (or withheld) as before.
+    // Only for a program that shares its container's root directory: the root read when the program was first seen (or replaced)
+    // is the one of the container's first process now. A chroot, or a nested container (`prog.nested`), names paths of another tree.
+    const sharesContainerRoot = (prog) => !prog.nested && Boolean(prog.rootId) && typeof deps.readRootId === 'function'
+        && deps.readRootId(prog.container?.firstPid) === prog.rootId;
+    const locateByPath = (prog, path) => (prog.ownerKind === 'agent' && sharesContainerRoot(prog) && proofStampCurrent(reader, prog.container?.mountProof)
+        ? classifyPathLocation(path, prog.container, { ownerKind: prog.ownerKind, workspaceRoot: deps.workspaceRoot, rules: { ...LOCATION_RULES, ...(deps.locationRules || {}) } })
+        : null);
 
     // The reason of a failure about a file whose path is not published is the error code alone: the reader's message can quote the path.
     const withheldReason = (prog, which, result) => {
@@ -84,9 +95,14 @@ export function createDetailsReader({ reader, fingerprints, isLive, ownerMonitor
                 deliverFingerprint(prog, id, 'script', { unavailable: 'queue-full', reason: 'too many script reads wait for this agent' });
                 return;
             }
-            if (error?.code === 'exited' || error?.code === 'identity-changed') draft.script.status = 'exited-before-read';
             if (error?.code === 'agent-stalled') onDegraded(prog.ownerKey);
             draft.script.location = 'other';
+            if (error?.code === 'exited' || error?.code === 'identity-changed') {
+                draft.script.status = 'exited-before-read';
+                // The file was not read, so the place the mount table gives its path is all there is, and it says so.
+                const byPath = locateByPath(prog, path);
+                if (byPath) Object.assign(draft.script, { location: byPath, locationByPath: true });
+            }
             deliverFingerprint(prog, id, 'script', withheldReason(scriptObservation, 'script', answerFor(error)));
             return;
         }

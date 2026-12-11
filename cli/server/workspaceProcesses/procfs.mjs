@@ -13,6 +13,11 @@ import nodeFs from 'node:fs/promises';
 
 const GONE_CODES = new Set(['ENOENT', 'ESRCH', 'ENOTDIR']);
 
+// Status-line descriptors held open between polls (see `readStat`): never more than this many, and never more than an
+// eighth of the soft limit on open files, so that the Router keeps what it needs for its own sockets whatever the
+// process table holds.
+export const MAX_HELD_STAT_FILES = 2048;
+
 export const defaultProcFs = Object.freeze({
     readFileSync: (filePath) => nodeFsSync.readFileSync(filePath, 'utf8'),
     // Reads a small file into the caller's buffer and returns how many bytes it held: open, read, close, and no allocation.
@@ -22,6 +27,23 @@ export const defaultProcFs = Object.freeze({
             return nodeFsSync.readSync(fd, buffer, 0, buffer.length, null);
         } finally {
             nodeFsSync.closeSync(fd);
+        }
+    },
+    // A status line is read again through a descriptor that stays open: always from offset 0, so each read gives the
+    // whole current line. After the process is reaped the kernel answers such a read with ESRCH, and a new process with
+    // the same pid number is never reached through it (the descriptor pins the old one).
+    openFile: (filePath) => nodeFsSync.openSync(filePath, 'r'),
+    readFileAt: (fd, buffer) => nodeFsSync.readSync(fd, buffer, 0, buffer.length, 0),
+    closeFile(fd) {
+        try { nodeFsSync.closeSync(fd); } catch { /* already closed */ }
+    },
+    // The soft limit on open files of this process, or 0 when it cannot be read.
+    openFilesLimit() {
+        try {
+            const match = /^Max open files\s+(\d+)/m.exec(nodeFsSync.readFileSync('/proc/self/limits', 'utf8'));
+            return match ? Number(match[1]) : 0;
+        } catch {
+            return 0;
         }
     },
     readlinkSync: (filePath) => nodeFsSync.readlinkSync(filePath),
@@ -104,6 +126,51 @@ export function createProcfs({ root = '/proc', fs = defaultProcFs, onRead = () =
     // back, and a string is made only when the bytes differ. One buffer serves every read.
     const statMemo = new Map();
     const scratch = Buffer.allocUnsafe(4096);
+    // The status line of a process is read through a descriptor that is opened once and kept, instead of open, read and
+    // close at every poll. At most `heldLimit` are kept; past it, or when one cannot be opened, the line is read the
+    // old way. A descriptor that fails in any way is closed and the line is read by path again at once, which says
+    // whether the process is gone.
+    const statFiles = new Map();
+    let heldLimit = null;
+    function heldLimitOf() {
+        if (heldLimit === null) {
+            const canHold = [fs.openFile, fs.readFileAt, fs.closeFile].every((method) => typeof method === 'function');
+            heldLimit = canHold ? Math.min(MAX_HELD_STAT_FILES, Math.floor(Number(fs.openFilesLimit?.() || 0) / 8)) : 0;
+        }
+        return heldLimit;
+    }
+    function dropStatFile(pid) {
+        const held = statFiles.get(pid);
+        if (held === undefined) return;
+        statFiles.delete(pid);
+        fs.closeFile(held);
+    }
+    function readStatInto(pid, path) {
+        const held = statFiles.get(pid);
+        if (held !== undefined) {
+            try {
+                const used = fs.readFileAt(held, scratch);
+                if (used > 0) return used;
+            } catch { /* gone, or a failed descriptor: dropped below, and the path says which */ }
+            dropStatFile(pid);
+        }
+        if (statFiles.size >= heldLimitOf()) return fs.readInto(path, scratch);
+        let fd;
+        try {
+            fd = fs.openFile(path);
+        } catch (error) {
+            if (isGone(error)) throw error;
+            return fs.readInto(path, scratch);
+        }
+        try {
+            const used = fs.readFileAt(fd, scratch);
+            statFiles.set(pid, fd);
+            return used;
+        } catch (error) {
+            fs.closeFile(fd);
+            throw error;
+        }
+    }
     // A process that disappeared answers null. Any other failure (a permission error, for example) is thrown to the caller.
     function guardedSync(kind, pid, action) {
         onRead(kind, pid);
@@ -116,18 +183,22 @@ export function createProcfs({ root = '/proc', fs = defaultProcFs, onRead = () =
     }
     return {
         root,
-        clearCache() { statMemo.clear(); },
+        clearCache() {
+            statMemo.clear();
+            for (const pid of statFiles.keys()) dropStatFile(pid);
+        },
         listPids() {
             onRead('list', 0);
             const pids = [];
             for (const name of fs.readdirSync(root)) if (/^[1-9]\d*$/.test(name)) pids.push(Number(name));
             const listed = new Set(pids);
             for (const pid of statMemo.keys()) if (!listed.has(pid)) statMemo.delete(pid);
+            for (const pid of statFiles.keys()) if (!listed.has(pid)) dropStatFile(pid);
             return pids;
         },
         readStat: (pid) => guardedSync('stat', pid, () => {
             const path = at(pid, 'stat');
-            const used = fs.readInto(path, scratch);
+            const used = readStatInto(pid, path);
             // A line that fills the buffer may be cut: it is read again whole, the slow way.
             if (used >= scratch.length) {
                 const stat = parseStatLine(String(fs.readFileSync(path)));

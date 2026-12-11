@@ -1,3 +1,4 @@
+import { createCoverageBlockerState } from './coverageBlockers.mjs';
 import { createDeepCheck } from './deepCheck.mjs';
 import { createDetailsReader } from './detailsReader.mjs';
 import { createExitedStore } from './exitedStore.mjs';
@@ -44,7 +45,13 @@ import { createTableReader } from './tableReader.mjs';
 //   the replay log .................................................... 5 minutes, 200,000 records, 16 MiB per owner
 //   a snapshot part ................................................... 200 programs
 //   open files held ................................................... 512 in all, 128 per owner, 60 s
+//   status-line descriptors of the process table (procfs.mjs) ......... one per process, at most 2048 and an eighth of the soft limit on
+//                                                                       open files; closed when the process leaves the table; past the
+//                                                                       bound, or when one cannot be opened, the line is read by path
 //   a hand-over ....................................................... a stream from the helper, never buffered here
+//   peers that block file coverage .................................... one entry per agent and per fleet cause of the last list adopted;
+//                                                                       said once per start or change and once per full snapshot (a
+//                                                                       gap each), compared only when a list is adopted
 
 const SNAPSHOT_PART_SIZE = 200;
 const DEGRADED_GAP_MS = 10_000;
@@ -66,6 +73,8 @@ export const SAMPLER_DEFAULTS = Object.freeze({
     scriptWaitPerAgent: 32,
     transientRetries: 3,
     gateSlowMs: 2000,
+    coverageBlockerDelayMs: 10_000,
+    transientListRetryMs: 5000,
     readerStartWaitMs: 5000,
     analysisBytesPerPoll: 2 * 1024 * 1024,
 });
@@ -117,6 +126,10 @@ export function createSampler(deps) {
     const snapshotDue = { all: true, agents: new Set() };
     let keptContainers = [];
     let keptSignature = null;
+    // A list built while the helper could not answer (`fileCoverageTransient`) is used, but asked for again from this time on.
+    let transientRetryAt = null;
+    // The peers that block file coverage, from the last list adopted (see coverageBlockers.mjs).
+    const coverageBlockers = createCoverageBlockerState({ delayMs: config.coverageBlockerDelayMs });
     const mismatchSince = new Map();
     let lastPollAt = null;
     let lastUsageAt = null;
@@ -180,6 +193,15 @@ export function createSampler(deps) {
         if (last !== undefined && at - last < DEGRADED_GAP_MS) return;
         degradedAt.set(key, at);
         emitGap(at, at, 'degraded', scope, detail ? { detail } : null);
+    }
+
+    // Says the peers that block file coverage: the ones not yet said, or all of them (right after a full snapshot, so that a
+    // subscriber needs no other record to know the state). One `gap` per peer, never tagged with an owner (see coverageBlockers.mjs).
+    // Nothing is compared or computed here unless a list was adopted or a full snapshot was taken.
+    function announceCoverageBlockers(everything) {
+        if (!everything && coverageBlockers.pending === 0) return;
+        const at = now();
+        for (const { scope, detail } of coverageBlockers.take(everything, at)) emitGap(at, at, 'degraded', scope, { detail });
     }
 
     function isLive(prog) {
@@ -291,7 +313,8 @@ export function createSampler(deps) {
         let analysis = analyzeTable({ table, containers: keptContainers, boxFirstPid: config.boxFirstPid });
         const names = policy.known ? (await bounded(tables.readMonitorNames(table, analysis), config.listDeadlineMs)) ?? [] : [];
         const signature = `${names.join('\n')}\0${stampOf()}\0${policy.known ? [...policy.off].join('\n') : '?'}`;
-        const changed = keptSignature === null || signature !== keptSignature || hasPendingNamespace(analysis, t);
+        const changed = keptSignature === null || signature !== keptSignature || hasPendingNamespace(analysis, t)
+            || (transientRetryAt !== null && t >= transientRetryAt);
         if (!changed) return { containers: keptContainers, analysis };
         let list = null;
         try {
@@ -300,6 +323,8 @@ export function createSampler(deps) {
         if (Array.isArray(list)) {
             keptContainers = list;
             keptSignature = signature;
+            coverageBlockers.adopt(list, now());
+            transientRetryAt = list.fileCoverageTransient === true ? t + config.transientListRetryMs : null;
         } else {
             keptSignature = null;
             emitDegraded('all');
@@ -359,6 +384,7 @@ export function createSampler(deps) {
         if (!running || !direct) return null;
         if (direct.deferred) return 'deferred';
         const prog = newProgram({ entry, owner, direct, now: t });
+        prog.rootId = deps.readRootId && !owner.nested ? deps.readRootId(entry.pid) : null;
         prog.lastDeepAt = t - (entry.pid % 5) * config.intervalMs;
         programs.set(prog.key, prog);
         return prog;
@@ -388,6 +414,7 @@ export function createSampler(deps) {
         prog.gen += 1;
         prog.fileEpoch = { exe: 0, script: 0 };
         prog.startStack = entry.startStack;
+        prog.rootId = deps.readRootId && !prog.nested ? deps.readRootId(entry.pid) : null;
         prog.uid = direct.uid;
         prog.ownerId = direct.ownerId;
         prog.cmd = direct.analysis.cmd;
@@ -467,6 +494,8 @@ export function createSampler(deps) {
         });
         for (const prog of programs.values()) if (prog.announced) flushPending(prog);
         lastSnapshotAt = now();
+        // Newer than the snapshot just taken, so that "newer than the last full snapshot" means "still blocking".
+        if (!agent) announceCoverageBlockers(true);
     }
 
     function poll() {
@@ -659,6 +688,7 @@ export function createSampler(deps) {
                 snapshotDue.all = false;
                 snapshotDue.agents.clear();
             }
+            announceCoverageBlockers(false);
             if (lastUsageAt === null || t - lastUsageAt >= config.usageIntervalMs) { lastUsageAt = t; emitUsage(t); }
             for (const prog of programs.values()) announce(prog);
             timeIndex.note(log.epoch, log.head, t);
@@ -728,6 +758,8 @@ export function createSampler(deps) {
             snapshotDue.agents.clear();
             keptContainers = [];
             keptSignature = null;
+            transientRetryAt = null;
+            coverageBlockers.reset();
             policyCache = { source: null, state: { known: false, off: new Set() } };
             Object.assign(deps.commandLineHooks, { ownerOf: () => null, stalled: () => {}, blocked: () => {}, unavailable: () => {} });
             tables.close();

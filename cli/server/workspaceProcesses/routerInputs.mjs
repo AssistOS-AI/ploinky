@@ -12,7 +12,8 @@ import { GENERATED_ROUTER_DESCRIPTOR_CONTAINER_FILE } from '../../utils/security
 import { MARKETPLACE_LIFECYCLE_RECORDS_FILE, sanitizeLifecycleRecord } from '../authHandlers/marketplaceLifecycleRecords.mjs';
 import { createProcessInventory } from './inventory.mjs';
 import { createReader } from './readerClient.mjs';
-import { legacySourcesBounded, privateRootFor, proveMountOrigins, proveProtectedOrigins } from './mountOrigins.mjs';
+import { legacyBlockReason, privateRootFor, proveMountOrigins, proveProtectedOrigins } from './mountOrigins.mjs';
+import { normalizeBlockers } from './coverageBlockers.mjs';
 import { LOCATION_RULES } from './locations.mjs';
 import { workspaceNetworkIdentity } from '../../sandbox/networkIdentity.js';
 
@@ -151,6 +152,10 @@ export function createContainerLister({
                 const containers = containerListFrom(live, registry);
                 const catalogs = [];
                 const roots = [];
+                // Why no agent file can be fingerprinted when none can (see coverageBlockers.mjs): the peers whose catalog is missing.
+                const blockers = [];
+                // Set when the helper could not answer just now (see `outcome.transient`): the sampler then does not keep this list.
+                let transient = false;
                 let identity = null, insideBox = false;
                 try { identity = workspaceIdentity(); insideBox = boxVerified() === true; } catch (_) { /* no fallback */ }
                 for (const container of containers) {
@@ -166,21 +171,34 @@ export function createContainerLister({
                         descriptorTarget: GENERATED_ROUTER_DESCRIPTOR_CONTAINER_FILE };
                     const root = privateRootFor(entry, record, options);
                     roots.push(root);
-                    catalogs.push(legacy && legacySourcesBounded(entry, record, options) ? { legacy: true, entries: [] } : await proveProtectedOrigins(container, entry, record, reader,
-                        [...LOCATION_RULES.runTargets, ...ROUTER_LOCATION_RULES.runTargets]));
+                    const reason = legacy ? legacyBlockReason(entry, record, options) : null;
+                    const outcome = {};
+                    const catalog = legacy && reason === null ? { legacy: true, entries: [] } : await proveProtectedOrigins(container, entry, record, reader,
+                        [...LOCATION_RULES.runTargets, ...ROUTER_LOCATION_RULES.runTargets], outcome);
+                    catalogs.push(catalog);
+                    if (catalog === null) {
+                        // A table that could not be read just now is nobody's fault: it is a fleet cause, said only if it lasts, and the list is
+                        // asked for again. A peer without a record cannot be told from a stranger.
+                        if (outcome.transient) { transient = true; blockers.push({ scope: 'all', cause: 'mount-table' }); }
+                        // A legacy peer cannot be judged without the Box and the workspace being known: that is the fleet's fault, not its own.
+                        const cause = legacy ? reason : outcome.transient ? null : (record ? 'unverified-mount' : 'unverified-container');
+                        if (cause === 'workspace' || (legacy && cause === 'unverified-container' && (!insideBox || !identity))) blockers.push({ scope: 'all', cause: 'workspace' });
+                        else if (cause) blockers.push({ scope: container.agent, cause });
+                    }
                     if (isMonitored(container.agent)) await proveMountOrigins(container, entry, registry[container.name], reader,
                         readStart, () => isMonitored(container.agent));
                     else container.mountProof = { generation: null, ownTableHash: null, complete: false, root: null, protectedOrigins: [] };
                 }
                 const hasUnlisted = live.some((entry) => entry?.state?.running && Number(entry.state.pid) > 0
                     && !containers.some((container) => container.name === entry.containerName));
-                if (hasUnlisted && catalogs.some((catalog) => catalog?.legacy)) catalogs.push(null);
+                if (hasUnlisted && catalogs.some((catalog) => catalog?.legacy)) { catalogs.push(null); blockers.push({ scope: 'all', cause: 'unlisted' }); }
                 let stamp = null;
                 if (catalogs.some((catalog) => catalog?.legacy) && !hasUnlisted) {
                     try {
                         const answer = await reader.resolveMountSources(['/']);
                         if (answer?.entries?.length === 1 && answer.entries[0]) stamp = answer;
                     } catch (_) { /* no fallback */ }
+                    if (!stamp) { transient = true; blockers.push({ scope: 'all', cause: 'mount-table' }); }
                 }
                 for (const container of containers) {
                     if (!isMonitored(container.agent)) {
@@ -193,7 +211,10 @@ export function createContainerLister({
                         }
                     }
                 }
-                return mergeMountCatalog(containers, catalogs, { roots, stamp, isMonitored });
+                const merged = mergeMountCatalog(containers, catalogs, { roots, stamp, isMonitored });
+                Object.defineProperty(merged, 'fileCoverageBlockers', { value: normalizeBlockers(blockers), enumerable: false });
+                Object.defineProperty(merged, 'fileCoverageTransient', { value: transient, enumerable: false });
+                return merged;
             } finally {
                 inFlight = null;
             }

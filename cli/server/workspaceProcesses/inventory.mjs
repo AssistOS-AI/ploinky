@@ -4,6 +4,7 @@ import { createCommandLineAccess } from './commandLineAccess.mjs';
 import { createCommandLineReader } from './commandLineReader.mjs';
 import { createFileAccess } from './fileAccess.mjs';
 import { createProcfs } from './procfs.mjs';
+import { createRootReader } from './rootIdentity.mjs';
 import { createTimeIndex, newEpoch, parseCursor } from './records.mjs';
 import { createSampler } from './sampler.mjs';
 
@@ -120,6 +121,7 @@ export function createProcessInventory(deps = {}) {
     function startSampler() {
         sampler = createSampler({
             procfs,
+            readRootId: deps.readRootId || (deps.procfs ? null : createRootReader({ root: deps.procRoot || '/proc', fs: deps.fs, onRead: deps.onProcRead })),
             commandLines,
             commandLineHooks,
             commandLineControl: commandLineSource,

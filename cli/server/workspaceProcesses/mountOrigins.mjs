@@ -93,7 +93,9 @@ export async function proveMountOrigins(container, entry, record, reader, readSt
 }
 
 // The protected catalog uses only launch attestations and the helper's own mount table. It never reads a peer process.
-export async function proveProtectedOrigins(container, entry, record, reader, runTargets) {
+// `outcome.transient` is set when the helper could not say (no answer, an answer without a stamp, a changed stamp), so that the
+// caller can tell a peer whose attestation contradicts the mount table from a table that could not be read just now.
+export async function proveProtectedOrigins(container, entry, record, reader, runTargets, outcome = {}) {
     const origins = record?.config?.workspaceProcessOrigins;
     if (!reader || !origins || origins.version !== 1 || !path.isAbsolute(origins.protectedSource || '')
         || !origins.protectedOrigin || !Array.isArray(origins.binds) || !entry?.containerId
@@ -111,10 +113,10 @@ export async function proveProtectedOrigins(container, entry, record, reader, ru
         for (let i = 0; i < sources.length; i += 8) {
             const batch = sources.slice(i, i + 8);
             const answer = await reader.resolveMountSources(batch);
-            if (!answer?.generation || !answer?.ownTableHash || !Array.isArray(answer.entries)
-                || answer.entries.length !== batch.length || answer.entries.some((item) => !item)) return null;
+            if (!answer?.generation || !answer?.ownTableHash || !Array.isArray(answer.entries)) { outcome.transient = true; return null; }
+            if (answer.entries.length !== batch.length || answer.entries.some((item) => !item)) return null;
             if (generation === null) { generation = answer.generation; ownTableHash = answer.ownTableHash; }
-            if (generation !== answer.generation || ownTableHash !== answer.ownTableHash) return null;
+            if (generation !== answer.generation || ownTableHash !== answer.ownTableHash) { outcome.transient = true; return null; }
             batch.forEach((source, index) => translated.set(source, answer.entries[index]));
         }
         if (!tupleEqual(origins.protectedOrigin, translated.get(origins.protectedSource))
@@ -124,7 +126,7 @@ export async function proveProtectedOrigins(container, entry, record, reader, ru
             { ...origins.protectedOrigin, ...(matching ? { bindIdentity: matching.bindIdentity } : {}) },
             ...protectedBinds.map((bind) => ({ ...bind.origin, bindIdentity: bind.bindIdentity })),
         ] };
-    } catch (_) { return null; }
+    } catch (_) { outcome.transient = true; return null; }
 }
 
 // A legacy record can bound its unknown protected mounts to admitted Box sources, but cannot prove their origins.
@@ -154,23 +156,28 @@ function managedAgent(entry, record, { workspaceHash, boxVerified = false } = {}
     return true;
 }
 
-export function legacySourcesBounded(entry, record, options = {}) {
-    if (!managedAgent(entry, record, options)) return false;
+// Why a legacy record's mounts are not bounded, or `null` when they are. The cause is one of a fixed set of codes that names the
+// kind of fault and never a path, source or target: `unverified-container` (not a verified managed container), `launch-history`
+// (the record does not say what the engine was asked for), `writable-bind` (a writable mount that no registered role explains),
+// `unverified-mount` (another mount that no registered role explains) and `workspace` (the workspace or the run targets of the
+// Router are not known, which no peer is to blame for). The first check that fails decides, in the order of the checks.
+export function legacyBlockReason(entry, record, options = {}) {
+    if (!managedAgent(entry, record, options)) return 'unverified-container';
     if (entry.mountsProven !== true || !Array.isArray(record.config?.binds) || !record.config.binds.length || !entry.mounts.length
         || !record.config.binds.some((bind) => bind.target === '/code' && entry.mounts.some((mount) =>
-            mount.target === bind.target && mount.source === bind.source && mount.readOnly === (bind.ro === true)))) return false;
+            mount.target === bind.target && mount.source === bind.source && mount.readOnly === (bind.ro === true)))) return 'launch-history';
     if (!Array.isArray(entry.originalBinds) || entry.originalBinds.length !== entry.mounts.length
         || new Set(entry.originalBinds.map((bind) => bind?.target)).size !== entry.originalBinds.length
         || new Set(entry.mounts.map((mount) => mount?.target)).size !== entry.mounts.length
         || entry.originalBinds.some((bind) => !entry.mounts.some((mount) => mount.source === bind.source
-            && mount.target === bind.target && mount.readOnly === bind.readOnly))) return false;
+            && mount.target === bind.target && mount.readOnly === bind.readOnly))) return 'launch-history';
     const { workspaceRoot, runTargets = [], probeTarget, topologyTarget, descriptorTarget } = options;
     if (!Array.isArray(runTargets) || !runTargets.length || ![probeTarget, topologyTarget, descriptorTarget]
-        .every((target) => typeof target === 'string' && target.startsWith('/'))) return false;
+        .every((target) => typeof target === 'string' && target.startsWith('/'))) return 'workspace';
     const graphRoot = BOX_OVERLAY_ROOT;
-    if (!path.isAbsolute(workspaceRoot || '') || workspaceRoot === '/' || path.normalize(workspaceRoot) !== workspaceRoot) return false;
+    if (!path.isAbsolute(workspaceRoot || '') || workspaceRoot === '/' || path.normalize(workspaceRoot) !== workspaceRoot) return 'workspace';
     const within = (value, root) => value === root || value.startsWith(`${root}/`);
-    if (within(workspaceRoot, graphRoot) || within(graphRoot, workspaceRoot)) return false;
+    if (within(workspaceRoot, graphRoot) || within(graphRoot, workspaceRoot)) return 'workspace';
     const health = `${BOX_HEALTH_PROBE_CONTROL_HOST_ROOT}/${entry.containerName}`;
     const protectedRoots = [path.join(workspaceRoot, '.data', 'agents'), path.join(workspaceRoot, '.data', 'robots'),
         path.join(workspaceRoot, '.ploinky'), path.join(workspaceRoot, '.ploinky-box')];
@@ -188,7 +195,7 @@ export function legacySourcesBounded(entry, record, options = {}) {
         const source = mount?.source;
         if (typeof source !== 'string' || !path.isAbsolute(source) || path.normalize(source) !== source
             || typeof mount.target !== 'string' || !path.isAbsolute(mount.target)
-            || path.normalize(mount.target) !== mount.target) return false;
+            || path.normalize(mount.target) !== mount.target) return 'unverified-mount';
         const run = runTargets.some((target) => within(mount.target, target));
         const fixedHealth = source === health && mount.target === probeTarget && mount.readOnly === false;
         const fixedTopology = source === path.join(workspaceRoot, '.ploinky', 'run', 'edge-topology')
@@ -198,9 +205,13 @@ export function legacySourcesBounded(entry, record, options = {}) {
         const codeRole = codeTargets.includes(mount.target) || (source === mount.target && stagedSources.has(source));
         const knownCode = !run && codeRole && registeredReadOnly(mount);
         const ordinary = !run && protectedRoots.some((root) => within(source, root));
-        if (!fixedHealth && !fixedTopology && !fixedDescriptor && !knownCode && !ordinary) return false;
+        if (!fixedHealth && !fixedTopology && !fixedDescriptor && !knownCode && !ordinary) return mount.readOnly === true ? 'unverified-mount' : 'writable-bind';
     }
-    return true;
+    return null;
+}
+
+export function legacySourcesBounded(entry, record, options = {}) {
+    return legacyBlockReason(entry, record, options) === null;
 }
 
 export function privateRootFor(entry, record, options = {}) {

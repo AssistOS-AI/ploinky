@@ -3,7 +3,7 @@ import test from 'node:test';
 
 import { createRig, deferred, settle } from './workspaceProcessesKit.test.mjs';
 
-const DETAIL_KINDS = new Set(['cmdline', 'exe', 'uid']);
+const DETAIL_KINDS = new Set(['cmdline', 'exe', 'uid', 'root', 'mntns']);
 
 function detailReads(reads) {
     return reads.filter((entry) => DETAIL_KINDS.has(entry.split(':')[0]));
