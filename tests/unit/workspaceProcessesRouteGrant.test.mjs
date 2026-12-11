@@ -236,6 +236,14 @@ test('original Podman argv projects only unambiguous pre-image bind arguments', 
     const expected = [{ source: '/ws/code', target: '/code', readOnly: true },
         { source: '/ws/.data/agents/a', target: '/root', readOnly: false }];
     assert.deepEqual(originalPodmanBinds(argv, 'example/image:1'), expected);
+    const managedArgs = ['create', '--hosts-file=none', ...argv.slice(2)];
+    for (const prefix of [[], ['--cgroup-manager=cgroupfs']]) {
+        assert.deepEqual(originalPodmanBinds(['podman', ...prefix, ...managedArgs], 'example/image:1'), expected);
+    }
+    for (const flags of [['--cgroup-manager=systemd', ...managedArgs], ['create', '--hosts-file=/tmp/hosts'],
+        ['create', '--privileged'], ['--cgroup-manager=cgroupfs', '--cgroup-manager=cgroupfs', 'create']]) {
+        assert.equal(originalPodmanBinds(['podman', ...flags, ...argv.slice(2)], 'example/image:1'), null);
+    }
     const inspect = [{ Name: '/ploinky_test', Id: 'abc', State: { Running: true, Pid: 11 },
         Config: { Image: 'example/image:1', Env: [], CreateCommand: argv }, Mounts: [] }];
     const execFileAsync = async (_runtime, args) => ({ stdout: args[0] === 'ps' ? 'ploinky_test\n' : JSON.stringify(inspect) });

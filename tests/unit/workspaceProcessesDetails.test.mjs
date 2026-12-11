@@ -14,6 +14,48 @@ async function started(options = {}) {
 
 const mine = (rig, type, pid) => rig.of(type).filter((record) => (record.id?.pid ?? record.program?.pid) === pid);
 
+for (const generation of [1, 2]) {
+    test(`an in-flight generation ${generation} detail read is retried when mount proof changes`, async () => {
+        const { rig, agent } = await started({ samplerOptions: { detailsDeadlineMs: 0 } });
+        agent.spawn(150, { comm: 'steady', exe: '/usr/bin/steady', args: ['steady'] });
+        if (generation === 2) {
+            await rig.tick(1000);
+            rig.proc.update(150, { startStack: '281474402784608', exe: '/usr/bin/second', args: ['second'] });
+        }
+        const gate = deferred();
+        const original = rig.reader.openExecutable.bind(rig.reader);
+        let heldHandle;
+        rig.reader.openExecutable = async (request) => {
+            const result = await original(request);
+            if (request.pid === 150 && !heldHandle) {
+                heldHandle = result.handle;
+                await gate.promise;
+            }
+            return result;
+        };
+        rig.reader.setExecutable(150, { content: 'current-executable' });
+        await rig.tick(1000);
+        assert.ok(heldHandle);
+        agent.container.mountRevision = 'new mount proof';
+        rig.stamp = 'new registry';
+        try {
+            await rig.run(3000);
+            const type = generation === 1 ? 'started' : 'changed';
+            const published = () => mine(rig, type, 150).filter((record) => record.program?.gen === generation);
+            assert.equal(published().length, 1);
+            gate.resolve();
+            await settle();
+            assert.equal(published().length, 1);
+            assert.ok(rig.reader.released.includes(heldHandle));
+            assert.equal(mine(rig, 'fingerprint', 150).filter((record) => record.id.gen === generation
+                && record.which === 'exe' && record.sha256 === sha256Of('current-executable')).length, 1);
+            await rig.run(60_000);
+            assert.ok(rig.of('usage').some((record) => record.samples.some(([pid, , gen]) => pid === 150 && gen === generation)));
+            assert.ok(rig.of('snapshot').some((record) => record.programs.some((program) => program.pid === 150 && program.gen === generation)));
+        } finally { gate.resolve(); }
+    });
+}
+
 test('A27: after the first sighting a poll reads only the status line (and the namespace link of a new process); the rest is read every five seconds', async () => {
     const { rig, agent } = await started();
     agent.spawn(150, { comm: 'steady', exe: '/usr/bin/steady', args: ['steady'] });

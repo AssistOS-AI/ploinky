@@ -17,6 +17,16 @@ export function monitorProvenanceFor(started) {
     return result;
 }
 
+// An adopted runtime keeps only its own launch evidence. An unidentified record needs a
+// modern, unverified marker so it cannot enter the legacy path for known pre-upgrade launches.
+export function adoptedMonitorProvenance(containerId, record) {
+    if (!containerId || record?.containerId !== containerId || !record.config || typeof record.config !== 'object'
+        || Array.isArray(record.config)) {
+        return { workspaceProcessOrigins: null, workspaceProcessCredentialMount: null };
+    }
+    return monitorProvenanceFor({ containerId, registryRecord: record });
+}
+
 export function credentialBind(plan, runtime) {
     plan.hostPath = fs.realpathSync(plan.hostPath);
     return `${plan.hostPath}:${plan.containerPath}${runtime === 'podman' ? ':z' : ''}`;

@@ -73,16 +73,18 @@ function parseLiveContainerNames(stdout) {
 // values of unrelated flags (especially environment variables) and the image command are never retained.
 export function originalPodmanBinds(command, image) {
     if (!Array.isArray(command) || command.length < 3 || command.some((item) => typeof item !== 'string')
-        || path.basename(command[0]) !== 'podman' || !['create', 'run'].includes(command[1])
+        || path.basename(command[0]) !== 'podman'
         || typeof image !== 'string' || !image || image.startsWith('-')) return null;
+    const operation = command[1] === '--cgroup-manager=cgroupfs' ? 2 : 1;
+    if (!['create', 'run'].includes(command[operation])) return null;
     const valued = new Set(['--name', '--label', '-w', '--workdir', '-e', '--env', '-p', '--publish',
         '--network', '--network-alias', '--add-host', '--entrypoint', '--cap-add', '--device', '--security-opt',
         '--memory', '--memory-swap', '--cpus', '--cpuset-cpus', '--cpuset-mems', '--pids-limit', '--shm-size',
         '--ipc', '--platform', '--user', '--userns', '--cgroups', '--cgroupns', '--cgroup-parent']);
-    const boolean = new Set(['--init', '-d', '--detach', '--no-hosts']);
+    const standalone = new Set(['--init', '-d', '--detach', '--no-hosts', '--hosts-file=none']);
     const binds = [];
     const targets = new Set();
-    for (let index = 2; index < command.length; index += 1) {
+    for (let index = operation + 1; index < command.length; index += 1) {
         const arg = command[index];
         if (arg === '-v' || arg === '--volume') {
             const value = command[++index];
@@ -97,7 +99,7 @@ export function originalPodmanBinds(command, image) {
                 || (modes.includes('ro') && modes.includes('rw'))) return null;
             targets.add(target);
             binds.push({ source, target, readOnly: modes.includes('ro') });
-        } else if (boolean.has(arg)) {
+        } else if (standalone.has(arg)) {
             continue;
         } else if (valued.has(arg)) {
             if (++index >= command.length || !command[index] || command[index].startsWith('-')) return null;

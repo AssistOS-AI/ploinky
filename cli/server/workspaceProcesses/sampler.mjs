@@ -604,7 +604,7 @@ export function createSampler(deps) {
             foundIndex.clear();
             labelByPid.clear();
             monitoredKeys.clear();
-            const fresh = [];
+            const fresh = new Set();
             const discoveries = new Map();
             const replacements = new Map();
             const queue = (map, owner, job) => { if (!map.has(owner)) map.set(owner, []); map.get(owner).push(job); };
@@ -643,7 +643,7 @@ export function createSampler(deps) {
                         if (created === 'deferred') { emitDegraded(ownerKey); monitoredKeys.delete(key); return; }
                         if (created) {
                             if (carriedGeneration) created.gen = carriedGeneration + 1;
-                            fresh.push(created);
+                            fresh.add(created);
                             if (lateReads.has(entry.pid)) applyLate(created, lateReads.get(entry.pid));
                         }
                     });
@@ -657,6 +657,7 @@ export function createSampler(deps) {
                     prog.files = { exe: null, script: null };
                     prog.fingerprints = { exe: null, script: null };
                     prog.retryDetails = true;
+                    if (!prog.ready) fresh.add(prog);
                 }
                 prog.container = found.container;
                 prog.ownerPublic = publicOwner;
@@ -668,7 +669,7 @@ export function createSampler(deps) {
                     queue(replacements, ownerKey, async () => {
                         try {
                             if (await handleReplaced(prog, entry, procfsPoll)) {
-                                fresh.push(prog);
+                                fresh.add(prog);
                                 if (lateReads.has(entry.pid)) applyLate(prog, lateReads.get(entry.pid));
                             }
                         } catch { /* the next poll sees the same change and tries again */ }
@@ -698,7 +699,7 @@ export function createSampler(deps) {
                 }
             }
             exited.expire(t);
-            const tasks = fresh.map((prog) => readDetails(prog).catch(() => {}));
+            const tasks = Array.from(fresh, (prog) => readDetails(prog).catch(() => {}));
             // The checks that are due are started in one go, so that their digests travel in one batch, and are left: a check that
             // needs the reader finishes when the reader answers, never holding up the poll.
             for (const prog of programs.values()) {

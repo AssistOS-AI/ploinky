@@ -104,7 +104,7 @@ import { DEFAULT_AGENT_ENTRY, launchAgentSidecar, readManifestAgentCommand, read
 import { hasExactAgentHomeLayout, resolveAgentHomeLayout } from './agentHomeLayout.js';
 import { buildAgentShellArgs } from './agentShell.js';
 import { AGENTS_DATA_DIR, PLOINKY_DIR, PLOINKY_WORKSPACE_ROOT, PLOINKY_SKILL_SCOPE_ENV, SHARED_DIR } from '../../utils/config.js';
-import { captureWorkspaceProcessOrigins, captureWorkspaceProcessRoot, credentialBind, monitorProvenanceFor } from './workspaceProcessOrigins.mjs';
+import { adoptedMonitorProvenance, captureWorkspaceProcessOrigins, captureWorkspaceProcessRoot, credentialBind, monitorProvenanceFor } from './workspaceProcessOrigins.mjs';
 import { ensureHostLaunchSkeleton, withHostLaunchExclusion } from '../hostLaunchExclusion.js';
 import {
     planRuntimeResources,
@@ -3011,6 +3011,7 @@ function startAgentContainer(agentName, manifest, agentPath, options = {}) {
                 ...existingRecord,
                 runtime,
                 containerId: launchedContainerId,
+                config: { ...existingRecord.config, ...adoptedMonitorProvenance(launchedContainerId, existingRecord) },
             }),
         };
     }
@@ -3155,10 +3156,12 @@ function startAgentContainer(agentName, manifest, agentPath, options = {}) {
         agentLib: agentLibRuntimeRecord(containerAgentLibGrant),
         ...(dependencyRecord ? { dependencies: dependencyRecord } : {}),
         config: {
-            workspaceProcessOrigins: adoptedExistingRuntime ? null : workspaceProcessOrigins,
-            workspaceProcessCredentialMount: resourcePlan.gitCredentials ? {
-                source: resourcePlan.gitCredentials.hostPath, target: resourcePlan.gitCredentials.containerPath,
-            } : null,
+            ...(adoptedExistingRuntime ? adoptedMonitorProvenance(launchedContainerId, existingRecord) : {
+                workspaceProcessOrigins,
+                workspaceProcessCredentialMount: resourcePlan.gitCredentials ? {
+                    source: resourcePlan.gitCredentials.hostPath, target: resourcePlan.gitCredentials.containerPath,
+                } : null,
+            }),
             binds: [
                 { source: agentLibMountPath, target: '/Agent', ro: true },
                 {

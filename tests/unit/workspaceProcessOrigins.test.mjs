@@ -4,7 +4,23 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { captureWorkspaceProcessOrigins, captureWorkspaceProcessRoot, credentialBind, monitorProvenanceFor, mountOriginFromTable } from '../../cli/sandbox/docker/workspaceProcessOrigins.mjs';
+import { adoptedMonitorProvenance, captureWorkspaceProcessOrigins, captureWorkspaceProcessRoot, credentialBind, monitorProvenanceFor, mountOriginFromTable } from '../../cli/sandbox/docker/workspaceProcessOrigins.mjs';
+
+test('adoption through finalization retains exact launch provenance or a fail-closed marker', () => {
+    const containerId = 'a'.repeat(64);
+    const current = { workspaceProcessOrigins: { version: 1 }, workspaceProcessCredentialMount: null };
+    const unverified = { workspaceProcessOrigins: null, workspaceProcessCredentialMount: null };
+    for (const [original, expected] of [
+        [{ containerId, config: current }, current],
+        [{ containerId, config: { binds: [] } }, {}],
+        [{ containerId, config: unverified }, unverified],
+        [{ containerId: 'b'.repeat(64), config: current }, unverified],
+        [null, unverified],
+    ]) {
+        const config = adoptedMonitorProvenance(containerId, original);
+        assert.deepEqual(monitorProvenanceFor({ containerId, registryRecord: { containerId, config } }), expected);
+    }
+});
 
 test('finalization preserves only provenance from the exact started container', () => {
     const config = { workspaceProcessOrigins: { version: 1 }, workspaceProcessCredentialMount: null };
