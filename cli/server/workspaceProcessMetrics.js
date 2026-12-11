@@ -1,3 +1,10 @@
+function hostMetricsFallbackPids(states, containerMetrics) {
+  return states
+    .filter((entry) => entry.state?.running && entry.state.pid
+      && (['bwrap', 'seatbelt'].includes(entry.runtime) || !containerMetrics.has(entry.containerName)))
+    .map((entry) => Number(entry.state.pid));
+}
+
 function aggregateProcessTreeMetrics(stdout, rootPids) {
   const processes = new Map();
   const children = new Map();
@@ -38,4 +45,4 @@ function aggregateProcessTreeMetrics(stdout, rootPids) {
   return byPid;
 }
 
-export { aggregateProcessTreeMetrics };
+export { aggregateProcessTreeMetrics, hostMetricsFallbackPids };

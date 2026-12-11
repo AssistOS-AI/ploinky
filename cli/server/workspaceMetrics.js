@@ -6,7 +6,8 @@ import { collectAgentRuntimeStatesAsync } from '../sandbox/agentRuntimeState.js'
 import { collectLiveAgentContainersStrictAsync, getAgentsRegistry } from '../sandbox/docker/containerRegistry.js';
 import { getRuntime } from '../sandbox/docker/common.js';
 import { applyRuntimeReadinessProjection } from '../utils/noWaitReadiness.js';
-import { aggregateProcessTreeMetrics } from './workspaceProcessMetrics.js';
+import { aggregateProcessTreeMetrics, hostMetricsFallbackPids } from './workspaceProcessMetrics.js';
+import { linuxProcessSnapshot } from './workspaceLinuxProcessMetrics.js';
 import { AppliedLimitsCache, parseMemoryUsage, limitsUsage } from './workspaceMetricsLimits.mjs';
 import { readAppliedObservation } from '../sandbox/hardwareLimits/runtimeState.mjs';
 import { readBoxHardwareContext } from '../sandbox/hardwareLimits/context.mjs';
@@ -21,6 +22,17 @@ export const POST_APPLY_STATUS_WAIT_MS = 10_000;
 export const RECONCILE_FAILURE_BACKOFF_MS = 250;
 const SAMPLE_INTERVAL_MS = 2_000;
 const execFileAsync = promisify(execFile);
+let linuxAccountingUnits;
+
+function accountingUnits() {
+  if (!linuxAccountingUnits) linuxAccountingUnits = Promise.all(['CLK_TCK', 'PAGESIZE'].map(async (name) => {
+    const { stdout } = await execFileAsync('getconf', [name], { encoding: 'utf8' });
+    const value = Number(stdout.trim());
+    if (!Number.isSafeInteger(value) || value <= 0) throw new Error('invalid process accounting units');
+    return value;
+  })).then(([ticks, pageSize]) => ({ ticks, pageSize })).catch(() => null);
+  return linuxAccountingUnits;
+}
 
 function parsePercent(value) {
   const parsed = Number.parseFloat(String(value || '').replace('%', '').trim());
@@ -35,14 +47,18 @@ function parseBytes(value) {
   return Number(match[1]) * (factors[String(match[2] || 'b').toLowerCase()] || 1);
 }
 
-async function collectHostMetrics(states) {
-  const pids = states
-    .filter((entry) => entry.state?.running && entry.state.pid)
-    .map((entry) => Number(entry.state.pid));
+export async function collectHostMetrics(states, containerMetrics, { platform = process.platform, units = accountingUnits, snapshot = linuxProcessSnapshot, exec = execFileAsync } = {}) {
+  const pids = hostMetricsFallbackPids(states, containerMetrics);
   if (!pids.length) return new Map();
   let stdout = '';
+  if (platform === 'linux') {
+    try {
+      const accounting = await units();
+      if (accounting) return aggregateProcessTreeMetrics(await snapshot(accounting), pids);
+    } catch (_) {}
+  }
   try {
-    ({ stdout = '' } = await execFileAsync('ps', ['-Ao', 'pid=,ppid=,%cpu=,rss='], { encoding: 'utf8' }));
+    ({ stdout = '' } = await exec('ps', ['-Ao', 'pid=,ppid=,%cpu=,rss='], { encoding: 'utf8' }));
   } catch (_) {
     return new Map();
   }
@@ -218,7 +234,7 @@ export class WorkspaceMetricsMonitor extends EventEmitter {
     if (this.sampleInFlight) return;
     this.sampleInFlight = true;
     try {
-      this.hostMetrics = await collectHostMetrics(this.states);
+      this.hostMetrics = await collectHostMetrics(this.states, this.containerMetrics);
       this.publish();
     } finally {
       this.sampleInFlight = false;
