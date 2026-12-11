@@ -513,6 +513,43 @@ def select_mount(table, path, exact=False):
     return point, result
 
 
+def select_visible_mount(table, path):
+    """The mount a process sees at exactly `path`, from its own mount table, following the kernel's
+    parent links: where mounts are stacked at one point (an inherited submount masked by a later
+    bind), only the top of a single parent chain is visible. The chain's bottom must hang from the
+    mount visible at the nearest ancestor point, or the mount is hidden. A tuple that cannot be
+    read, siblings stacked on one parent, a hidden mount or a broken chain is no answer."""
+    groups = {}
+    for mount_id, entry in table.items():
+        point = unescape(entry[1])
+        if path == point or point == b'/' or path.startswith(point + b'/'):
+            identity = mount_tuple(entry)
+            if identity is None or not entry[5].isdigit():
+                return None
+            groups.setdefault(point, []).append((mount_id, int(entry[5]), identity))
+    if b'/' not in groups or path not in groups:
+        return None
+    visible = None
+    for point in sorted(groups, key=len):
+        members = groups[point]
+        ids = set(mount_id for mount_id, _, _ in members)
+        bottoms = [member for member in members if member[1] not in ids]
+        if len(bottoms) != 1 or (visible is not None and bottoms[0][1] != visible[0]):
+            return None
+        top, seen = bottoms[0], 1
+        while True:
+            above = [member for member in members if member[1] == top[0]]
+            if not above:
+                break
+            if len(above) != 1:
+                return None
+            top, seen = above[0], seen + 1
+        if seen != len(members):
+            return None
+        visible = top
+    return path, visible[2]
+
+
 def request_paths(request, key, limit):
     values = request.get(key)
     if not isinstance(values, list) or len(values) > limit:
@@ -1473,7 +1510,7 @@ def dispatch(request, rid):
             root = mount_tuple(table.get(mount_id_of(State.fdinfo_fd, root_fd)))
             entries = []
             for target in targets:
-                selected = select_mount(table, target, exact=True)
+                selected = select_visible_mount(table, target)
                 entries.append(selected[1] if selected else None)
             own_text = read_small(State.proc_fd, 'self/mountinfo', MAX_PROC_FILE)
             if identity_of(read_small(pid_fd, 'stat')) != before:

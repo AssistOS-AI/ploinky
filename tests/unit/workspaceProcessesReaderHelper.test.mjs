@@ -938,6 +938,87 @@ print(json.dumps({'first': answers[0], 'changed': changed, 'reads': reads}))
     assert.ok(output.reads.every((name) => ['stat', 'mountinfo', 'self/mountinfo'].includes(name)));
 });
 
+// The mount table of an agent's first process in a real Box on a macOS Podman machine (2026-12-11, only the user name changed).
+// Its workspace bind carries the Box's own masked `.ploinky-box` submount (664), which the agent's guard bind (667) covers.
+const PODMAN_MACHINE_AGENT_MOUNTINFO = fileURLToPath(new URL('../fixtures/workspace-processes/podman-machine-agent-mountinfo.txt', import.meta.url));
+
+function describeMounts(mountinfo, rootMountId, targets) {
+    const script = String.raw`
+import base64, importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location('helper', sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+request = json.loads(sys.argv[2])
+mounts = base64.b64decode(request['mountinfo'])
+m.require_platform = lambda: None
+m.State.proc_fd = 91; m.State.fdinfo_fd = 92
+m.open_process = lambda pid: os.open('/dev/null', os.O_RDONLY)
+m.open_root = lambda fd: os.open('/dev/null', os.O_RDONLY)
+m.mount_id_of = lambda fdinfo, fd: request['root']
+def read(fd, name, limit=65536):
+    if name == 'stat': return b'stable'
+    if name in ('mountinfo', 'self/mountinfo'): return mounts
+    raise AssertionError('unexpected path')
+m.read_small = read
+m.identity_of = lambda data: ('11', '1')
+answers = []
+m.answer = lambda rid, **fields: answers.append(fields)
+m.dispatch({'id': 1, 'op': 'describeProcessMounts', 'pid': 5, 'start': '11',
+            'targets': [base64.b64encode(t.encode()).decode() for t in request['targets']]}, 1)
+own = m.resolve_mount_sources([t.encode() for t in request['targets']], mounts)
+print(json.dumps({'described': answers[0], 'own': own}))
+`;
+    const input = JSON.stringify({ mountinfo: Buffer.from(mountinfo).toString('base64'), root: rootMountId, targets });
+    return new Promise((resolve, reject) => {
+        const child = spawn(PYTHON, ['-I', '-S', '-c', script, HELPER, input], { cwd: '/', env: {}, stdio: ['ignore', 'pipe', 'pipe'] });
+        let stdout = '', stderr = '';
+        child.stdout.on('data', (chunk) => { stdout += chunk; });
+        child.stderr.on('data', (chunk) => { stderr += chunk; });
+        child.on('close', (code) => code === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(stderr)));
+    });
+}
+
+const shown = (entry) => entry && `${entry.deviceId} ${Buffer.from(entry.rootB64, 'base64')} ${Buffer.from(entry.fsTypeB64, 'base64')}`;
+
+test('process mount description sees the top of a mount stacked over an inherited submount, as in a real Box', async () => {
+    const workspace = '/Users/operator/work/testExplorerFresh';
+    const output = await describeMounts(fs.readFileSync(PODMAN_MACHINE_AGENT_MOUNTINFO), 673, [
+        `${workspace}/.ploinky-box`, '/code/node_modules', `${workspace}/.ploinky/repos/AchillesIDE/dpuAgent`, '/sys/fs/cgroup',
+    ]);
+    assert.equal(shown(output.described.root), '0:70 / fuse.fuse-overlayfs');
+    assert.deepEqual(output.described.entries.map(shown), [
+        '0:65 /ploinky-runtime-guards/d8f88a10b6e8f2c982baba7d/host tmpfs',
+        '0:40 /operator/work/testExplorerFresh/.ploinky/deps/store/objects/740a32e0-0015-42ef-8922-da9a6009cd7b/payload/node_modules virtiofs',
+        '0:40 /operator/work/testExplorerFresh/.ploinky/repos/AchillesIDE/dpuAgent virtiofs',
+        '0:31 / cgroup2',
+    ]);
+    assert.equal(Buffer.from(output.described.entries[0].pointB64, 'base64').toString(), `${workspace}/.ploinky-box`);
+    // The translation of the helper's own table, which feeds the protected catalog, still refuses any stack.
+    assert.deepEqual(output.own.map(shown), [null, shown(output.described.entries[1]), shown(output.described.entries[2]), null]);
+});
+
+test('process mount description refuses siblings, hidden mounts, broken chains and unreadable tuples', async () => {
+    const root = '1 0 0:1 / / rw - ext4 x rw\n';
+    const cases = {
+        // Two mounts on the same parent at one point: which one is visible cannot be told.
+        siblings: [root + '2 1 0:9 /a /w rw - ext4 x rw\n3 1 0:10 /b /w rw - ext4 x rw\n', '/w', null],
+        // A mount under a lower layer of a stack is hidden by the top layer.
+        'under a covered layer': [root + '2 1 0:9 /a /w rw - ext4 x rw\n3 2 0:10 / /w/x rw - tmpfs x rw\n4 2 0:11 /b /w rw - ext4 x rw\n', '/w/x', null],
+        'top of that stack': [root + '2 1 0:9 /a /w rw - ext4 x rw\n3 2 0:10 / /w/x rw - tmpfs x rw\n4 2 0:11 /b /w rw - ext4 x rw\n', '/w', '0:11 /b ext4'],
+        // A deeper mount whose ancestor point was mounted over later is hidden, though nothing is stacked.
+        'covered by a later ancestor': [root + '2 1 0:9 / /a/b/c rw - ext4 x rw\n3 1 0:10 / /a/b rw - tmpfs x rw\n', '/a/b/c', null],
+        // Two layers on the same lower layer do not form one chain.
+        'forked chain': [root + '2 1 0:9 /p /w rw - ext4 x rw\n3 2 0:10 /q /w rw - ext4 x rw\n4 2 0:11 /r /w rw - ext4 x rw\n', '/w', null],
+        'parent missing': [root + '2 1 0:9 / /w rw - ext4 x rw\n5 9 0:10 /z /w/x rw - ext4 x rw\n', '/w/x', null],
+        'unreadable ancestor tuple': [root + '2 1 0:9 relative /w rw - ext4 x rw\n3 2 0:10 / /w/x rw - tmpfs x rw\n', '/w/x', null],
+        'no mount at the target': [root + '2 1 0:9 / /w rw - ext4 x rw\n', '/w/x', null],
+        'one chain': [root + '2 1 0:9 /a /w rw - ext4 x rw\n3 2 0:10 /b /w rw - ext4 x rw\n4 3 0:11 /c /w rw - ext4 x rw\n', '/w', '0:11 /c ext4'],
+    };
+    for (const [name, [mountinfo, target, expected]] of Object.entries(cases)) {
+        const output = await describeMounts(mountinfo, 1, [target]);
+        assert.equal(shown(output.described.entries[0]), expected, name);
+    }
+});
+
 test('private overlay witness rejects aliases, changed roots, nested mounts and changed mount tables', async () => {
     const script = String.raw`
 import base64, importlib.util, json, os, sys

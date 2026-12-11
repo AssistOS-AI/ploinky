@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 
 import { parseStatLine } from '../../server/workspaceProcesses/procfs.mjs';
+import { READER_HELPER_COMMAND } from '../../server/workspaceProcesses/readerClient.mjs';
 import { projectedCanonicalPath } from '../../utils/runtime/agentDataPathPolicy.js';
 import { resolveGitCredentialsDir } from '../../utils/git/gitCredentials.js';
 
@@ -38,6 +39,27 @@ export function captureWorkspaceProcessOrigins(workspaceRoot, mounts, { readMoun
     } catch (_) { return null; }
 }
 
+// The root directory of a container's process as the reader will see it: `{ dev, ino }` of `/proc/<pid>/root`. A rootless
+// Podman container lives in the engine's user namespace, where only a process inside that namespace may follow the root link
+// (outside it the kernel answers EACCES). There the identity is taken through the same `podman unshare` entry and interpreter
+// the reader helper uses, so both sides read the same object in the same namespace. Any other answer is no identity.
+const ROOT_STAT_SCRIPT = "import os, sys\ns = os.stat(sys.argv[1])\nsys.stdout.write('%d %d\\n' % (s.st_dev, s.st_ino))\n";
+
+function rootIdentityOf(runtime, pid, { spawn, files }) {
+    const link = `/proc/${pid}/root`;
+    try {
+        const stat = files.statSync(link, { bigint: true });
+        return { dev: String(stat.dev), ino: String(stat.ino) };
+    } catch (error) {
+        if (!/(?:^|\/)podman$/.test(String(runtime)) || !['EACCES', 'EPERM'].includes(error?.code)) throw error;
+    }
+    const [podman, unshare, python] = READER_HELPER_COMMAND;
+    const result = spawn(podman, [unshare, python, '-I', '-S', '-c', ROOT_STAT_SCRIPT, link],
+        { encoding: 'utf8', timeout: 10000, env: {}, cwd: '/' });
+    const match = result?.status === 0 ? /^(\d{1,20}) (\d{1,20})\n$/.exec(String(result.stdout ?? '')) : null;
+    return match ? { dev: match[1], ino: match[2] } : null;
+}
+
 export function captureWorkspaceProcessRoot(runtime, containerId, { spawn = spawnSync, files = fs } = {}) {
     try {
         const inspect = () => {
@@ -52,9 +74,9 @@ export function captureWorkspaceProcessRoot(runtime, containerId, { spawn = spaw
         if (!pid) return null;
         const readStart = () => parseStatLine(files.readFileSync(`/proc/${pid}/stat`, 'utf8'))?.start;
         const before = readStart();
-        const stat = files.statSync(`/proc/${pid}/root`, { bigint: true });
-        if (!Number.isSafeInteger(before) || readStart() !== before || inspect() !== pid || readStart() !== before) return null;
-        return { dev: String(stat.dev), ino: String(stat.ino) };
+        const identity = rootIdentityOf(runtime, pid, { spawn, files });
+        if (!identity || !Number.isSafeInteger(before) || readStart() !== before || inspect() !== pid || readStart() !== before) return null;
+        return identity;
     } catch (_) { return null; }
 }
 
