@@ -76,6 +76,7 @@ import struct
 import sys
 import time
 from collections import OrderedDict, deque
+from types import MappingProxyType
 
 PROTOCOL = 2
 MAX_LINE = 65536
@@ -408,6 +409,8 @@ def process_ids(pid_fd):
 
 
 def unescape(field):
+    if b'\\' not in field:
+        return field
     out, index = bytearray(), 0
     while index < len(field):
         part = field[index:index + 4]
@@ -420,8 +423,20 @@ def unescape(field):
     return bytes(out)
 
 
-def parse_mountinfo(text):
-    """mount id -> (device, point, options, tail, root, parent id)."""
+MOUNT_CACHE_MAX_ENTRIES = 4
+MOUNT_CACHE_MAX_BYTES = 2 * 1024 * 1024
+MOUNT_CACHE_MAX_SOURCE = 128 * 1024
+MOUNT_CACHE = OrderedDict()
+MOUNT_CACHE_BYTES = 0
+
+
+def mount_projection(text):
+    """Parse fresh bytes into an immutable, size-bounded reusable projection."""
+    global MOUNT_CACHE_BYTES
+    cached = MOUNT_CACHE.get(text)
+    if cached is not None:
+        MOUNT_CACHE.move_to_end(text)
+        return cached[0], cached[1]
     table = {}
     for line in text.split(b'\n'):
         if not line:
@@ -431,12 +446,36 @@ def parse_mountinfo(text):
         tail = right.split(b' ')
         if not separator or len(parts) < 6 or not parts[0].isdigit() or len(tail) < 3 or int(parts[0]) in table:
             raise Refusal('reader-unavailable', 'invalid-mountinfo')
-        table[int(parts[0])] = (parts[2], parts[4], parts[5], tail, parts[3], parts[1])
-    return table
+        table[int(parts[0])] = (parts[2], parts[4], parts[5], tuple(tail), parts[3], parts[1])
+    devices = frozenset(entry[0] for entry in table.values())
+    projection = MappingProxyType(table)
+    if len(text) <= MOUNT_CACHE_MAX_SOURCE:
+        # Count shared objects more than once, and reserve space for cache bookkeeping.
+        size = 4096 + sys.getsizeof(text) + sys.getsizeof(projection) + sys.getsizeof(table) + sys.getsizeof(devices)
+        for key, entry in table.items():
+            size += sys.getsizeof(key) + sys.getsizeof(entry)
+            for field in entry:
+                size += sys.getsizeof(field)
+                if isinstance(field, tuple):
+                    size += sum(sys.getsizeof(value) for value in field)
+        size += sum(sys.getsizeof(device) for device in devices)
+        if size <= MOUNT_CACHE_MAX_BYTES:
+            while MOUNT_CACHE and (len(MOUNT_CACHE) >= MOUNT_CACHE_MAX_ENTRIES
+                                   or MOUNT_CACHE_BYTES + size > MOUNT_CACHE_MAX_BYTES):
+                _, removed = MOUNT_CACHE.popitem(last=False)
+                MOUNT_CACHE_BYTES -= removed[2]
+            MOUNT_CACHE[text] = (projection, devices, size)
+            MOUNT_CACHE_BYTES += size
+    return projection, devices
+
+
+def parse_mountinfo(text):
+    """mount id -> (device, point, options, tail, root, parent id)."""
+    return mount_projection(text)[0]
 
 
 def devices_of(text):
-    return set(entry[0] for entry in parse_mountinfo(text).values())
+    return mount_projection(text)[1]
 
 
 def mount_id_of(fdinfo_dir, fd):

@@ -78,13 +78,57 @@ function sameIdentity(a, b) {
     return validIdentity(a) && b && a.dev === b.dev && a.ino === b.ino;
 }
 
+const preparedCatalogs = new WeakMap();
+
+// Only catalogs copied here may use the compiled index. Other arrays remain live inputs and are checked every time.
+export function prepareProtectedOrigins(origins) {
+    const copy = origins.map((entry) => {
+        if (!entry || typeof entry !== 'object') return entry;
+        const clone = { ...entry };
+        if (entry.bindIdentity && typeof entry.bindIdentity === 'object') clone.bindIdentity = Object.freeze({ ...entry.bindIdentity });
+        return Object.freeze(clone);
+    });
+    const byDevice = new Map(), identities = new Map();
+    let validAll = true;
+    copy.forEach((entry) => {
+        if (!validOrigin(entry)) { validAll = false; return; }
+        const roots = byDevice.get(entry.deviceId) || [];
+        roots.push(Buffer.from(entry.rootB64, 'base64'));
+        byDevice.set(entry.deviceId, roots);
+        if (validIdentity(entry.bindIdentity)) {
+            const inos = identities.get(entry.bindIdentity.dev) || new Set();
+            inos.add(entry.bindIdentity.ino);
+            identities.set(entry.bindIdentity.dev, inos);
+        }
+    });
+    Object.freeze(copy);
+    preparedCatalogs.set(copy, { validAll, byDevice, identities });
+    return copy;
+}
+
+function rootsOverlap(left, right) {
+    const contains = (parent, child) => parent.equals(child) || (parent.length === 1 && parent[0] === 47)
+        || (child.length > parent.length && child.subarray(0, parent.length).equals(parent) && child[parent.length] === 47);
+    return contains(left, right) || contains(right, left);
+}
+
+function protectedOverlap(mount, origins) {
+    const prepared = preparedCatalogs.get(origins);
+    if (!prepared) return origins.some((entry) => validOrigin(entry)
+        && (originOverlaps(mount, entry) || sameIdentity(mount.bindIdentity, entry.bindIdentity)));
+    const identity = mount.bindIdentity;
+    if (validIdentity(identity) && prepared.identities.get(identity.dev)?.has(identity.ino)) return true;
+    const roots = prepared.byDevice.get(mount.deviceId);
+    if (!roots) return false;
+    const root = Buffer.from(mount.rootB64, 'base64');
+    return roots.some((other) => rootsOverlap(root, other));
+}
+
 function originOverlaps(a, b) {
     if (!validOrigin(a) || !validOrigin(b) || a.deviceId !== b.deviceId) return false;
     const left = Buffer.from(a.rootB64, 'base64');
     const right = Buffer.from(b.rootB64, 'base64');
-    const contains = (parent, child) => parent.equals(child) || (parent.length === 1 && parent[0] === 47)
-        || (child.length > parent.length && child.subarray(0, parent.length).equals(parent) && child[parent.length] === 47);
-    return contains(left, right) || contains(right, left);
+    return rootsOverlap(left, right);
 }
 
 function sameObject(mount, bind) {
@@ -99,8 +143,7 @@ export function runFileLocation(mount, container, rules = LOCATION_RULES) {
     if (targetIn(mount.point, [...LOCATION_RULES.runTargets, ...(rules.runTargets || [])])) return 'ploinky-run';
     const origins = container?.mountProof?.protectedOrigins;
     if (!Array.isArray(origins) || !validOrigin(mount)) return null;
-    return origins.some((entry) => validOrigin(entry) && (originOverlaps(mount, entry) || sameIdentity(mount.bindIdentity, entry.bindIdentity)))
-        ? 'ploinky-run' : null;
+    return protectedOverlap(mount, origins) ? 'ploinky-run' : null;
 }
 
 // Files opened by the Box's own process are subject to the separate trusted-script check.
@@ -124,9 +167,9 @@ export function classifyLocation(mount, container, { workspaceRoot = '', rules =
         || mount.generation !== proof.generation || mount.ownTableHash !== proof.ownTableHash || !validOrigin(mount)
         || !validBase64(mount.pointB64) || mount.pointB64 !== Buffer.from(point).toString('base64')
         || mount.fsTypeB64 !== Buffer.from(String(mount.fstype || '')).toString('base64')
-        || !Array.isArray(proof.protectedOrigins) || proof.protectedOrigins.some((entry) => !validOrigin(entry))) return 'unverified';
-    if (proof.protectedOrigins.some((entry) => originOverlaps(mount, entry)
-        || sameIdentity(mount.bindIdentity, entry.bindIdentity))) return 'ploinky-run';
+        || !Array.isArray(proof.protectedOrigins) || (preparedCatalogs.has(proof.protectedOrigins)
+            ? !preparedCatalogs.get(proof.protectedOrigins).validAll : proof.protectedOrigins.some((entry) => !validOrigin(entry)))) return 'unverified';
+    if (protectedOverlap(mount, proof.protectedOrigins)) return 'ploinky-run';
     if (proof.privateRootOnly === true) {
         // Old registry records cannot distinguish a historical credential bind from shared data.
         // The helper can still witness this exact container's separate, engine-owned image layer.

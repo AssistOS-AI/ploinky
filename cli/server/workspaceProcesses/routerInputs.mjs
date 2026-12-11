@@ -14,7 +14,7 @@ import { createProcessInventory } from './inventory.mjs';
 import { createReader } from './readerClient.mjs';
 import { legacyBlockReason, privateRootFor, proveMountOrigins, proveProtectedOrigins } from './mountOrigins.mjs';
 import { normalizeBlockers } from './coverageBlockers.mjs';
-import { LOCATION_RULES } from './locations.mjs';
+import { LOCATION_RULES, prepareProtectedOrigins } from './locations.mjs';
 import { workspaceNetworkIdentity } from '../../sandbox/networkIdentity.js';
 
 // The real inputs of the process inventory inside the Router: the container list and its stamp, the grant holders, the
@@ -111,7 +111,7 @@ export function mergeMountCatalog(containers, catalogs, { roots = [], stamp = nu
         && roots.length === containers.length
         && stamp?.generation && stamp?.ownTableHash && catalogs.every((catalog) => catalog.legacy
             || (catalog.generation === stamp.generation && catalog.ownTableHash === stamp.ownTableHash));
-    const protectedOrigins = catalogs.flatMap((catalog) => catalog?.entries || []);
+    const protectedOrigins = prepareProtectedOrigins(catalogs.flatMap((catalog) => catalog?.entries || []));
     for (const [index, container] of containers.entries()) {
         const ownerProof = container.mountProof.complete;
         delete container.privateRoot;
