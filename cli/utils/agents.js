@@ -1783,21 +1783,51 @@ function marketplaceSourceRecords(map, repoName, agentName) {
         && record.repoName === repoName && record.agentName === agentName);
 }
 
+const marketplaceIdentity = ([containerName, { repoName, agentName, alias, instanceId, enableGeneration, containerId, launchId }]) => (
+    { containerName, repoName, agentName, alias: alias || '', instanceId, enableGeneration, containerId, launchId }
+);
+
 // Marketplace identifies a source and optionally a registry key. Snapshot just
 // the registered identity so an intervening replacement cannot inherit admission.
-export function admitMarketplaceDisable(map, { agentRef, instance }) {
+// A request may also name the instance a finding was about (`expectedInstanceId`,
+// `expectedEnableGeneration`, the values the workspace-process stream publishes as
+// `owner.instance` and `owner.enableGeneration`). Each given value must equal the
+// registered one exactly: a record without it never matches. The values never
+// select a target. When they are given and the named key is no longer registered
+// for this agent (a recreate re-keys the runtime as NAME__candidate_<12 hex>) but
+// another instance of the agent is, the finding is about an earlier instance:
+// `stale_target`. A target with no instance at all has nothing the values could
+// describe. The stale answer carries the identity of the running instance only so
+// the caller can log its alias; it never echoes the given values. The admission
+// keeps the values, so every later resolve under the mutation lock repeats this.
+export function admitMarketplaceDisable(map, { agentRef, instance, expectedInstanceId, expectedEnableGeneration }) {
     const source = parseQualifiedAgentReference(agentRef);
     if (!source.qualified || source.malformed) return { status: 'not-found' };
     const records = marketplaceSourceRecords(map, source.repoName, source.agentName);
     if (instance === undefined && records.length > 1) return { status: 'agent_instance_required' };
     const selected = instance === undefined ? records[0] : records.find(([key]) => key === instance);
-    if (!selected && instance !== undefined) return { status: 'agent_instance_not_found' };
+    const expected = {
+        ...(expectedInstanceId === undefined ? {} : { expectedInstanceId }),
+        ...(expectedEnableGeneration === undefined ? {} : { expectedEnableGeneration }),
+    };
+    const given = Object.keys(expected).length > 0;
+    if (!selected && instance !== undefined) {
+        if (given && records.length) {
+            return { status: 'stale_target', identity: records.length === 1 ? marketplaceIdentity(records[0]) : null };
+        }
+        return { status: 'agent_instance_not_found' };
+    }
     let identity = null;
     if (selected) {
-        const [containerName, { repoName, agentName, alias, instanceId, enableGeneration, containerId, launchId }] = selected;
-        identity = { containerName, repoName, agentName, alias: alias || '', instanceId, enableGeneration, containerId, launchId };
+        identity = marketplaceIdentity(selected);
+        if ((expectedInstanceId !== undefined && expectedInstanceId !== identity.instanceId)
+            || (expectedEnableGeneration !== undefined && expectedEnableGeneration !== identity.enableGeneration)) {
+            return { status: 'stale_target', identity };
+        }
+    } else if (given) {
+        return { status: 'agent_instance_not_found' };
     }
-    return { agentRef, ...(instance === undefined ? {} : { instance }), identity };
+    return { agentRef, ...(instance === undefined ? {} : { instance }), ...expected, identity };
 }
 
 export async function disableMarketplaceAgent(admission, dependencies = {}) {
@@ -1812,6 +1842,10 @@ function resolveMarketplaceDisableMatches(map, { admission }) {
     const current = admitMarketplaceDisable(map, admission);
     if (current.status) return current;
     if (!isDeepStrictEqual(admission.identity, current.identity)) {
+        // With expected values the request named an instance: one that changed under the lock is a stale target.
+        if ((admission.expectedInstanceId !== undefined || admission.expectedEnableGeneration !== undefined) && current.identity) {
+            return { status: 'stale_target', identity: current.identity };
+        }
         return { status: admission.identity ? 'agent_instance_not_found' : 'not-found' };
     }
     const key = current.identity?.containerName;
