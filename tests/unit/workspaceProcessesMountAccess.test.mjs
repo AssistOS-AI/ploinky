@@ -51,7 +51,7 @@ test('only the attested code mount reaches the hashing and byte readers', async 
     await rig.run(120_000);
     for (const pid of [152, 153]) {
         const fp = rig.of('fingerprint').filter((entry) => entry.id.pid === pid && entry.which === 'script');
-        assert.deepEqual(fp.map((entry) => entry.unavailable), ['restricted'], String(pid));
+        assert.deepEqual(fp.map((entry) => `${entry.unavailable}: ${entry.reason}`), ['restricted: mount origin could not be verified'], String(pid));
     }
     const scripts = new Set(fixtures.slice(1).map(([name]) => name));
     const offending = rig.reader.calls.filter((call) => /^(fingerprint|read):/.test(call) && scripts.has(rig.reader.handles.get(call.split(':')[1])?.content.toString()));

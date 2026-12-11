@@ -11,8 +11,11 @@ const CODE_MOUNT = { id: 2, point: '/code', fstype: 'tmpfs', readOnly: true };
 const answers = (rig, pid) => rig.of('fingerprint').filter((record) => record.id.pid === pid)
     .map((record) => [record.which, record.sha256 ?? `${record.unavailable}: ${record.reason}`]);
 
-async function bootRace({ proof, samplerOptions } = {}) {
-    const rig = createRig({ samplerOptions });
+async function bootRace({ proof = (current) => current, staleStamp = false, samplerOptions } = {}) {
+    const rig = createRig({ samplerOptions, proofStamp: true });
+    const currentStamp = rig.reader.state.proofStamp;
+    // The reader has seen a newer mount table than the one the list's proof was built from (a container started meanwhile).
+    if (staleStamp) rig.reader.state.proofStamp = { ...currentStamp, ownTableHash: sha256Of('newer mount table') };
     rig.inventory.setPolicy({ revision: 1, off: [] }, { setBy: 't' });
     const agent = rig.addAgent('repo/alpha', { firstPid: 100 });
     const current = agent.container.mountProof;
@@ -24,6 +27,7 @@ async function bootRace({ proof, samplerOptions } = {}) {
     await rig.open();
     await rig.run(3000);
     const catchUp = async () => {
+        rig.reader.state.proofStamp = currentStamp;
         agent.container.mountProof = current;
         agent.container.mountRevision = 'listed with the current proof';
         rig.stamp = 'registry or mount table changed';
@@ -32,12 +36,13 @@ async function bootRace({ proof, samplerOptions } = {}) {
     return { rig, agent, catchUp };
 }
 
-for (const [name, proof] of [
-    ['a peer launch record was not written yet (incomplete proof)', (current) => ({ ...current, complete: false, root: null })],
-    ['a container started after the list was read (older mount table)', (current) => ({ ...current, ownTableHash: sha256Of('older mount table') })],
+for (const [name, setup] of [
+    ['a peer launch record was not written yet (incomplete proof)', { proof: (current) => ({ ...current, complete: false, root: null }) }],
+    ['a container started after the list was read (older mount table)', { proof: (current) => ({ ...current, ownTableHash: sha256Of('older mount table') }) }],
+    ['only the reader has seen a newer mount table (stale stamp)', { staleStamp: true }],
 ]) {
     test(`a file read before the proof caught up gets no final answer, then exactly one fingerprint: ${name}`, async () => {
-        const { rig, catchUp } = await bootRace({ proof });
+        const { rig, catchUp } = await bootRace(setup);
         assert.deepEqual(answers(rig, 150), [], 'nothing is said while the proof has not caught up');
         const opens = rig.reader.calls.filter((call) => call.startsWith('open')).length;
         await rig.run(10_000);
@@ -91,16 +96,17 @@ test('no file is handed over while its proof is pending', async () => {
     for await (const chunk of handed.stream) assert.ok(chunk);
 });
 
-test('a program replaced while it waited answers only for the new generation, once the proof catches up', async () => {
+test('a program replaced while it waited gets the final answer for the old generation, and the fingerprint for the new one', async () => {
     const { rig, catchUp } = await bootRace({ proof: (current) => ({ ...current, complete: false, root: null }) });
     rig.reader.setExecutable(150, { content: 'second-binary' });
     rig.proc.update(150, { startStack: '281474402784608', exe: '/usr/bin/second', args: ['/usr/bin/second'] });
     await rig.run(2000);
-    assert.deepEqual(answers(rig, 150), []);
+    const record = (entry) => [entry.id.gen, entry.which, entry.sha256 ?? `${entry.unavailable}: ${entry.reason}`];
+    const replaced = [[1, 'exe', 'restricted: mount origin could not be verified'], [1, 'script', 'restricted: mount origin could not be verified']];
+    assert.deepEqual(rig.of('fingerprint').filter((entry) => entry.id.pid === 150).map(record), replaced, 'exec ended the first generation');
     await catchUp();
     await rig.run(5000);
-    const records = rig.of('fingerprint').filter((record) => record.id.pid === 150);
-    assert.deepEqual(records.map((record) => [record.id.gen, record.which, record.sha256 ?? record.unavailable]), [[2, 'exe', sha256Of('second-binary')]]);
+    assert.deepEqual(rig.of('fingerprint').filter((entry) => entry.id.pid === 150).map(record), [...replaced, [2, 'exe', sha256Of('second-binary')]]);
 });
 
 test('a re-read that finds the file under the current proof ends the wait, even while its hash is still running at the deadline', async () => {
@@ -116,4 +122,22 @@ test('a re-read that finds the file under the current proof ends the wait, even 
     gate.resolve();
     await rig.run(2000);
     assert.deepEqual(answers(rig, 150), [['exe', sha256Of('node-binary')], ['script', sha256Of('app')]]);
+});
+
+test('a run file or a secret is answered at once while the proof catches up, never left to wait', async () => {
+    for (const setup of [{ staleStamp: true }, { proof: (current) => ({ ...current, complete: false, root: null }) }]) {
+        const { rig, agent } = await bootRace(setup);
+        const secret = agent.container.mountProof.protectedOrigins[0];
+        // An executable on a run target (a stale stamp skips the proof, not the mount point), and a script on a protected origin.
+        agent.spawn(160, { comm: 'tool', exe: '/run/secrets/tool', args: ['/run/secrets/tool'] });
+        rig.reader.setExecutable(160, { content: 'run-file', mount: { id: 7, point: '/run/secrets', fstype: 'tmpfs', readOnly: true } });
+        agent.spawn(161, { comm: 'node', exe: '/usr/bin/node', args: ['node', '/code/secret.mjs'] });
+        rig.reader.setScript(161, '/code/secret.mjs', { content: 'secret', mount: { ...CODE_MOUNT, ...secret } });
+        await rig.run(2000);
+        const label = JSON.stringify(Object.keys(setup));
+        assert.deepEqual(answers(rig, 160), [['exe', 'restricted: file provided by Ploinky for the agent run']], label);
+        assert.deepEqual(answers(rig, 161).filter(([which]) => which === 'script'), [['script', 'restricted: file provided by Ploinky for the agent run']], label);
+        assert.ok(!rig.reader.calls.some((call) => /^(fingerprint|read):/.test(call) && ['run-file', 'secret'].includes(rig.reader.handles.get(call.split(':')[1])?.content.toString())));
+        assert.deepEqual(answers(rig, 150), [], 'the other files still wait');
+    }
 });

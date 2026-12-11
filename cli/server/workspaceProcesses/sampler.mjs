@@ -269,11 +269,12 @@ export function createSampler(deps) {
     function endProofWait(prog, id, which) {
         if (id.gen === prog.gen && prog.proofWait) delete prog.proofWait[which];
     }
-    function settleProofWait(prog, t) {
+    // `force`: the generation will not be read again (it exited, or exec replaced it), so what still waits is answered now.
+    function settleProofWait(prog, t, force = prog.exited) {
         if (!prog.proofWait) return;
         for (const which of ['exe', 'script']) {
             const since = prog.proofWait[which];
-            if (since === undefined || (!prog.exited && t - since < config.proofWaitMs)) continue;
+            if (since === undefined || (!force && t - since < config.proofWaitMs)) continue;
             delete prog.proofWait[which];
             if (!prog.fingerprints[which]) deliverFingerprint(prog, programId(prog), which, UNVERIFIED);
         }
@@ -439,6 +440,8 @@ export function createSampler(deps) {
         const direct = await readDirectDetails(via, entry.pid, { budget: budgetFor(prog.ownerKey), withholdEngine: prog.ownerKind === 'ploinky', inlineDigest: digestFor(prog.ownerKey) });
         if (!running || !direct) return null;
         if (direct.deferred) { emitDegraded(prog.ownerKey); return null; }
+        // The files of the replaced generation that still waited for the proof get their final answer under its own id.
+        settleProofWait(prog, now(), true);
         prog.gen += 1;
         prog.fileEpoch = { exe: 0, script: 0 };
         prog.proofWait = null;

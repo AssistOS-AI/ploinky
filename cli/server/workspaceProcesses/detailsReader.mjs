@@ -1,6 +1,6 @@
 import { scriptMayBeOpened } from './fileRules.mjs';
 import { isTransientFailure, referenceKey, unavailableFromError } from './fingerprints.mjs';
-import { classifyLocation, classifyPathLocation, LOCATION_RULES, proofCurrentFor, proofStampCurrent } from './locations.mjs';
+import { classifyLocation, classifyPathLocation, LOCATION_RULES, proofCurrentFor, proofStampCurrent, runFileLocation } from './locations.mjs';
 import { DELETED_SUFFIX, nameOf, programId, publicProgram, readerOwner, scriptShape, setExePath } from './programState.mjs';
 
 // Reads what only the reader can see for one program: the open executable and its location, the script, and the
@@ -8,9 +8,14 @@ import { DELETED_SUFFIX, nameOf, programId, publicProgram, readerOwner, scriptSh
 // a result for a program that was dropped, switched off or replaced meanwhile is released and discarded.
 
 export function createDetailsReader({ reader, fingerprints, isLive, ownerMonitored, deliverFingerprint, awaitProof = null, endProofWait = () => {}, announce, emit, onDegraded, deps }) {
-    const locate = (mount, prog) => prog.ownerKind === 'agent' && !proofStampCurrent(reader, mount) ? 'unverified' : classifyLocation(mount, prog.container, {
-        ownerKind: prog.ownerKind, workspaceRoot: deps.workspaceRoot, rules: { ...LOCATION_RULES, ...(deps.locationRules || {}) },
-    });
+    // A run file or secret is `ploinky-run` at once, whatever the state of the proof: an `unverified` verdict (a stale stamp, a
+    // proof that has not caught up) is first checked against the run targets and the known protected origins (`runFileLocation`).
+    const locate = (mount, prog) => {
+        const rules = { ...LOCATION_RULES, ...(deps.locationRules || {}) };
+        const location = prog.ownerKind === 'agent' && !proofStampCurrent(reader, mount) ? 'unverified'
+            : classifyLocation(mount, prog.container, { ownerKind: prog.ownerKind, workspaceRoot: deps.workspaceRoot, rules });
+        return location === 'unverified' && prog.ownerKind === 'agent' ? runFileLocation(mount, prog.container, rules) || location : location;
+    };
 
     // An agent file found `unverified` while its container's proof had not caught up with the mount table the reader answered from
     // has no answer yet: the file is released, nothing is said, and the sampler reads it again when the list it adopts next gives the

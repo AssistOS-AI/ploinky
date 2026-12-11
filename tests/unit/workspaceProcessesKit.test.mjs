@@ -196,7 +196,9 @@ function fixtureIdentity(owner, point) {
 let inodeCounter = 100;
 
 // A reader that answers from the fake process table. Executables and scripts are described with `setExecutable` and `setScript`.
-export function createFakeReader(proc) {
+// With `proofStamp: true` the reader also has `getProofStamp`, like the real one: it answers `state.proofStamp`, the stamp of the
+// mount table the reader last saw (the stamp of every opened mount by default); a test makes it newer to stand for a table change.
+export function createFakeReader(proc, { proofStamp = false } = {}) {
     const calls = [];
     const released = [];
     const handles = new Map();
@@ -288,6 +290,10 @@ export function createFakeReader(proc) {
             }
         };
     }
+    if (proofStamp) {
+        state.proofStamp = fixtureStamp;
+        api.getProofStamp = () => state.proofStamp;
+    }
     return api;
 }
 
@@ -316,7 +322,7 @@ export function createRig(options = {}) {
     const clock = createClock();
     const scheduler = createScheduler(clock);
     const proc = createFakeProc();
-    const reader = createFakeReader(proc);
+    const reader = createFakeReader(proc, { proofStamp: options.proofStamp === true });
     // With `batch: true` command lines are read by a fake batch reader (`rig.batch`) instead of through the fake file system.
     const batch = options.batch ? createFakeBatchReader(proc) : null;
     const reads = [];

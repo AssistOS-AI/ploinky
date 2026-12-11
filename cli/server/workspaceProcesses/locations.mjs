@@ -91,6 +91,18 @@ function sameObject(mount, bind) {
     return sameMountOrigin(mount, bind.origin) && sameIdentity(mount.bindIdentity, bind.bindIdentity);
 }
 
+// A run file or secret of an agent, decided without the proof being current or complete: the opened mount sits on a run target,
+// or overlaps (or is the same object as) a protected origin the container's proof names. `ploinky-run` or `null`. It only ever makes
+// a file more restricted, so it is said at once while the rest of the proof catches up, never left to wait (see detailsReader.mjs).
+export function runFileLocation(mount, container, rules = LOCATION_RULES) {
+    if (!mount || typeof mount.point !== 'string') return null;
+    if (targetIn(mount.point, [...LOCATION_RULES.runTargets, ...(rules.runTargets || [])])) return 'ploinky-run';
+    const origins = container?.mountProof?.protectedOrigins;
+    if (!Array.isArray(origins) || !validOrigin(mount)) return null;
+    return origins.some((entry) => validOrigin(entry) && (originOverlaps(mount, entry) || sameIdentity(mount.bindIdentity, entry.bindIdentity)))
+        ? 'ploinky-run' : null;
+}
+
 // Files opened by the Box's own process are subject to the separate trusted-script check.
 function boxLocation(mount, rules) {
     if (!mount || typeof mount.point !== 'string') return 'other';
