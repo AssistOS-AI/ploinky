@@ -144,6 +144,7 @@ export function createProcessInventory(deps = {}) {
             ploinkyScriptPrefixes: deps.ploinkyScriptPrefixes,
             getPolicy: () => policy,
             onOwnerOff: (ownerKey) => fileAccess.endStreams(ownerKey),
+            onReaderStats: deps.onReaderStats,
         });
         sampler.start();
     }
@@ -247,6 +248,7 @@ export function createProcessInventory(deps = {}) {
         resolveFile: (request, options) => fileAccess.resolveFile(request, options),
         // One poll now (the timer does this every second); resolves when it is complete. For supervision and tests.
         poll: () => (sampler ? sampler.poll() : Promise.resolve(false)),
+        readerStats: () => (sampler ? sampler.readerStats() : Promise.resolve(null)),
         status: () => ({
             running: Boolean(sampler?.running),
             epoch: sampler?.epoch || null,

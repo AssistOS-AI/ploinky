@@ -96,6 +96,38 @@ export function createSampler(deps) {
     // process (a restarted or replaced container always has a new one); `ploinky` for Ploinky's own programs.
     // Command lines are read through the same door as everything else of the owner: see `procfsPoll` below for the poll's wait.
     const labelByPid = new Map();
+    const activeLabelsByOwner = new Map();
+    const labelRevision = new Map();
+
+    function retireReaderLabel(label) {
+        if (!label) return;
+        labelRevision.delete(label);
+        void Promise.resolve(rawReader.retireOwner?.(label)).catch(() => {});
+    }
+
+    function syncActiveReaderLabels(ownersMap) {
+        const nextByOwner = new Map();
+        const nextRevisions = new Map();
+        for (const info of ownersMap.values()) {
+            let set = nextByOwner.get(info.ownerKey);
+            if (!set) { set = new Set(); nextByOwner.set(info.ownerKey, set); }
+            set.add(info.label);
+            nextRevisions.set(info.label, info.mountRevision);
+        }
+        for (const [ownerKey, prevSet] of activeLabelsByOwner) {
+            const nextSet = nextByOwner.get(ownerKey);
+            for (const label of prevSet) {
+                if (!nextSet?.has(label)) retireReaderLabel(label);
+            }
+        }
+        for (const [label, revision] of nextRevisions) {
+            if (labelRevision.has(label) && labelRevision.get(label) !== revision) retireReaderLabel(label);
+        }
+        activeLabelsByOwner.clear();
+        for (const [ownerKey, set] of nextByOwner) activeLabelsByOwner.set(ownerKey, set);
+        labelRevision.clear();
+        for (const [label, revision] of nextRevisions) labelRevision.set(label, revision);
+    }
     // Command lines are read by a reader of their own (a child process, in production) that lives as long as the inventory, with
     // the owners it blinded: a read that stalls blinds its owner, and a new run of the sampler does not start them clean. What the
     // reader reports is shown in this run's stream.
@@ -380,6 +412,11 @@ export function createSampler(deps) {
 
     function dropOwnerState(ownerKey) {
         for (const prog of [...programs.values()]) if (prog.ownerKey === ownerKey) { prog.dropped = true; programs.delete(prog.key); }
+        const labels = activeLabelsByOwner.get(ownerKey);
+        if (labels) {
+            for (const label of labels) retireReaderLabel(label);
+            activeLabelsByOwner.delete(ownerKey);
+        }
         exited.dropOwner(ownerKey);
         fingerprints.dropOwner(ownerKey);
         log.purgeOwner(ownerKey);
@@ -640,6 +677,8 @@ export function createSampler(deps) {
                 if (!monitoredOwners.has(memoKey)) {
                     const first = found.kind === 'agent' ? table.get(found.container.firstPid) : null;
                     monitoredOwners.set(memoKey, {
+                        ownerKey,
+                        mountRevision: found.container?.mountRevision,
                         publicOwner: found.kind === 'agent' ? await tables.publicOwnerFor(found.container, containers) : { kind: found.kind },
                         label: found.kind === 'agent' ? readerLabel(ownerKey, found.container.firstPid, first ? first.start : 0) : 'ploinky',
                     });
@@ -697,6 +736,7 @@ export function createSampler(deps) {
                     fresh.add(prog);
                 }
             }
+            syncActiveReaderLabels(monitoredOwners);
             // The command lines of new and replaced programs: owners side by side, one program of an owner at a time, so that the
             // owner's budget is spent before more bytes are asked for. The wait is bounded for the whole poll, and what follows the
             // deadline gives the event loop a turn between programs.
@@ -743,7 +783,13 @@ export function createSampler(deps) {
             // While no policy is known nothing is monitored: the stream carries only the gap, no snapshot.
             if (!unmonitoredSince.has('all')) {
                 if (snapshotDue.all || lastSnapshotAt === null || t - lastSnapshotAt >= config.snapshotIntervalMs) {
+                    const periodicStats = lastSnapshotAt === null || t - lastSnapshotAt >= config.snapshotIntervalMs;
                     emitSnapshot();
+                    if (periodicStats && deps.onReaderStats) {
+                        void Promise.resolve(rawReader.stats?.()).then((stats) => {
+                            if (stats) deps.onReaderStats(stats);
+                        }).catch(() => {});
+                    }
                 } else {
                     for (const agent of snapshotDue.agents) emitSnapshot({ agent });
                 }
@@ -790,6 +836,7 @@ export function createSampler(deps) {
         fingerprints,
         // The gate every reader request of this run goes through (the hand-over uses it as well).
         reader,
+        readerStats: () => rawReader.stats?.() ?? Promise.resolve(null),
         get running() { return running; },
         get completedPolls() { return completedPolls; },
         poll,
@@ -814,6 +861,8 @@ export function createSampler(deps) {
             exited.clear();
             log.clear();
             labelByPid.clear();
+            activeLabelsByOwner.clear();
+            labelRevision.clear();
             analysisBudgets.clear();
             lastOwners.clear(); spareOwners.clear(); spareIndex.clear(); ownerIndex.clear(); monitoredOwners.clear();
             monitoredKeys.clear(); pendingSince.clear(); unmonitoredSince.clear(); degradedAt.clear(); mismatchSince.clear();

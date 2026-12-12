@@ -521,3 +521,17 @@ test('a helper witness for a different root cannot be adopted', async (t) => {
     await reader.start();
     await assert.rejects(reader.openExecutable({ ...identity, privateRoot: { containerId: 'a'.repeat(64), layerId: 'c'.repeat(64) } }), { code: 'reader-unavailable' });
 });
+
+test('Slice 1: reader.retireOwner and reader.stats round-trip over the wire format and handle inactive reader safely', async (t) => {
+    const { reader, requests } = fakeReader(t, 'normal');
+    assert.deepEqual(await reader.retireOwner('repo/agent#1'), { retired: 0 });
+    assert.equal(await reader.stats(), null);
+    await reader.start();
+    assert.deepEqual(await reader.retireOwner('repo/agent#1'), { retired: 1 });
+    const stats = await reader.stats();
+    assert.equal(stats.workerSpawns, 1);
+    assert.equal(stats.workerReuses, 2);
+    assert.equal(requests().some((r) => r.op === 'retireOwner' && r.owner === 'repo/agent#1'), true);
+    assert.equal(requests().some((r) => r.op === 'stats'), true);
+    await assert.rejects(reader.retireOwner(''), { code: 'invalid-argument' });
+});

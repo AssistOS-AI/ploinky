@@ -370,6 +370,7 @@ m.require_identity = lambda pid_fd, start, mark: None
 m.open_root = lambda pid_fd: os.open('/', os.O_RDONLY)
 root_mount = {'id': 26}
 m.classify_here = lambda fd, pid_fd: m.classify(root_mount['id'], table, devices)
+m.pool_request_inputs = lambda *a: (1000, 1000, [1000], 1, 1, root_mount['id'], (1, 1), os.open('/dev/null', os.O_RDONLY), None)
 m.HANDLES.clear(); m.State.reserved = 0; m.CHILD_QUEUE.clear(); m.PENDING.clear()
 m.HANDLES[7] = m.Handle(os.open('/dev/null', os.O_RDONLY), (5, '1', '1', 'robot'), os.stat('/'))
 b64 = lambda text: base64.b64encode(text).decode('ascii')
@@ -1295,4 +1296,320 @@ print(json.dumps({'events': events, 'closed': closed, 'reserved': m.State.reserv
         child.on('close', (code) => code === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(stderr)));
     });
     assert.deepEqual(output, { events: ['reader-unavailable'], closed: true, reserved: 0 });
+});
+
+test('Slice 1 (S1-1): pool constants, REQUEST_KEYS, full pool key components, and worker spawn/reuse', async () => {
+    const script = String.raw`
+import importlib.util, json, os, socket, sys
+spec = importlib.util.spec_from_file_location('helper', sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+consts = {
+    'pdeathsig': m.PR_SET_PDEATHSIG,
+    'dumpable': m.PR_SET_DUMPABLE,
+    'maxWorkers': m.MAX_WORKERS,
+    'maxPerOwner': m.MAX_WORKERS_PER_OWNER,
+    'idleSeconds': m.WORKER_IDLE_SECONDS,
+    'retireKeys': sorted(m.REQUEST_KEYS['retireOwner']),
+    'statsKeys': sorted(m.REQUEST_KEYS['stats']),
+}
+def mkpair():
+    kind = getattr(socket, 'SOCK_SEQPACKET', socket.SOCK_STREAM)
+    try:
+        return socket.socketpair(socket.AF_UNIX, kind)
+    except OSError:
+        return socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+spawned = []
+peers = []
+def fake_spawn(key, uid, gid, groups, root_fd):
+    s1, s2 = mkpair()
+    peers.append(s2)
+    pid = 9000 + len(spawned)
+    w = m.Worker(pid, s1, key)
+    spawned.append(w)
+    m.WORKER_STATS['workerSpawns'] += 1
+    return w
+m.spawn_worker = fake_spawn
+k1 = ('repo/a#1:10', 10, 20, 30, (1, 40), 1000, 1000, (1000,))
+w1, r1 = m.acquire_worker(k1, 1000, 1000, [1000], -1)
+assert r1 is False
+m.return_worker(w1)
+w2, r2 = m.acquire_worker(k1, 1000, 1000, [1000], -1)
+assert r2 is True and w2 is w1
+m.return_worker(w2)
+# Changing mount_id or mnt_ns_id must miss the pool key and spawn a fresh worker
+w3, r3 = m.acquire_worker(('repo/a#1:10', 10, 20, 99, (1, 40), 1000, 1000, (1000,)), 1000, 1000, [1000], -1)
+w4, r4 = m.acquire_worker(('repo/a#1:10', 10, 20, 30, (1, 99), 1000, 1000, (1000,)), 1000, 1000, [1000], -1)
+m.return_worker(w3); m.return_worker(w4)
+print(json.dumps({
+    'consts': consts,
+    'spawns': m.WORKER_STATS['workerSpawns'],
+    'reuses': m.WORKER_STATS['workerReuses'],
+    'evictions': m.WORKER_STATS['workerEvictions'],
+    'sameReused': w2 is w1,
+    'distinctMountId': w3 is not w1,
+    'distinctMntNs': w4 is not w1,
+    'pooledCount': len(m.POOLED_WORKERS),
+}))
+m.kill_all_workers(); m.CHILDREN.clear()
+for p in peers: p.close()
+`;
+    const output = await new Promise((resolve, reject) => {
+        const child = spawn(PYTHON, ['-I', '-S', '-c', script, HELPER], { cwd: '/', env: {}, stdio: ['ignore', 'pipe', 'pipe'] });
+        let stdout = '', stderr = '';
+        child.stdout.on('data', (chunk) => { stdout += chunk; });
+        child.stderr.on('data', (chunk) => { stderr += chunk; });
+        child.on('close', (code) => code === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(stderr)));
+    });
+    assert.deepEqual(output, {
+        consts: {
+            pdeathsig: 1, dumpable: 4, maxWorkers: 16, maxPerOwner: 2,
+            idleSeconds: 60.0, retireKeys: ['id', 'op', 'owner'], statsKeys: ['id', 'op'],
+        },
+        spawns: 3, reuses: 1, evictions: 1, sameReused: true, distinctMountId: true, distinctMntNs: true, pooledCount: 2,
+    });
+});
+
+test('Slice 1 (S1-2, Note 1): pooled ExecutableJob parent re-check failure publishes dirWorldWritable=None instead of refusing', async () => {
+    const script = String.raw`
+import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location('helper', sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+fd = os.open('/dev/null', os.O_RDONLY)
+pid_fd = os.open('/dev/null', os.O_RDONLY)
+m.State.reserved = 1
+mount = {'id': 5, 'ownTableHash': 'c' * 64}
+job = m.ExecutableJob(1, pid_fd, None, (100, '1', '2', 'repo/a#1:10'), b'/x', fd, os.fstat(fd), mount, None)
+job.used_worker = True
+published = []
+refused = []
+m.publish = lambda rid, pfd, identity, info, mt, dww: (published.append((rid, dww, mt.get('bindIdentity'))), os.close(pfd), setattr(m.State, 'reserved', 0))
+m.refuse = lambda rid, err: refused.append(err.code)
+m.require_identity = lambda pfd, s, mk: (_ for _ in ()).throw(m.Refusal('exited', 'gone'))
+job.complete({'dirWorldWritable': True, 'bindIdentity': {'mountId': 5, 'dev': '1', 'ino': '2'}}, None)
+job.cleanup()
+print(json.dumps({'published': published, 'refused': refused, 'reserved': m.State.reserved}))
+`;
+    const output = await new Promise((resolve, reject) => {
+        const child = spawn(PYTHON, ['-I', '-S', '-c', script, HELPER], { cwd: '/', env: {}, stdio: ['ignore', 'pipe', 'pipe'] });
+        let stdout = '', stderr = '';
+        child.stdout.on('data', (chunk) => { stdout += chunk; });
+        child.stderr.on('data', (chunk) => { stderr += chunk; });
+        child.on('close', (code) => code === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(stderr)));
+    });
+    assert.deepEqual(output, { published: [[1, null, null]], refused: [], reserved: 0 });
+});
+
+test('Slice 1 (S1-3, Note 2): live pooled workers do not count toward MAX_UNREAPED in stalled()', async () => {
+    const script = String.raw`
+import importlib.util, json, socket, sys, time
+spec = importlib.util.spec_from_file_location('helper', sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+now = time.monotonic()
+def mkpair():
+    kind = getattr(socket, 'SOCK_SEQPACKET', socket.SOCK_STREAM)
+    try:
+        return socket.socketpair(socket.AF_UNIX, kind)
+    except OSError:
+        return socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+for i in range(16):
+    s1, s2 = mkpair()
+    s2.close()
+    key = (f'repo/o{i}#1:1', 1, i, 1, (1, 1), 1000, 1000, (1000,))
+    w = m.Worker(5000 + i, s1, key)
+    m.POOLED_WORKERS[key] = w
+for j in range(19):
+    m.CHILDREN[6000 + j] = ['repo/other#1:1', now, None]
+m.CHILDREN[6999] = ['repo/stuck#1:1', now - (m.KILL_GRACE_SECONDS + 1.0), None]
+res = m.stalled('repo/stuck#1:1', now)
+for w in list(m.POOLED_WORKERS.values()): w.close_sock()
+m.POOLED_WORKERS.clear(); m.CHILDREN.clear()
+print(json.dumps({'stalled': res}))
+`;
+    const output = await new Promise((resolve, reject) => {
+        const child = spawn(PYTHON, ['-I', '-S', '-c', script, HELPER], { cwd: '/', env: {}, stdio: ['ignore', 'pipe', 'pipe'] });
+        let stdout = '', stderr = '';
+        child.stdout.on('data', (chunk) => { stdout += chunk; });
+        child.stderr.on('data', (chunk) => { stderr += chunk; });
+        child.on('close', (code) => code === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(stderr)));
+    });
+    assert.deepEqual(output, { stalled: false });
+});
+
+test('Slice 1 (S1-4 & S1-5, Notes 3 & 4): worker disarms ITIMER_REAL, resets cwd to /, and closes request FDs on success and error', async () => {
+    const script = String.raw`
+import importlib.util, json, os, signal, sys
+spec = importlib.util.spec_from_file_location('helper', sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+timers = []
+m.signal.setitimer = lambda which, val: timers.append((which, val))
+chdirs = []
+fchdirs = []
+real_fchdir = os.fchdir
+m.os.chdir = lambda p: chdirs.append(p)
+m.os.fchdir = lambda fd: fchdirs.append(fd)
+m.require_reachable_cwd = lambda: None
+opened_fds = []
+def mkfd():
+    fd = os.open('/dev/null', os.O_RDONLY)
+    opened_fds.append(fd)
+    return fd
+m.mount_bind_identity = lambda *a, **k: None
+m.dir_world_writable = lambda *a, **k: False
+m.parse_mountinfo = lambda b: {}
+m.read_whole = lambda *a, **k: b''
+tables = {'fd': mkfd(), 'fdinfo': mkfd(), 'own': mkfd()}
+# Case 1: relative open succeeding
+t1, c1, r1 = mkfd(), mkfd(), mkfd()
+m.child_open = lambda path, tbl, roots=None, pin=None: ({'ok': True, 'dirWorldWritable': False, 'bindIdentity': None, 'privateRootProof': None}, r1)
+res1, fd1 = m.worker_serve_one({'action': 'open', 'path': 'cmVsLnNo', 'isB64': True}, tables, [t1, c1])
+os.close(fd1)
+# Case 2: relative open failing with Refusal
+t2, c2 = mkfd(), mkfd()
+m.child_open = lambda *a, **k: (_ for _ in ()).throw(m.Refusal('not-regular', 'bad'))
+res2, fd2 = m.worker_serve_one({'action': 'open', 'path': 'cmVsLnNo', 'isB64': True}, tables, [t2, c2])
+# Case 3: dirmode failing with OSError
+t3 = mkfd()
+m.parse_mountinfo = lambda b: (_ for _ in ()).throw(OSError(13, 'eacces'))
+res3, fd3 = m.worker_serve_one({'action': 'dirmode', 'path': 'L3g=', 'isB64': True, 'dev': 1, 'ino': 2, 'mountId': 3}, tables, [t3])
+def is_closed(fd):
+    try: os.fstat(fd); return False
+    except OSError: return True
+print(json.dumps({
+    'timers': timers,
+    'chdirs': chdirs,
+    'fchdirsLen': len(fchdirs),
+    'res1Ok': res1['ok'], 'fd1Set': fd1 == r1,
+    'res2Code': res2.get('code'), 'fd2None': fd2 is None,
+    'res3Code': res3.get('code'), 'fd3None': fd3 is None,
+    'reqFdsClosed': all(is_closed(x) for x in [t1, c1, t2, c2, t3]),
+}))
+for x in tables.values(): m.close_quietly(x)
+`;
+    const output = await new Promise((resolve, reject) => {
+        const child = spawn(PYTHON, ['-I', '-S', '-c', script, HELPER], { cwd: '/', env: {}, stdio: ['ignore', 'pipe', 'pipe'] });
+        let stdout = '', stderr = '';
+        child.stdout.on('data', (chunk) => { stdout += chunk; });
+        child.stderr.on('data', (chunk) => { stderr += chunk; });
+        child.on('close', (code) => code === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(stderr)));
+    });
+    assert.equal(output.res1Ok, true);
+    assert.equal(output.fd1Set, true);
+    assert.equal(output.res2Code, 'not-regular');
+    assert.equal(output.fd2None, true);
+    assert.equal(output.res3Code, 'permission');
+    assert.equal(output.fd3None, true);
+    assert.equal(output.reqFdsClosed, true);
+    assert.deepEqual(output.chdirs, ['/', '/']);
+    assert.equal(output.fchdirsLen, 2);
+    // Every pair of timer calls armed then disarmed to 0
+    assert.equal(output.timers.length, 6);
+    assert.equal(output.timers[0][1] > 0, true);
+    assert.equal(output.timers[1][1], 0);
+    assert.equal(output.timers[2][1] > 0, true);
+    assert.equal(output.timers[3][1], 0);
+    assert.equal(output.timers[4][1] > 0, true);
+    assert.equal(output.timers[5][1], 0);
+});
+
+test('Slice 1 (S1-6): exact retire_owner, in-flight retirement, idle expiry, and CHILDREN reaping', async () => {
+    const script = String.raw`
+import importlib.util, json, socket, sys, time
+spec = importlib.util.spec_from_file_location('helper', sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+killed = []
+m.os.kill = lambda pid, sig: killed.append((pid, sig))
+def mkpair():
+    kind = getattr(socket, 'SOCK_SEQPACKET', socket.SOCK_STREAM)
+    try:
+        return socket.socketpair(socket.AF_UNIX, kind)
+    except OSError:
+        return socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+def mkworker(pid, owner, last_used):
+    s1, s2 = mkpair()
+    s2.close()
+    k = (owner, 1, pid, 1, (1, 1), 1000, 1000, (1000,))
+    w = m.Worker(pid, s1, k)
+    w.last_used = last_used
+    return w
+now = 1000.0
+w_exact = mkworker(8101, 'repo/a#1:10', now)
+w_prefix = mkworker(8102, 'repo/a#1:100', now)
+w_idle = mkworker(8103, 'repo/b#2:20', now - 65.0)
+m.POOLED_WORKERS[w_exact.key] = w_exact
+m.POOLED_WORKERS[w_prefix.key] = w_prefix
+m.POOLED_WORKERS[w_idle.key] = w_idle
+# Also simulate an in-flight worker on w_busy
+w_busy = mkworker(8104, 'repo/a#1:10', now)
+w_busy.in_flight = True
+class FakeJob: pass
+fj = FakeJob(); fj.worker = w_busy; fj.owner = w_busy.owner
+m.RUNNING[w_busy.sock.fileno()] = fj
+retired_count = m.retire_owner('repo/a#1:10')
+idle_timeout = m.loop_timeout(now)
+m.sweep_workers(now)
+after_timeout = m.loop_timeout(now)
+print(json.dumps({
+    'retiredCount': retired_count,
+    'busyMarkedRetired': w_busy.retired,
+    'prefixStillPooled': w_prefix.key in m.POOLED_WORKERS,
+    'exactInChildren': 8101 in m.CHILDREN,
+    'idleInChildren': 8103 in m.CHILDREN,
+    'idleKills': m.WORKER_STATS['workerIdleKills'],
+    'retirements': m.WORKER_STATS['workerRetirements'],
+    'timeoutWithPooledNotNone': idle_timeout is not None,
+    'timeoutAfterClearNotNone': after_timeout is not None,
+    'killedPids': [p for p, _ in killed],
+}))
+m.kill_all_workers(); m.RUNNING.clear(); m.CHILDREN.clear()
+`;
+    const output = await new Promise((resolve, reject) => {
+        const child = spawn(PYTHON, ['-I', '-S', '-c', script, HELPER], { cwd: '/', env: {}, stdio: ['ignore', 'pipe', 'pipe'] });
+        let stdout = '', stderr = '';
+        child.stdout.on('data', (chunk) => { stdout += chunk; });
+        child.stderr.on('data', (chunk) => { stderr += chunk; });
+        child.on('close', (code) => code === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(stderr)));
+    });
+    assert.deepEqual(output, {
+        retiredCount: 2, busyMarkedRetired: true, prefixStillPooled: true,
+        exactInChildren: true, idleInChildren: true,
+        idleKills: 1, retirements: 1,
+        timeoutWithPooledNotNone: true, timeoutAfterClearNotNone: true,
+        killedPids: [8101, 8103],
+    });
+});
+
+test('Slice 1 (S1-7): fork path retained for privateRoot/trustedBoxScript/ConfirmJob and MOUNT_CACHE caches sha256 by exact bytes', async () => {
+    const script = String.raw`
+import hashlib, importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location('helper', sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+fd = os.open('/dev/null', os.O_RDONLY)
+info = os.fstat(fd)
+mt = {'id': 1}
+ex_pool = m.ExecutableJob(1, fd, fd, (10, '1', '1', 'o'), b'/x', fd, info, mt, None)
+ex_priv = m.ExecutableJob(2, fd, fd, (10, '1', '1', 'o'), b'/x', fd, info, mt, {'containerId': 'a'*64, 'layerId': 'b'*64})
+sc_pool = m.ScriptJob(3, fd, fd, (10, '1', '1', 'o'), b'/a.sh', False, None)
+sc_box = m.ScriptJob(4, fd, fd, (10, '1', '1', 'o'), b'/usr/a.sh', True, None)
+sc_priv = m.ScriptJob(5, fd, fd, (10, '1', '1', 'o'), b'/a.sh', False, {'containerId': 'a'*64, 'layerId': 'b'*64})
+h = m.Handle(fd, (10, '1', '1', 'o'), info)
+cf = m.ConfirmJob(6, fd, fd, h, b'/x')
+txt = b'1 0 0:1 / / rw - ext4 x rw\n'
+proj, devs, digest = m.mount_projection_with_hash(txt)
+print(json.dumps({
+    'pools': [ex_pool.can_pool(), ex_priv.can_pool(), sc_pool.can_pool(), sc_box.can_pool(), sc_priv.can_pool(), cf.can_pool()],
+    'hashMatches': digest == hashlib.sha256(txt).hexdigest(),
+}))
+os.close(fd)
+`;
+    const output = await new Promise((resolve, reject) => {
+        const child = spawn(PYTHON, ['-I', '-S', '-c', script, HELPER], { cwd: '/', env: {}, stdio: ['ignore', 'pipe', 'pipe'] });
+        let stdout = '', stderr = '';
+        child.stdout.on('data', (chunk) => { stdout += chunk; });
+        child.stderr.on('data', (chunk) => { stderr += chunk; });
+        child.on('close', (code) => code === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(stderr)));
+    });
+    assert.deepEqual(output, {
+        pools: [true, false, true, false, false, false],
+        hashMatches: true,
+    });
 });

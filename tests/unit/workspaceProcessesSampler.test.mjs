@@ -512,3 +512,44 @@ test('stopping an inventory clears its sampler data and late discovery cannot re
     assert.equal(old.liveProgramCount(), 0);
     subscription.close();
 });
+
+test('Slice 1: sampler retires exact readerLabel on switch-off, container replacement, container exit, and mountRevision change', async () => {
+    const rig = await rigWithPolicy();
+    const alpha = rig.addAgent('repo/alpha', { firstPid: 100 });
+    const beta = rig.addAgent('repo/beta', { firstPid: 200 });
+    alpha.spawn(101, { comm: 'a', exe: '/usr/bin/a', args: ['a'] });
+    beta.spawn(201, { comm: 'b', exe: '/usr/bin/b', args: ['b'] });
+    await rig.open();
+    assert.deepEqual(rig.reader.retiredOwners, []);
+
+    // (a) monitoring-off triggers retireOwner for exact readerLabel of switched-off agent
+    rig.inventory.setPolicy({ revision: 2, off: ['repo/alpha'] }, { setBy: 'admin' });
+    await rig.tick(1000);
+    assert.deepEqual(rig.reader.retiredOwners, ['repo/alpha#100:1000']);
+    rig.reader.retiredOwners.length = 0;
+
+    // (b) mountRevision change retires exact readerLabel of affected container
+    rig.containers.find((c) => c.agent === 'repo/beta').mountRevision = 2;
+    rig.stamp = 'rev-2';
+    await rig.tick(1000);
+    assert.deepEqual(rig.reader.retiredOwners, ['repo/beta#200:2000']);
+    rig.reader.retiredOwners.length = 0;
+
+    // (c) container replacement (new firstPid/start) retires previous exact readerLabel
+    rig.proc.remove(201);
+    rig.proc.remove(200);
+    rig.proc.remove(beta.conmonPid);
+    const betaIndex = rig.containers.findIndex((c) => c.agent === 'repo/beta');
+    rig.containers.splice(betaIndex, 1);
+    const beta2 = rig.addAgent('repo/beta', { firstPid: 300 });
+    beta2.spawn(301, { comm: 'b', exe: '/usr/bin/b', args: ['b'] });
+    await rig.tick(1000);
+    assert.deepEqual(rig.reader.retiredOwners, ['repo/beta#200:2000']);
+    rig.reader.retiredOwners.length = 0;
+
+    // (d) container exit retires exact readerLabel
+    rig.proc.remove(301);
+    rig.proc.remove(300);
+    await rig.tick(1000);
+    assert.deepEqual(rig.reader.retiredOwners, ['repo/beta#300:3000']);
+});

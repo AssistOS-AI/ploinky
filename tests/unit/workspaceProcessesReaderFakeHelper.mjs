@@ -85,6 +85,15 @@ function runFake(scenarioText, logPath) {
         const { id, op } = request;
         if (silent) return;
         if (op === 'ping' || op === 'cancel') { ok(id); return; }
+        if (op === 'retireOwner') { ok(id, { retired: 1 }); return; }
+        if (op === 'stats') {
+            ok(id, {
+                workerSpawns: 1, workerReuses: 2, workerRetirements: 0, workerEvictions: 0,
+                workerIdleKills: 0, workerDeaths: 0, forkPrivateRoot: 0, forkTrustedBoxScript: 0,
+                forkConfirmDeleted: 0, forkFallback: 0, pooledWorkers: 1, runningJobs: 0, unreapedChildren: 0,
+            });
+            return;
+        }
         if (op === 'resolveMountSources') {
             if (scenario === 'bad-proof') { ok(id, { ownTableHash, entries: [{ deviceId: '0:41', rootB64: '', fsTypeB64: encoded('tmpfs') }] }); return; }
             ok(id, { ownTableHash, entries: request.paths.map(() => {

@@ -201,6 +201,7 @@ let inodeCounter = 100;
 export function createFakeReader(proc, { proofStamp = false } = {}) {
     const calls = [];
     const released = [];
+    const retiredOwners = [];
     const handles = new Map();
     const executables = new Map();
     const scripts = new Map();
@@ -230,11 +231,13 @@ export function createFakeReader(proc, { proofStamp = false } = {}) {
         return current;
     }
     const api = {
-        calls, released, handles, state, marks, dispatched: [], pending: { now: 0, peak: 0 },
+        calls, released, retiredOwners, handles, state, marks, dispatched: [], pending: { now: 0, peak: 0 },
         setExecutable(pid, spec) { executables.set(pid, { inode: ++inodeCounter, ...spec }); },
         setScript(pid, path, spec) { scripts.set(`${pid}:${path}`, { inode: ++inodeCounter, ...spec }); },
         start() { state.started += 1; return state.startGate ? state.startGate.promise : undefined; },
         stop() { state.stopped += 1; },
+        retireOwner(owner) { retiredOwners.push(owner); return Promise.resolve({ retired: 1 }); },
+        stats() { return Promise.resolve({ workerSpawns: 0, workerReuses: 0, workerRetirements: retiredOwners.length }); },
         async openExecutable({ pid, start, mark, owner }) {
             calls.push(`openExecutable:${pid}`);
             alive(pid, start, mark, 'openExecutable', owner);

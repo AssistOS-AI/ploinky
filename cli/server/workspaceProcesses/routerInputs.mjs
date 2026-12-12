@@ -311,6 +311,7 @@ export function createRouterInventory(overrides = {}) {
         workspaceRoot: overrides.workspaceRoot ?? PLOINKY_WORKSPACE_ROOT,
         supported: support.supported,
         ...(support.supported ? {} : { unsupportedReason: support.reason }),
+        onReaderStats: overrides.onReaderStats || ((stats) => console.log('[workspace-processes] reader-stats', JSON.stringify(stats))),
     });
     return {
         inventory,

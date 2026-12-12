@@ -618,6 +618,22 @@ export function createReader({
     function getProofStamp() {
         return active && helper?.ready && latestProof?.generation === helper.generation ? latestProof : null;
     }
+    async function retireOwner(owner) {
+        if (typeof owner !== 'string' || !owner || Buffer.byteLength(owner, 'utf8') > MAX_OWNER_BYTES) {
+            throw invalidArgument(`owner must be a non-empty string of at most ${MAX_OWNER_BYTES} bytes`);
+        }
+        if (!active || !helper?.ready) return { retired: 0 };
+        const message = await submit({ op: 'retireOwner', owner }, { generation: helper.generation }).promise;
+        return { retired: Number.isSafeInteger(message.retired) ? message.retired : 0 };
+    }
+    async function stats() {
+        if (!active || !helper?.ready) return null;
+        const message = await submit({ op: 'stats' }, { generation: helper.generation }).promise;
+        const rest = { ...message };
+        delete rest.id;
+        delete rest.ok;
+        return Object.freeze(rest);
+    }
     async function confirmDeleted(handle, linkText) {
         const bytes = pathBytes(linkText, 'linkText');
         if (!validPathBytes(bytes)) throw invalidArgument('linkText must be 1 to 4096 bytes without NUL');
@@ -703,6 +719,6 @@ export function createReader({
 
     return Object.freeze({
         start, stop, openExecutable, openScript, confirmDeleted, fingerprint, read, release, stalledOwners,
-        resolveMountSources, describeProcessMounts, getProofStamp,
+        resolveMountSources, describeProcessMounts, getProofStamp, retireOwner, stats,
     });
 }

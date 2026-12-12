@@ -116,10 +116,15 @@ RESOLVE_NO_SYMLINKS = 0x04
 RESOLVE_BENEATH = 0x08
 PRIVATE_OVERLAY_ROOT = b'/home/podman/.local/share/containers/storage/overlay'
 BOX_SCRIPT_ROOTS = (b'/usr', b'/bin', b'/sbin', b'/lib', b'/lib64', b'/opt', b'/etc')
+PR_SET_PDEATHSIG = 1
+PR_SET_DUMPABLE = 4
 PR_SET_NO_NEW_PRIVS = 38
 PR_CAP_AMBIENT = 47
 PR_CAP_AMBIENT_CLEAR_ALL = 4
 CAP_VERSION_3 = 0x20080522
+MAX_WORKERS = 16
+MAX_WORKERS_PER_OWNER = 2
+WORKER_IDLE_SECONDS = 60.0
 FRAME_J, FRAME_D, FRAME_E = 0x4A, 0x44, 0x45
 CODES = frozenset([
     'identity-changed', 'permission', 'not-regular', 'pseudo-fs', 'untrusted-fs', 'outside-root',
@@ -147,6 +152,8 @@ REQUEST_KEYS = {
     'fingerprint': {'id', 'op', 'handle', 'maxBytes'},
     'read': {'id', 'op', 'handle', 'offset', 'length', 'maxBytes'},
     'release': {'id', 'op', 'handle'},
+    'retireOwner': {'id', 'op', 'owner'},
+    'stats': {'id', 'op'},
 }
 
 
@@ -195,7 +202,7 @@ base64.b64decode(base64.b64encode(b'warm'), validate=True)
 array.array('i', [0]).tobytes()
 posixpath.split(b'/warm/up'), posixpath.join(b'/warm', b'up'), posixpath.dirname(b'/warm/up')
 struct.pack('>IB', 0, 0)
-socket.CMSG_SPACE(8)
+socket.CMSG_SPACE(8), socket.CMSG_SPACE(2 * array.array('i').itemsize)
 errno.errorcode.get(errno.EACCES), os.strerror(errno.EACCES)
 
 
@@ -246,7 +253,20 @@ PENDING = {}
 GENERATORS = OrderedDict()
 CHILD_QUEUE = deque()
 RUNNING = {}
-CHILDREN = {}  # pid of every forked child not yet reaped -> [owner, time of its SIGKILL or None]
+CHILDREN = {}  # pid of every forked or killed child not yet reaped -> [owner, time of its SIGKILL or None, job/worker]
+POOLED_WORKERS = OrderedDict()  # worker key -> idle Worker (healthy idle workers are kept outside CHILDREN)
+WORKER_STATS = {
+    'workerSpawns': 0,
+    'workerReuses': 0,
+    'workerRetirements': 0,
+    'workerEvictions': 0,
+    'workerIdleKills': 0,
+    'workerDeaths': 0,
+    'forkPrivateRoot': 0,
+    'forkTrustedBoxScript': 0,
+    'forkConfirmDeleted': 0,
+    'forkFallback': 0,
+}
 
 
 class Handle:
@@ -431,13 +451,13 @@ MOUNT_CACHE = OrderedDict()
 MOUNT_CACHE_BYTES = 0
 
 
-def mount_projection(text):
-    """Parse fresh bytes into an immutable, size-bounded reusable projection."""
+def mount_projection_with_hash(text):
+    """Parse fresh bytes into an immutable, size-bounded reusable projection with sha256."""
     global MOUNT_CACHE_BYTES
     cached = MOUNT_CACHE.get(text)
     if cached is not None:
         MOUNT_CACHE.move_to_end(text)
-        return cached[0], cached[1]
+        return cached[0], cached[1], cached[2]
     table = {}
     for line in text.split(b'\n'):
         if not line:
@@ -450,9 +470,10 @@ def mount_projection(text):
         table[int(parts[0])] = (parts[2], parts[4], parts[5], tuple(tail), parts[3], parts[1])
     devices = frozenset(entry[0] for entry in table.values())
     projection = MappingProxyType(table)
+    digest = hashlib.sha256(text).hexdigest()
     if len(text) <= MOUNT_CACHE_MAX_SOURCE:
         # Count shared objects more than once, and reserve space for cache bookkeeping.
-        size = 4096 + sys.getsizeof(text) + sys.getsizeof(projection) + sys.getsizeof(table) + sys.getsizeof(devices)
+        size = 4096 + sys.getsizeof(text) + sys.getsizeof(projection) + sys.getsizeof(table) + sys.getsizeof(devices) + sys.getsizeof(digest)
         for key, entry in table.items():
             size += sys.getsizeof(key) + sys.getsizeof(entry)
             for field in entry:
@@ -464,9 +485,15 @@ def mount_projection(text):
             while MOUNT_CACHE and (len(MOUNT_CACHE) >= MOUNT_CACHE_MAX_ENTRIES
                                    or MOUNT_CACHE_BYTES + size > MOUNT_CACHE_MAX_BYTES):
                 _, removed = MOUNT_CACHE.popitem(last=False)
-                MOUNT_CACHE_BYTES -= removed[2]
-            MOUNT_CACHE[text] = (projection, devices, size)
+                MOUNT_CACHE_BYTES -= removed[3]
+            MOUNT_CACHE[text] = (projection, devices, digest, size)
             MOUNT_CACHE_BYTES += size
+    return projection, devices, digest
+
+
+def mount_projection(text):
+    """Parse fresh bytes into an immutable, size-bounded reusable projection."""
+    projection, devices, _ = mount_projection_with_hash(text)
     return projection, devices
 
 
@@ -510,14 +537,14 @@ def classify(mount_id, table, own_devices):
 def classify_here(fd, pid_fd):
     """Parent-side classification of a descriptor with fresh tables."""
     own_text = read_small(State.proc_fd, 'self/mountinfo', MAX_PROC_FILE)
-    own = devices_of(own_text)
+    _, own, own_hash = mount_projection_with_hash(own_text)
     table = parse_mountinfo(read_small(pid_fd, 'mountinfo', MAX_PROC_FILE))
     mount_id = mount_id_of(State.fdinfo_fd, fd)
     result = classify(mount_id, table, own)
     identity = mount_tuple(table.get(mount_id))
     if identity is not None:
         result.update(identity)
-    result['ownTableHash'] = hashlib.sha256(own_text).hexdigest()
+    result['ownTableHash'] = own_hash
     return result
 
 
@@ -908,19 +935,156 @@ def child_open(path, tables, roots=None, private_pin=None):
     read (a reopen with the dropped rights, closed again at once). Sends the O_PATH
     descriptor, which the parent classifies again before it reopens it."""
     path_fd = openat2(path, O_PATH)
-    own = devices_of(read_whole(tables['own'], MAX_PROC_FILE))
-    table = parse_mountinfo(read_whole(tables['target'], MAX_PROC_FILE))
-    mount_id = mount_id_of(tables['fdinfo'], path_fd)
-    classify(mount_id, table, own)
-    info = os.fstat(path_fd)
-    if not stat.S_ISREG(info.st_mode):
-        raise Refusal('not-regular', 'file-type')
-    if roots is not None:
-        require_box_script(path_fd, tables['fd'], roots)
-    os.close(reopen_for_reading(path_fd, tables['fd']))
-    bind_identity = mount_bind_identity(mount_id, table, tables['fdinfo'], required=private_pin is not None)
-    return {'ok': True, 'dirWorldWritable': dir_world_writable(path, info.st_dev, info.st_ino),
-            'bindIdentity': bind_identity, 'privateRootProof': private_root_proof(private_pin, mount_id, table, bind_identity, tables)}, path_fd
+    try:
+        own = devices_of(read_whole(tables['own'], MAX_PROC_FILE))
+        table = parse_mountinfo(read_whole(tables['target'], MAX_PROC_FILE))
+        mount_id = mount_id_of(tables['fdinfo'], path_fd)
+        classify(mount_id, table, own)
+        info = os.fstat(path_fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise Refusal('not-regular', 'file-type')
+        if roots is not None:
+            require_box_script(path_fd, tables['fd'], roots)
+        os.close(reopen_for_reading(path_fd, tables['fd']))
+        bind_identity = mount_bind_identity(mount_id, table, tables['fdinfo'], required=private_pin is not None)
+        out = {'ok': True, 'dirWorldWritable': dir_world_writable(path, info.st_dev, info.st_ino),
+               'bindIdentity': bind_identity, 'privateRootProof': private_root_proof(private_pin, mount_id, table, bind_identity, tables)}
+        fd = path_fd
+        path_fd = None
+        return out, fd
+    finally:
+        close_quietly(path_fd)
+
+
+def worker_decode_path(req):
+    raw = req.get('path')
+    if raw is None:
+        return None
+    if req.get('isB64'):
+        return base64.b64decode(raw.encode('ascii'), validate=True)
+    return raw.encode('utf-8') if isinstance(raw, str) else raw
+
+
+def worker_serve_one(req, tables, fds):
+    chdir_done = False
+    fd = None
+    target_fd = fds[0] if len(fds) > 0 else None
+    cwd_fd = fds[1] if len(fds) > 1 else None
+    for extra in fds[2:]:
+        close_quietly(extra)
+    tables['target'] = target_fd
+    signal.setitimer(signal.ITIMER_REAL, CHILD_SECONDS - 1)
+    try:
+        action = req['action']
+        path = worker_decode_path(req)
+        relative = action == 'open' and path is not None and not path.startswith(b'/')
+        if relative:
+            if cwd_fd is None:
+                raise Refusal('reader-unavailable', 'missing-cwd-fd')
+            os.fchdir(cwd_fd)
+            close_quietly(cwd_fd)
+            cwd_fd = None
+            chdir_done = True
+            require_reachable_cwd()
+        if action == 'open':
+            result, fd = child_open(path, tables, None, None)
+        elif action == 'dirmode':
+            if target_fd is None:
+                raise Refusal('reader-unavailable', 'missing-target-fd')
+            table = parse_mountinfo(read_whole(target_fd, MAX_PROC_FILE))
+            bind = mount_bind_identity(req['mountId'], table, tables['fdinfo'], required=False)
+            mode = dir_world_writable(path, req['dev'], req['ino']) if path is not None else None
+            result = {'ok': True, 'dirWorldWritable': mode, 'bindIdentity': bind, 'privateRootProof': None}
+        else:
+            raise Refusal('invalid-request', 'worker-action')
+    except Refusal as error:
+        result, fd = error.payload(), None
+    except OSError as error:
+        result, fd = refusal(error).payload(), None
+    except BaseException:
+        result, fd = Refusal('reader-unavailable', 'worker-failure').payload(), None
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        tables.pop('target', None)
+        if target_fd is not None:
+            close_quietly(target_fd)
+        if cwd_fd is not None:
+            close_quietly(cwd_fd)
+        if chdir_done:
+            try:
+                os.chdir('/')
+            except OSError:
+                os._exit(1)
+    return result, fd
+
+
+def worker_loop(sock, tables):
+    cmsg_space = socket.CMSG_SPACE(2 * array.array('i').itemsize)
+    while True:
+        data, ancillary, flags, _ = sock.recvmsg(65536, cmsg_space, MSG_CMSG_CLOEXEC)
+        fds = []
+        for level, kind, payload in ancillary:
+            if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                received = array.array('i')
+                received.frombytes(payload[:len(payload) - len(payload) % received.itemsize])
+                fds.extend(received)
+        if not data:
+            for extra in fds:
+                close_quietly(extra)
+            return
+        if flags & socket.MSG_CTRUNC:
+            for extra in fds:
+                close_quietly(extra)
+            out = json.dumps(Refusal('reader-unavailable', 'bad-parent-message').payload(), separators=(',', ':')).encode('utf-8')
+            sock.sendmsg([out], [])
+            continue
+        try:
+            req = json.loads(data)
+            if not isinstance(req, dict):
+                raise ValueError('bad request')
+        except ValueError:
+            for extra in fds:
+                close_quietly(extra)
+            out = json.dumps(Refusal('reader-unavailable', 'bad-parent-message').payload(), separators=(',', ':')).encode('utf-8')
+            sock.sendmsg([out], [])
+            continue
+        result, reply_fd = worker_serve_one(req, tables, fds)
+        try:
+            out = json.dumps(result, separators=(',', ':')).encode('utf-8')
+            anc = [] if reply_fd is None else [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', [reply_fd]))]
+            sock.sendmsg([out], anc)
+        finally:
+            close_quietly(reply_fd)
+
+
+def worker_main(sock, root_fd, uid, gid, groups, parent_pid):
+    try:
+        tables = {
+            'fd': os.open('/proc/self/fd', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC),
+            'fdinfo': os.open('/proc/self/fdinfo', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC),
+            'own': os.open('/proc/self/mountinfo', os.O_RDONLY | os.O_CLOEXEC),
+        }
+        keep = (sock.fileno(), root_fd, tables['fd'], tables['fdinfo'], tables['own'])
+        for name in os.listdir('/proc/self/fd'):
+            if int(name) not in keep:
+                close_quietly(int(name))
+        del sys.path[:], sys.meta_path[:], sys.path_hooks[:]
+        sys.path_importer_cache.clear()
+        os.fchdir(root_fd)
+        os.chroot('.')
+        close_quietly(root_fd)
+        drop_privileges(uid, gid, groups)
+        # Credential changes clear PR_SET_PDEATHSIG in Linux: set it strictly after drop_privileges(),
+        # disable core dumps, and check getppid() immediately to close any reparenting race.
+        check_call(PRCTL(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0), 'pdeathsig')
+        check_call(PRCTL(PR_SET_DUMPABLE, 0, 0, 0, 0), 'dumpable')
+        if os.getppid() != parent_pid:
+            os._exit(0)
+        worker_loop(sock, tables)
+    except BaseException:
+        pass
+    finally:
+        os._exit(0)
 
 
 def child_work(pid_fd, root_fd, spec):
@@ -1054,6 +1218,150 @@ def child_ended_by_alarm(status):
     return os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGALRM
 
 
+class Worker:
+    __slots__ = ('pid', 'sock', 'key', 'owner', 'last_used', 'retired', 'in_flight', 'killed')
+
+    def __init__(self, pid, sock, key):
+        self.pid = pid
+        self.sock = sock
+        self.key = key
+        self.owner = key[0]
+        self.last_used = time.monotonic()
+        self.retired = False
+        self.in_flight = False
+        self.killed = False
+
+    def close_sock(self):
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+
+
+def in_flight_workers():
+    return [job.worker for job in RUNNING.values() if getattr(job, 'worker', None) is not None]
+
+
+def kill_worker(worker, stat_key=None, now=None):
+    if worker is None or worker.killed:
+        return
+    worker.killed = True
+    POOLED_WORKERS.pop(worker.key, None)
+    if worker.sock is not None:
+        RUNNING.pop(worker.sock.fileno(), None)
+        worker.close_sock()
+    if stat_key:
+        WORKER_STATS[stat_key] += 1
+    if worker.pid:
+        kill_at = time.monotonic() if now is None else now
+        CHILDREN[worker.pid] = [worker.owner, kill_at, worker]
+        try:
+            os.kill(worker.pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def kill_all_workers():
+    for worker in list(POOLED_WORKERS.values()):
+        kill_worker(worker)
+    POOLED_WORKERS.clear()
+
+
+def spawn_worker(key, uid, gid, groups, root_fd):
+    parent = child = None
+    parent_pid = os.getpid()
+    try:
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        pid = os.fork()
+    except OSError as error:
+        for end in (parent, child):
+            if end is not None:
+                end.close()
+        raise Refusal('reader-unavailable', 'launch:' + errno.errorcode.get(error.errno, '?'))
+    if pid == 0:
+        parent.close()
+        worker_main(child, root_fd, uid, gid, groups, parent_pid)
+    child.close()
+    parent.setblocking(False)
+    WORKER_STATS['workerSpawns'] += 1
+    return Worker(pid, parent, key)
+
+
+def acquire_worker(key, uid, gid, groups, root_fd):
+    existing = POOLED_WORKERS.pop(key, None)
+    if existing is not None:
+        if existing.retired:
+            kill_worker(existing, 'workerRetirements')
+        else:
+            dead = False
+            if existing.sock is not None:
+                try:
+                    readable, _, _ = select.select([existing.sock.fileno()], [], [], 0)
+                    dead = bool(readable)
+                except OSError:
+                    dead = True
+            if dead:
+                kill_worker(existing, 'workerDeaths')
+            else:
+                existing.in_flight = True
+                WORKER_STATS['workerReuses'] += 1
+                return existing, True
+    owner = key[0]
+    while True:
+        idle_owner = [w for w in POOLED_WORKERS.values() if w.owner == owner]
+        busy_owner = sum(1 for w in in_flight_workers() if w.owner == owner)
+        if len(idle_owner) + busy_owner < MAX_WORKERS_PER_OWNER or not idle_owner:
+            break
+        kill_worker(idle_owner[0], 'workerEvictions')
+    while len(POOLED_WORKERS) + len(in_flight_workers()) >= MAX_WORKERS and POOLED_WORKERS:
+        _, victim = POOLED_WORKERS.popitem(last=False)
+        kill_worker(victim, 'workerEvictions')
+    worker = spawn_worker(key, uid, gid, groups, root_fd)
+    worker.in_flight = True
+    return worker, False
+
+
+def return_worker(worker):
+    worker.in_flight = False
+    worker.last_used = time.monotonic()
+    if worker.retired or worker.killed:
+        kill_worker(worker, 'workerRetirements' if not worker.killed else None)
+        return
+    if worker.key in POOLED_WORKERS:
+        kill_worker(POOLED_WORKERS.pop(worker.key), 'workerEvictions')
+    idle_owner = [w for w in POOLED_WORKERS.values() if w.owner == worker.owner]
+    while len(idle_owner) >= MAX_WORKERS_PER_OWNER:
+        kill_worker(idle_owner.pop(0), 'workerEvictions')
+    while len(POOLED_WORKERS) >= MAX_WORKERS and POOLED_WORKERS:
+        _, victim = POOLED_WORKERS.popitem(last=False)
+        kill_worker(victim, 'workerEvictions')
+    POOLED_WORKERS[worker.key] = worker
+
+
+def retire_owner(owner):
+    retired = 0
+    for key, worker in list(POOLED_WORKERS.items()):
+        if worker.owner == owner:
+            POOLED_WORKERS.pop(key, None)
+            kill_worker(worker, 'workerRetirements')
+            retired += 1
+    for worker in in_flight_workers():
+        if worker.owner == owner and not worker.retired:
+            worker.retired = True
+            retired += 1
+    return retired
+
+
+def sweep_workers(now=None):
+    now = time.monotonic() if now is None else now
+    for key, worker in list(POOLED_WORKERS.items()):
+        if now - worker.last_used >= WORKER_IDLE_SECONDS:
+            POOLED_WORKERS.pop(key, None)
+            kill_worker(worker, 'workerIdleKills', now)
+
+
 def reap_children():
     for pid in list(CHILDREN):
         try:
@@ -1064,6 +1372,21 @@ def reap_children():
             CHILDREN.pop(pid, None)
 
 
+def pool_request_inputs(pid_fd, root_fd, action, path):
+    uid, gid, groups = process_ids(pid_fd)
+    root_stat = os.fstat(root_fd)
+    root_mount_id = mount_id_of(State.fdinfo_fd, root_fd)
+    mnt_stat = os.stat('ns/mnt', dir_fd=pid_fd)
+    target_fd = os.open('mountinfo', os.O_RDONLY | os.O_CLOEXEC, dir_fd=pid_fd)
+    try:
+        relative = action == 'open' and path is not None and not path.startswith(b'/')
+        cwd_fd = os.open('cwd', O_PATH | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=pid_fd) if relative else None
+    except BaseException:
+        close_quietly(target_fd)
+        raise
+    return uid, gid, groups, root_stat.st_dev, root_stat.st_ino, root_mount_id, (mnt_stat.st_dev, mnt_stat.st_ino), target_fd, cwd_fd
+
+
 class ChildJob:
     action = None
 
@@ -1072,9 +1395,27 @@ class ChildJob:
         self.owner = identity[3]
         self.spec = {'action': self.action, 'path': path, 'start': identity[1], 'mark': identity[2]}
         self.spec.update(spec or {})
-        self.sock, self.child, self.deadline = None, 0, 0.0
+        self.sock, self.child, self.worker, self.deadline = None, 0, None, 0.0
+        self.used_worker = False
+
+    def can_pool(self):
+        return False
 
     def launch(self):
+        if self.can_pool():
+            self.launch_pooled()
+            return
+        self.launch_fork()
+
+    def launch_fork(self):
+        if self.spec.get('privateRoot') is not None:
+            WORKER_STATS['forkPrivateRoot'] += 1
+        elif self.spec.get('trustedBoxScript'):
+            WORKER_STATS['forkTrustedBoxScript'] += 1
+        elif self.action == 'lstat':
+            WORKER_STATS['forkConfirmDeleted'] += 1
+        else:
+            WORKER_STATS['forkFallback'] += 1
         parent = child = None
         try:
             parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
@@ -1095,11 +1436,54 @@ class ChildJob:
         CHILDREN[pid] = [self.owner, None, self]
         RUNNING[parent.fileno()] = self
 
+    def launch_pooled(self):
+        target_fd = cwd_fd = None
+        try:
+            uid, gid, groups, root_dev, root_ino, root_mount_id, mnt_ns_id, target_fd, cwd_fd = pool_request_inputs(
+                self.pid_fd, self.root_fd, self.action, self.path)
+            require_identity(self.pid_fd, self.identity[1], self.identity[2])
+            key = (self.owner, root_dev, root_ino, root_mount_id, mnt_ns_id, uid, gid, tuple(groups))
+            req = {'action': self.action, 'isB64': True,
+                   'path': base64.b64encode(self.path).decode('ascii') if self.path is not None else None}
+            if self.action == 'dirmode':
+                req['dev'] = self.spec['dev']
+                req['ino'] = self.spec['ino']
+                req['mountId'] = self.spec['mountId']
+            data = json.dumps(req, separators=(',', ':')).encode('utf-8')
+            send_fds = [target_fd, cwd_fd] if cwd_fd is not None else [target_fd]
+            ancillary = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', send_fds))]
+            for attempt in range(2):
+                worker, reused = acquire_worker(key, uid, gid, groups, self.root_fd)
+                try:
+                    worker.sock.sendmsg([data], ancillary)
+                    break
+                except OSError:
+                    kill_worker(worker, 'workerDeaths')
+                    if not reused or attempt == 1:
+                        raise Refusal('reader-unavailable', 'worker-send')
+            self.worker = worker
+            self.used_worker = True
+            self.sock = worker.sock
+            self.deadline = time.monotonic() + CHILD_SECONDS
+            RUNNING[worker.sock.fileno()] = self
+        except (Refusal, OSError) as error:
+            self.expire(error if isinstance(error, Refusal) else refusal(error, missing='exited'))
+        finally:
+            close_quietly(target_fd)
+            close_quietly(cwd_fd)
+
     def stop_child(self):
         """Ends the wait for this child without ever waiting for it: the socket is closed, the
         child is killed (our own, still unreaped child) and keeps its owner's slot until it is
         reaped, or becomes stuck KILL_GRACE_SECONDS after this kill. A child that already exited
         is simply reaped on the next turn and never counts as stuck."""
+        if self.worker is not None:
+            if self.sock is not None:
+                RUNNING.pop(self.sock.fileno(), None)
+                self.sock = None
+            kill_worker(self.worker)
+            self.worker = None
+            return
         if self.sock is not None:
             RUNNING.pop(self.sock.fileno(), None)
             self.sock.close()
@@ -1127,6 +1511,44 @@ class ChildJob:
                 received.frombytes(payload[:len(payload) - len(payload) % received.itemsize])
                 fds.extend(received)
         RUNNING.pop(self.sock.fileno(), None)
+        if self.worker is not None:
+            self.sock = None
+            worker, self.worker = self.worker, None
+            pid = worker.pid
+            try:
+                if not data:
+                    kill_worker(worker, 'workerDeaths')
+                    try:
+                        done, status = os.waitpid(pid, os.WNOHANG)
+                    except ChildProcessError:
+                        done, status = 0, 0
+                    if done:
+                        CHILDREN.pop(pid, None)
+                    alarmed = bool(done) and child_ended_by_alarm(status)
+                    raise Refusal('timeout' if alarmed else 'reader-unavailable', 'child-ended')
+                if flags & socket.MSG_CTRUNC or len(fds) > 1:
+                    kill_worker(worker, 'workerDeaths')
+                    raise Refusal('reader-unavailable', 'bad-child-message')
+                try:
+                    result = json.loads(data)
+                except ValueError:
+                    kill_worker(worker, 'workerDeaths')
+                    raise Refusal('reader-unavailable', 'bad-child-message')
+                if not isinstance(result, dict):
+                    kill_worker(worker, 'workerDeaths')
+                    raise Refusal('reader-unavailable', 'bad-child-message')
+                expected_fds = 1 if (self.action == 'open' and result.get('ok') is True) else 0
+                if len(fds) != expected_fds:
+                    kill_worker(worker, 'workerDeaths')
+                    raise Refusal('reader-unavailable', 'bad-child-message')
+                return_worker(worker)
+                if result.get('ok') is not True:
+                    raise Refusal(result.get('code'), result.get('reason'))
+            except BaseException:
+                for fd in fds:
+                    close_quietly(fd)
+                raise
+            return result, (fds[0] if fds else None)
         self.sock.close()
         self.sock = None
         pid, self.child = self.child, 0  # it exits by itself; reap_children collects it without waiting
@@ -1220,6 +1642,9 @@ class ScriptJob(ChildJob):
                           {'trustedBoxScript': trusted_box_script, 'privateRoot': private_root})
         self.reserved = True
 
+    def can_pool(self):
+        return self.spec.get('privateRoot') is None and not self.spec.get('trustedBoxScript')
+
     def complete(self, result, path_fd):
         fd = None
         try:
@@ -1267,7 +1692,16 @@ class ExecutableJob(ChildJob):
                           {'dev': info.st_dev, 'ino': info.st_ino, 'mountId': mount['id'], 'privateRoot': private_root})
         self.fd, self.info, self.mount = fd, info, mount
 
+    def can_pool(self):
+        return self.spec.get('privateRoot') is None
+
     def complete(self, result, fd):
+        if self.used_worker:
+            try:
+                require_identity(self.pid_fd, self.identity[1], self.identity[2])
+            except (Refusal, OSError) as error:
+                self.failed(error if isinstance(error, Refusal) else refusal(error, missing='exited'))
+                return
         dww = result.get('dirWorldWritable')
         identity = result.get('bindIdentity')
         if isinstance(identity, dict) and identity.get('mountId') == self.mount['id'] \
@@ -1538,6 +1972,10 @@ def dispatch(request, rid):
         if job is not None:
             job.cancel()
         return answer(rid)
+    if op == 'retireOwner':
+        return answer(rid, retired=retire_owner(need_owner(request)))
+    if op == 'stats':
+        return answer(rid, **WORKER_STATS, pooledWorkers=len(POOLED_WORKERS), runningJobs=len(RUNNING), unreapedChildren=len(CHILDREN))
     if len(PENDING) >= MAX_PENDING:
         raise Refusal('reader-unavailable', 'busy')
     if op == 'echo':
@@ -1547,7 +1985,7 @@ def dispatch(request, rid):
         paths = request_paths(request, 'paths', 8)
         require_platform()
         own_text = read_small(State.proc_fd, 'self/mountinfo', MAX_PROC_FILE)
-        return answer(rid, ownTableHash=hashlib.sha256(own_text).hexdigest(), entries=resolve_mount_sources(paths, own_text))
+        return answer(rid, ownTableHash=mount_projection_with_hash(own_text)[2], entries=resolve_mount_sources(paths, own_text))
     if op == 'describeProcessMounts':
         pid = need_int(request, 'pid', 1, MAX_PID)
         start = need_digits(request, 'start')
@@ -1570,7 +2008,7 @@ def dispatch(request, rid):
             if identity_of(read_small(pid_fd, 'stat')) != before:
                 raise Refusal('identity-changed', 'start-or-mark')
             return answer(rid, identity={'pid': pid, 'start': start}, root=root, entries=entries,
-                          ownTableHash=hashlib.sha256(own_text).hexdigest())
+                          ownTableHash=mount_projection_with_hash(own_text)[2])
         finally:
             close_quietly(root_fd)
             close_quietly(pid_fd)
@@ -1662,6 +2100,7 @@ def service_children():
     finish_answered()
     reap_children()
     now = time.monotonic()
+    sweep_workers(now)
     for job in list(RUNNING.values()):
         if now >= job.deadline:
             job.expire(Refusal('timeout', 'child-deadline'))
@@ -1675,11 +2114,15 @@ def service_children():
             job.launch()
 
 
-def loop_timeout():
+def loop_timeout(now=None):
     if GENERATORS:
         return 0
     if RUNNING or CHILD_QUEUE or dying_children():
         return 0.05
+    if POOLED_WORKERS:
+        now = time.monotonic() if now is None else now
+        earliest = min(w.last_used + WORKER_IDLE_SECONDS for w in POOLED_WORKERS.values())
+        return min(1.0, max(0.05, earliest - now))
     return 1.0 if CHILDREN else None
 
 
@@ -1720,7 +2163,14 @@ def main():
     buffered = b''
     while True:
         service_children()
-        readable, _, _ = select.select([0] + list(RUNNING), [], [], loop_timeout())
+        idle_fds = [w.sock.fileno() for w in POOLED_WORKERS.values() if w.sock is not None]
+        readable, _, _ = select.select([0] + list(RUNNING) + idle_fds, [], [], loop_timeout())
+        if readable:
+            rset = set(readable)
+            for w in list(POOLED_WORKERS.values()):
+                if w.sock is not None and w.sock.fileno() in rset:
+                    POOLED_WORKERS.pop(w.key, None)
+                    kill_worker(w, 'workerDeaths')
         for fd in readable:
             if fd != 0 and fd in RUNNING:
                 RUNNING[fd].finish()
@@ -1744,6 +2194,7 @@ def shutdown():
     # the kernel cannot hold up the exit (it is reaped by whoever inherits it).
     for job in list(RUNNING.values()):
         job.stop_child()
+    kill_all_workers()
 
 
 if __name__ == '__main__':
