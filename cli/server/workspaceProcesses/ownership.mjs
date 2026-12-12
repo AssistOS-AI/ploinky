@@ -112,7 +112,7 @@ export function resolveOwners({
         if (!pendingSince.has(ns)) pendingSince.set(ns, now);
         namespaceOwner.set(ns, { kind: now - pendingSince.get(ns) > pendingMs ? 'unknown' : 'pending', container: null, first });
     }
-    for (const ns of [...pendingSince.keys()]) if (!candidates.has(ns)) pendingSince.delete(ns);
+    for (const ns of pendingSince.keys()) if (!candidates.has(ns)) pendingSince.delete(ns);
     const boxFirst = table.get(boxFirstPid);
     const owners = new Map();
     for (const entry of table.values()) owners.set(entry.pid, ownerOf(entry));
@@ -124,7 +124,7 @@ export function resolveOwners({
         const direct = entry.ns ? byNamespace.get(entry.ns) : null;
         if (direct) return { kind: 'agent', container: direct, nested: false, origin };
         if (!facts.complete) {
-            const previous = previousOwners.get(`${entry.pid}:${entry.start}`);
+            const previous = previousOwners.get(entry.key || `${entry.pid}:${entry.start}`);
             if (previous) return previous;
         }
         if (!entry.ns) {

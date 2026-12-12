@@ -129,6 +129,15 @@ export function createReaderGate({
             handleOwner.delete(handle);
             return run(owner, () => reader.release(handle), { priority: true });
         },
+        async releaseMany(handles) {
+            if (!Array.isArray(handles) || !handles.length) return;
+            const owner = ownerOfHandle(handles[0]);
+            for (const handle of handles) handleOwner.delete(handle);
+            if (typeof reader.releaseMany === 'function') {
+                return run(owner, () => reader.releaseMany(handles), { priority: true });
+            }
+            for (const handle of handles) await run(owner, () => reader.release(handle), { priority: true });
+        },
         stats: () => ({ active, queued: [...queues.values()].reduce((sum, queue) => sum + queue.length, 0), peak }),
     };
 }

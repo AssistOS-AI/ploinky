@@ -81,20 +81,37 @@ export function parseStatLine(text) {
     const close = source.lastIndexOf(')');
     if (open < 1 || close < open) return null;
     const pid = Number(source.slice(0, open).trim());
-    const rest = source.slice(close + 2).trim().split(' ');
-    if (!Number.isSafeInteger(pid) || rest.length < 26) return null;
-    const field = (number) => rest[number - 3];
-    const ppid = Number(field(4));
-    const utime = Number(field(14));
-    const stime = Number(field(15));
-    const start = Number(field(22));
-    const rssPages = Number(field(24));
-    const startStack = field(28);
-    if (![ppid, utime, stime, start, rssPages].every(Number.isSafeInteger) || !/^\d+$/.test(startStack)) return null;
+    if (!Number.isSafeInteger(pid)) return null;
+    let index = close + 2;
+    const len = source.length;
+    let fieldNum = 3;
+    let state = '';
+    let ppid = NaN;
+    let utime = NaN;
+    let stime = NaN;
+    let start = NaN;
+    let rssPages = NaN;
+    let startStack = '';
+    while (index < len && fieldNum <= 28) {
+        while (index < len && source.charCodeAt(index) === 32) index += 1;
+        if (index >= len) break;
+        const startPos = index;
+        while (index < len && source.charCodeAt(index) > 32) index += 1;
+        if (startPos === index) break;
+        if (fieldNum === 3) state = source.slice(startPos, index);
+        else if (fieldNum === 4) ppid = Number(source.slice(startPos, index));
+        else if (fieldNum === 14) utime = Number(source.slice(startPos, index));
+        else if (fieldNum === 15) stime = Number(source.slice(startPos, index));
+        else if (fieldNum === 22) start = Number(source.slice(startPos, index));
+        else if (fieldNum === 24) rssPages = Number(source.slice(startPos, index));
+        else if (fieldNum === 28) startStack = source.slice(startPos, index);
+        fieldNum += 1;
+    }
+    if (fieldNum <= 28 || ![ppid, utime, stime, start, rssPages].every(Number.isSafeInteger) || !/^\d+$/.test(startStack)) return null;
     return {
         pid,
         comm: source.slice(open + 1, close),
-        state: field(3),
+        state,
         ppid,
         utime,
         stime,
@@ -139,7 +156,19 @@ export function createProcfs({ root = '/proc', fs = defaultProcFs, onRead = () =
     // The last status line of each process (its bytes) and what it parsed to: a line that did not change gives the same object
     // back, and a string is made only when the bytes differ. One buffer serves every read.
     const statMemo = new Map();
+    const listedPids = new Set();
     const scratch = Buffer.allocUnsafe(4096);
+    function isPidDir(name) {
+        const len = name.length;
+        if (!len) return false;
+        const first = name.charCodeAt(0);
+        if (first < 49 || first > 57) return false;
+        for (let i = 1; i < len; i += 1) {
+            const ch = name.charCodeAt(i);
+            if (ch < 48 || ch > 57) return false;
+        }
+        return true;
+    }
     // The status line of a process is read through a descriptor that is opened once and kept, instead of open, read and
     // close at every poll. At most `heldLimit` are kept; past it, or when one cannot be opened, the line is read the
     // old way. A descriptor that fails in any way is closed and the line is read by path again at once, which says
@@ -159,7 +188,7 @@ export function createProcfs({ root = '/proc', fs = defaultProcFs, onRead = () =
         statFiles.delete(pid);
         fs.closeFile(held);
     }
-    function readStatInto(pid, path) {
+    function readStatInto(pid) {
         const held = statFiles.get(pid);
         if (held !== undefined) {
             try {
@@ -168,6 +197,7 @@ export function createProcfs({ root = '/proc', fs = defaultProcFs, onRead = () =
             } catch { /* gone, or a failed descriptor: dropped below, and the path says which */ }
             dropStatFile(pid);
         }
+        const path = at(pid, 'stat');
         if (statFiles.size >= heldLimitOf()) return fs.readInto(path, scratch);
         let fd;
         try {
@@ -204,25 +234,37 @@ export function createProcfs({ root = '/proc', fs = defaultProcFs, onRead = () =
         listPids() {
             onRead('list', 0);
             const pids = [];
-            for (const name of fs.readdirSync(root)) if (/^[1-9]\d*$/.test(name)) pids.push(Number(name));
-            const listed = new Set(pids);
-            for (const pid of statMemo.keys()) if (!listed.has(pid)) statMemo.delete(pid);
-            for (const pid of statFiles.keys()) if (!listed.has(pid)) dropStatFile(pid);
+            listedPids.clear();
+            for (const name of fs.readdirSync(root)) {
+                if (!isPidDir(name)) continue;
+                const pid = Number(name);
+                pids.push(pid);
+                listedPids.add(pid);
+            }
+            for (const pid of statMemo.keys()) if (!listedPids.has(pid)) statMemo.delete(pid);
+            for (const pid of statFiles.keys()) if (!listedPids.has(pid)) dropStatFile(pid);
             return pids;
         },
         readStat: (pid) => guardedSync('stat', pid, () => {
-            const path = at(pid, 'stat');
-            const used = readStatInto(pid, path);
+            const used = readStatInto(pid);
             // A line that fills the buffer may be cut: it is read again whole, the slow way.
             if (used >= scratch.length) {
-                const stat = parseStatLine(String(fs.readFileSync(path)));
+                const stat = parseStatLine(String(fs.readFileSync(at(pid, 'stat'))));
                 statMemo.delete(pid);
                 return stat;
             }
             const known = statMemo.get(pid);
-            if (known && known.bytes.length === used && known.bytes.compare(scratch, 0, used) === 0) return known.stat;
+            if (known && known.length === used && known.bytes.compare(scratch, 0, used, 0, used) === 0) return known.stat;
             const stat = parseStatLine(scratch.toString('utf8', 0, used));
-            if (stat) statMemo.set(pid, { bytes: Buffer.from(scratch.subarray(0, used)), stat });
+            if (stat) {
+                if (known && used <= known.bytes.length) {
+                    scratch.copy(known.bytes, 0, 0, used);
+                    known.length = used;
+                    known.stat = stat;
+                } else {
+                    statMemo.set(pid, { bytes: Buffer.from(scratch.subarray(0, used)), length: used, stat });
+                }
+            }
             return stat;
         }),
         readStatFresh: (pid) => guardedSync('stat', pid, () => {

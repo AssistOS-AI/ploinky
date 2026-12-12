@@ -10,7 +10,7 @@ import {
 export function createDeepCheck({ procfs, reader, fingerprints, config, isLive, readDetails, confirmDeleted, emit, emitDegraded, budgetFor, digestFor = () => null }) {
     async function withExecutableHandle(prog, action, current) {
         const entry = prog.files.exe ? fingerprints.heldEntry(prog.files.exe.handleKey) : null;
-        if (entry) {
+        if (entry && !entry.shared) {
             const unpin = fingerprints.pin(prog.files.exe.handleKey);
             if (unpin) {
                 try { return await action(entry.handle); } finally { unpin(); }
@@ -111,15 +111,18 @@ export function createDeepCheck({ procfs, reader, fingerprints, config, isLive, 
         if (prog.announced) emit('changed', { id: programId(prog), what: 'arguments', count, program: publicProgram(prog) }, prog.ownerKey);
     }
 
-    async function deepCheck(prog, t) {
+    async function deepCheck(prog, t, { preVerified = false } = {}) {
         const gen = prog.gen;
         const version = prog.detailsVersion;
         const commandEpoch = prog.commandEpoch;
         const identity = { pid: prog.pid, start: prog.start, startStack: prog.startStack };
-        const current = () => isLive(prog) && !prog.exited && prog.gen === gen
-            && prog.detailsVersion === version && prog.commandEpoch === commandEpoch && sameProcess(procfs, identity);
-        const direct = await readDirectDetails(procfs, prog.pid, { identity, active: () => isLive(prog) && !prog.exited, previousUid: prog.uid, previousOwnerId: prog.ownerId, analyze: false });
-        if (!direct || !current()) return;
+        const stateValid = () => isLive(prog) && !prog.exited && prog.gen === gen
+            && prog.detailsVersion === version && prog.commandEpoch === commandEpoch;
+        const current = () => stateValid() && sameProcess(procfs, identity);
+        const direct = await readDirectDetails(procfs, prog.pid, {
+            identity, preVerified, active: () => isLive(prog) && !prog.exited, previousUid: prog.uid, previousOwnerId: prog.ownerId, analyze: false,
+        });
+        if (!direct || !stateValid()) return;
         prog.lastDeepAt = t;
         prog.uid = direct.uid;
         prog.ownerId = direct.ownerId;
@@ -130,8 +133,10 @@ export function createDeepCheck({ procfs, reader, fingerprints, config, isLive, 
             void readDetails(prog).catch(() => {});
             return;
         }
-        if (direct.linkText !== prog.exe.linkText) await checkExecutable(prog, direct, current);
-        if (!current()) return;
+        if (direct.linkText !== prog.exe.linkText) {
+            await checkExecutable(prog, direct, current);
+            if (!current()) return;
+        }
         if (direct.digest !== prog.cmdDigest) {
             prog.argChanges += 1;
             prog.cmdDigest = direct.digest;

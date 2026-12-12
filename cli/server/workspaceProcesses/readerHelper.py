@@ -39,7 +39,10 @@ What is read, and with whose rights:
   `getppid()`, arms `ITIMER_REAL` only around one request (disarming it afterwards), resolves
   paths with `openat2(RESOLVE_NO_MAGICLINKS)` and resets its working directory to `/` after
   relative lookups. Requests with `privateRoot`, `trustedBoxScript`, or `confirmDeleted` stay
-  on a one-shot forked child with the same containment.
+  on a short-lived one-shot forked child (without the pooled-worker `PR_SET_PDEATHSIG` /
+  `PR_SET_DUMPABLE(0)` / `getppid()` sequence; bounded by `ITIMER_REAL` and `os._exit(0)`),
+  while the parent holds the target's `cwd` `O_PATH` descriptor only across `SCM_RIGHTS`
+  handoff for relative script lookups and closes it immediately in `finally`.
 - Opens targeting one of this helper's own live unreaped children (verified against
   `OWN_CHILDREN` by `(pid, start)` and matching `/proc/self/exe` device and inode) are answered
   from the helper's own identity instead of entering the child's chrooted root. Healthy idle
@@ -124,6 +127,7 @@ CAP_VERSION_3 = 0x20080522
 MAX_WORKERS = 16
 MAX_WORKERS_PER_OWNER = 2
 WORKER_IDLE_SECONDS = 60.0
+REUSE_HANDLE_MAX_AGE = 40.0
 FRAME_J, FRAME_D, FRAME_E = 0x4A, 0x44, 0x45
 CODES = frozenset([
     'identity-changed', 'permission', 'not-regular', 'pseudo-fs', 'untrusted-fs', 'outside-root',
@@ -143,7 +147,7 @@ REQUEST_KEYS = {
     'ping': {'id', 'op'},
     'echo': {'id', 'op', 'data', 'frame'},
     'cancel': {'id', 'op', 'target'},
-    'openExecutable': {'id', 'op', 'pid', 'start', 'mark', 'owner', 'privateRoot'},
+    'openExecutable': {'id', 'op', 'pid', 'start', 'mark', 'owner', 'privateRoot', 'reuseHeld'},
     'openScript': {'id', 'op', 'pid', 'start', 'mark', 'path', 'owner', 'trustedBoxScript', 'privateRoot'},
     'resolveMountSources': {'id', 'op', 'paths'},
     'describeProcessMounts': {'id', 'op', 'pid', 'start', 'targets'},
@@ -151,6 +155,7 @@ REQUEST_KEYS = {
     'fingerprint': {'id', 'op', 'handle', 'maxBytes'},
     'read': {'id', 'op', 'handle', 'offset', 'length', 'maxBytes'},
     'release': {'id', 'op', 'handle'},
+    'releaseMany': {'id', 'op', 'handles'},
     'retireOwner': {'id', 'op', 'owner'},
     'stats': {'id', 'op'},
 }
@@ -248,6 +253,7 @@ class State:
 
 
 HANDLES = {}
+REUSABLE_HANDLES = {}  # (owner, dev, ino, size, mtime_ns, ctime_ns) -> hid
 PENDING = {}
 GENERATORS = OrderedDict()
 CHILD_QUEUE = deque()
@@ -270,12 +276,18 @@ WORKER_STATS = {
 
 
 class Handle:
-    __slots__ = ('fd', 'pid', 'start', 'mark', 'owner', 'dev', 'ino')
+    __slots__ = ('fd', 'pid', 'start', 'mark', 'owner', 'dev', 'ino', 'size', 'mtime_ns', 'ctime_ns', 'created_at', 'reusable', 'reuse_key')
 
-    def __init__(self, fd, identity, info):
+    def __init__(self, fd, identity, info, reusable=False):
         self.fd = fd
         self.pid, self.start, self.mark, self.owner = identity
         self.dev, self.ino = info.st_dev, info.st_ino
+        self.size = info.st_size
+        self.mtime_ns = info.st_mtime_ns
+        self.ctime_ns = info.st_ctime_ns
+        self.created_at = time.monotonic()
+        self.reusable = bool(reusable)
+        self.reuse_key = (self.owner, self.dev, self.ino, self.size, self.mtime_ns, self.ctime_ns) if reusable else None
 
 
 def refusal(error, missing='not-regular'):
@@ -742,20 +754,49 @@ def reserve_handle():
     State.reserved += 1
 
 
-def register(fd, identity, info):
-    hid = State.next_handle
-    State.next_handle += 1
-    State.reserved -= 1
-    HANDLES[hid] = Handle(fd, identity, info)
+def unregister_handle(hid):
+    handle = HANDLES.pop(hid, None)
+    if handle is None:
+        return None
+    if handle.reuse_key is not None and REUSABLE_HANDLES.get(handle.reuse_key) == hid:
+        REUSABLE_HANDLES.pop(handle.reuse_key, None)
+    close_quietly(handle.fd)  # on an accepted file system only
+    return handle
+
+
+def find_reusable_handle(owner, info, now=None):
+    key = (owner, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    hid = REUSABLE_HANDLES.get(key)
+    if hid is None:
+        return None
+    handle = HANDLES.get(hid)
+    if handle is None or not handle.reusable:
+        REUSABLE_HANDLES.pop(key, None)
+        return None
+    now = time.monotonic() if now is None else now
+    if now - handle.created_at >= REUSE_HANDLE_MAX_AGE:
+        if REUSABLE_HANDLES.get(key) == hid:
+            REUSABLE_HANDLES.pop(key, None)
+        return None
     return hid
 
 
-def publish(rid, fd, identity, info, mount, dww):
+def register(fd, identity, info, reusable=False):
+    hid = State.next_handle
+    State.next_handle += 1
+    State.reserved -= 1
+    handle = Handle(fd, identity, info, reusable=reusable)
+    HANDLES[hid] = handle
+    if handle.reuse_key is not None:
+        REUSABLE_HANDLES[handle.reuse_key] = hid
+    return hid
+
+
+def publish(rid, fd, identity, info, mount, dww, reusable=False):
     """Registers a handle and answers; a handle whose answer could not be sent is closed."""
-    hid = register(fd, identity, info)
+    hid = register(fd, identity, info, reusable=reusable)
     if not answer(rid, **opened(hid, info, mount, dww)):
-        del HANDLES[hid]
-        close_quietly(fd)
+        unregister_handle(hid)
 
 
 # The forked child --------------------------------------------------------------------------
@@ -1752,10 +1793,11 @@ class ScriptJob(ChildJob):
 class ExecutableJob(ChildJob):
     action = 'dirmode'
 
-    def __init__(self, rid, pid_fd, root_fd, identity, link, fd, info, mount, private_root=None):
+    def __init__(self, rid, pid_fd, root_fd, identity, link, fd, info, mount, private_root=None, reuse_held=False):
         ChildJob.__init__(self, rid, pid_fd, root_fd, identity, link,
                           {'dev': info.st_dev, 'ino': info.st_ino, 'mountId': mount['id'], 'privateRoot': private_root})
         self.fd, self.info, self.mount = fd, info, mount
+        self.reuse_held = bool(reuse_held) and private_root is None and (link is None or not link.endswith(b' (deleted)'))
 
     def can_pool(self):
         return self.spec.get('privateRoot') is None
@@ -1801,6 +1843,15 @@ class ExecutableJob(ChildJob):
 
     def publish(self, dww):
         fd, self.fd = self.fd, None
+        if self.reuse_held:
+            existing = find_reusable_handle(self.identity[3], self.info)
+            if existing is not None:
+                close_quietly(fd)
+                State.reserved -= 1
+                answer(self.rid, **opened(existing, self.info, self.mount, dww), reusedHandle=True)
+                return
+            publish(self.rid, fd, self.identity, self.info, self.mount, dww, reusable=True)
+            return
         publish(self.rid, fd, self.identity, self.info, self.mount, dww)
 
     def cleanup(self):
@@ -1885,7 +1936,7 @@ def enqueue(job):
     CHILD_QUEUE.append(job)
 
 
-def open_executable(rid, pid, start, mark, owner, private_root=None):
+def open_executable(rid, pid, start, mark, owner, private_root=None, reuse_held=False):
     reserve_handle()
     pid_fd = root_fd = path_fd = fd = None
     try:
@@ -1925,7 +1976,7 @@ def open_executable(rid, pid, start, mark, owner, private_root=None):
         State.reserved -= 1
         raise
     close_quietly(path_fd)
-    job = ExecutableJob(rid, pid_fd, root_fd, identity, link, fd, info, mount, private_root)
+    job = ExecutableJob(rid, pid_fd, root_fd, identity, link, fd, info, mount, private_root, reuse_held=reuse_held)
     if stalled(owner) or (link is None and private_root is None):
         try:
             if private_root is not None:
@@ -2038,6 +2089,8 @@ def dispatch(request, rid):
         actual_keys.add('trustedBoxScript')
     if op in ('openExecutable', 'openScript') and 'privateRoot' not in actual_keys:
         actual_keys.add('privateRoot')
+    if op == 'openExecutable' and 'reuseHeld' not in actual_keys:
+        actual_keys.add('reuseHeld')
     if keys is None or actual_keys != keys:
         raise Refusal('invalid-request', 'shape')
     if op == 'ping':
@@ -2099,7 +2152,10 @@ def dispatch(request, rid):
             raise Refusal('invalid-request', 'privateRoot')
         require_platform()
         if path is None:
-            return open_executable(rid, pid, start, mark, owner, private_root)
+            reuse_held = request.get('reuseHeld', False)
+            if type(reuse_held) is not bool:
+                raise Refusal('invalid-request', 'reuseHeld')
+            return open_executable(rid, pid, start, mark, owner, private_root, reuse_held=reuse_held)
         if type(request.get('trustedBoxScript', False)) is not bool:
             raise Refusal('invalid-request', 'trustedBoxScript')
         return open_script(rid, pid, start, mark, path, owner, request.get('trustedBoxScript', False), private_root)
@@ -2109,9 +2165,19 @@ def dispatch(request, rid):
         return confirm_deleted(rid, need_handle(request)[1], link)
     if op == 'release':
         require_platform()
-        hid, handle = need_handle(request)
-        del HANDLES[hid]
-        close_quietly(handle.fd)  # on an accepted file system only
+        hid, _ = need_handle(request)
+        unregister_handle(hid)
+        return answer(rid)
+    if op == 'releaseMany':
+        require_platform()
+        raw_handles = request.get('handles')
+        if not isinstance(raw_handles, list) or len(raw_handles) > MAX_HANDLES:
+            raise Refusal('invalid-request', 'handles')
+        for hid in raw_handles:
+            if type(hid) is not int or not 1 <= hid <= 2 ** 53:
+                raise Refusal('invalid-request', 'handles')
+        for hid in raw_handles:
+            unregister_handle(hid)
         return answer(rid)
     max_bytes = need_int(request, 'maxBytes', 0, MAX_BYTES)
     if op == 'fingerprint':

@@ -320,7 +320,7 @@ test('cost 4: unchanged programs use one table read plus bounded identity checks
         const sent = rig.batch.batches.slice(batchesBefore);
         assert.ok(sent.length <= 1, `at most one batch message, saw ${sent.length}`);
         const due = sent.flat().length;
-        assert.equal(syncBy.stat, total + 4 * due, 'one table read per process and four identity reads per due deep check');
+        assert.equal(syncBy.stat, total + due, 'one table read per process and one post-read identity guard per due deep check');
         assert.ok(classSizes.has(due), `${due} command lines are due in this poll, a fifth of the programs`);
         assert.equal(syncBy.exe || 0, due, 'the executable link is read exactly with its command line');
         assert.equal(syncBy.owner || 0, due, 'one status call of the process directory notices a changed user id, only for the programs that are due');
@@ -552,4 +552,94 @@ test('Slice 1: sampler retires exact readerLabel on switch-off, container replac
     rig.proc.remove(300);
     await rig.tick(1000);
     assert.deepEqual(rig.reader.retiredOwners, ['repo/beta#300:3000']);
+});
+
+test('Slice 2 (S2-4): deepCheck skips redundant pre-read stat when preVerified while keeping reuse guards and keeping link-change guard', async () => {
+    const statCalls = [];
+    const rig = await rigWithPolicy({
+        deps: { onProcRead: (kind, pid) => { if (kind === 'stat') statCalls.push(pid); } },
+    });
+    const alpha = rig.addAgent('repo/alpha', { firstPid: 100 });
+    alpha.spawn(105, { comm: 'sleep', exe: '/usr/bin/sleep', args: ['sleep', '1'] });
+    await rig.open();
+    // Advance past deepIntervalMs (5000ms) with a known live PID 105
+    statCalls.length = 0;
+    for (let i = 0; i < 5; i += 1) await rig.tick(1000);
+    // Count stats across 5 ticks of unchanged pid 100 + 105:
+    // Each tick builds table once (2 stats) and only ONE 5s deepCheck runs for 100 and 105:
+    // pre-Slice2 ran 4 stats per deepCheck PID (8 extra stats/5s = 18 total); Slice 2 runs 1 per deepCheck PID (12 total).
+    assert.ok(statCalls.filter((p) => p === 105).length <= 6, `expected <= 6 stats (5 table + 1 post-read guard) for pid 105, got ${statCalls.filter((p) => p === 105).length}`);
+
+    // Now simulate pid reuse during readDirectDetails inside deepCheck: startStack mutates mid-read -> must reject!
+    const { readDirectDetails } = await import('../../cli/server/workspaceProcesses/programState.mjs');
+    const procfsMut = {
+        readStat(pid) { return { pid, ppid: 100, start: 1000, startStack: pid === 105 ? '9999' : '1' }; },
+        async readCmdlineDigest() { return { digest: 'd1', overLimit: false }; },
+        async readExeLink() { return '/usr/bin/sleep'; },
+        readOwnerId() { return 0; },
+        async readUid() { return 0; },
+    };
+    const rejected = await readDirectDetails(procfsMut, 105, {
+        identity: { pid: 105, start: 1000, startStack: '281474000000000' },
+        analyze: false,
+        preVerified: true,
+    });
+    assert.equal(rejected, null, 'post-read sameProcess guard must still reject mutated identity even with preVerified: true');
+});
+
+test('Slice 2 (S2-3): release-on-hit sends zero release RPCs on churn and still resolves exited process file bytes', async () => {
+    const rig = await rigWithPolicy();
+    const alpha = rig.addAgent('repo/alpha', { firstPid: 100 });
+    const origOpen = rig.reader.openExecutable;
+    const seenByOwner = new Map();
+    const releaseManyCalls = [];
+    rig.reader.releaseMany = async (handles) => {
+        releaseManyCalls.push([...handles]);
+        for (const h of handles) rig.reader.released.push(h);
+    };
+    rig.reader.openExecutable = async (req, guard) => {
+        const res = await origOpen(req, guard);
+        const reuseKey = `${req.owner}:${res.inode}`;
+        if (req.reuseHeld && seenByOwner.has(reuseKey)) {
+            const prev = seenByOwner.get(reuseKey);
+            return { ...res, handle: prev.handle, reusedHandle: true };
+        }
+        seenByOwner.set(reuseKey, res);
+        return res;
+    };
+    alpha.spawn(110, { comm: 'sleep', exe: '/usr/bin/sleep', args: ['sleep', '0.2'] });
+    rig.reader.setExecutable(110, { inode: 555, content: 'ELF-sleep-binary' });
+    await rig.open();
+    assert.equal(rig.reader.released.length, 0);
+    const heldBefore111 = rig.inventory.sampler.fingerprints.stats().held;
+
+    // Exit 110 and spawn 111 with the exact same file & owner using reuseHeld
+    rig.proc.remove(110);
+    await rig.tick(1000);
+    alpha.spawn(111, { comm: 'sleep', exe: '/usr/bin/sleep', args: ['sleep', '0.2'] });
+    rig.reader.setExecutable(111, { inode: 555, content: 'ELF-sleep-binary' });
+    await rig.tick(1000);
+    assert.equal(rig.reader.released.length, 0, 'reusedHandle churn must trigger zero release calls');
+
+    // Now exit 111 and immediately resolveFile for exited pid 111 — must still succeed!
+    assert.equal(rig.inventory.sampler.fingerprints.stats().held, heldBefore111, 'reusedHandle churn must not increase held handles');
+    const snap = rig.of('started').find((r) => r.program.pid === 111)?.program;
+    const fpRec = rig.of('fingerprint').find((r) => r.id.pid === 111);
+    const sha256 = snap?.exe?.fingerprint?.sha256 || fpRec?.sha256;
+    assert.ok(sha256, 'pid 111 must receive exe sha256');
+    rig.proc.remove(111);
+    await rig.tick(1000);
+    const resolved = await rig.inventory.resolveFile({
+        id: { pid: 111, start: snap.start, gen: snap.gen },
+        which: 'exe',
+        sha256,
+    });
+    assert.equal(resolved.ok, true, `exited reusedHandle resolveFile failed: ${JSON.stringify(resolved)}`);
+    const chunks = [];
+    for await (const ch of resolved.stream) chunks.push(ch);
+    assert.equal(Buffer.concat(chunks).toString('utf8'), 'ELF-sleep-binary');
+
+    // Advancing past holdMs triggers batched releaseMany once
+    await rig.tick(65_000);
+    assert.ok(releaseManyCalls.length >= 1 && releaseManyCalls[0].length === heldBefore111, 'expiry batches through releaseMany');
 });

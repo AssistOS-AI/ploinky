@@ -449,8 +449,11 @@ export function createSampler(deps) {
 
     // Returns the new program, null when the process is gone, or 'deferred' when the owner's analysis budget for this poll is spent.
     async function discover(entry, owner, t, via) {
-        const direct = await readDirectDetails(via, entry.pid, { identity: entry, active: () => running, budget: budgetFor(owner.key), withholdEngine: owner.kind === 'ploinky', inlineDigest: digestFor(owner.key) });
-        if (!running || !direct || !sameProcess(procfs, entry)) return null;
+        const direct = await readDirectDetails(via, entry.pid, {
+            identity: entry, preVerified: true, active: () => running, budget: budgetFor(owner.key),
+            withholdEngine: owner.kind === 'ploinky', inlineDigest: digestFor(owner.key),
+        });
+        if (!running || !direct) return null;
         if (direct.deferred) return 'deferred';
         const prog = newProgram({ entry, owner, direct, now: t });
         prog.rootId = deps.readRootId && !owner.nested ? deps.readRootId(entry.pid) : null;
@@ -471,7 +474,7 @@ export function createSampler(deps) {
             const again = await readDirectDetails({ ...procfs, readCmdline: async () => cmdline }, prog.pid, {
                 identity, active: () => isLive(prog) && !prog.exited, previousUid: prog.uid, previousOwnerId: prog.ownerId, budget: budgetFor(prog.ownerKey), withholdEngine: prog.ownerKind === 'ploinky', inlineDigest: digestFor(prog.ownerKey),
             });
-            if (!again?.analysis || !isLive(prog) || prog.exited || prog.gen !== gen || prog.commandEpoch !== epoch || !sameProcess(procfs, identity)) return;
+            if (!again?.analysis || !isLive(prog) || prog.exited || prog.gen !== gen || prog.commandEpoch !== epoch) return;
             prog.argChanges = 0;
             deepCheck.adopt(prog, again.analysis, again.digest, now(), 1);
         }, () => {});
@@ -483,7 +486,7 @@ export function createSampler(deps) {
         const epoch = prog.commandEpoch;
         const direct = await readDirectDetails(via, entry.pid, { identity: entry, active: () => isLive(prog) && !prog.exited, budget: budgetFor(prog.ownerKey), withholdEngine: prog.ownerKind === 'ploinky', inlineDigest: digestFor(prog.ownerKey) });
         if (!running || !direct || !isLive(prog) || prog.exited || prog.gen !== gen || prog.detailsVersion !== version
-            || prog.commandEpoch !== epoch || !sameProcess(procfs, entry)) return null;
+            || prog.commandEpoch !== epoch) return null;
         if (direct.deferred) { emitDegraded(prog.ownerKey); return null; }
         // The files of the replaced generation that still waited for the proof get their final answer under its own id.
         settleProofWait(prog, now(), true);
@@ -772,7 +775,7 @@ export function createSampler(deps) {
                 settleProofWait(prog, t);
                 if (!prog.ready || prog.checking || t - prog.lastDeepAt < config.deepIntervalMs) continue;
                 prog.checking = true;
-                deepCheck(prog, t).catch(() => {}).finally(() => { prog.checking = false; });
+                deepCheck(prog, t, { preVerified: true }).catch(() => {}).finally(() => { prog.checking = false; });
             }
             // The details of new programs are waited for only when a snapshot is due, so that it is complete; otherwise each is
             // announced when it is ready.

@@ -49,6 +49,7 @@ export function createFingerprintService({ reader, now, limits = {}, onDegraded 
     const config = { ...FINGERPRINT_LIMITS, ...limits };
     const cache = new Map();
     const held = new Map();
+    const heldByHandle = new Map();
     const jobs = new Map();
     const queue = [];
     const pendingVersions = new Map();
@@ -62,15 +63,33 @@ export function createFingerprintService({ reader, now, limits = {}, onDegraded 
         } catch { /* a reader that is gone has nothing left to release */ }
     }
 
-    function removeHeld(entry) {
-        if (held.get(entry.handleKey) !== entry) return;
+    function releaseHandles(handles) {
+        if (!handles.length) return;
+        if (typeof reader.releaseMany === 'function') {
+            try {
+                Promise.resolve(reader.releaseMany(handles)).catch(() => {});
+            } catch { /* a reader that is gone has nothing left to release */ }
+            return;
+        }
+        for (const handle of handles) releaseHandle(handle);
+    }
+
+    function detachHeld(entry) {
+        if (held.get(entry.handleKey) !== entry) return false;
         held.delete(entry.handleKey);
+        if (heldByHandle.get(entry.handle) === entry) heldByHandle.delete(entry.handle);
+        return true;
+    }
+
+    function removeHeld(entry) {
+        if (!detachHeld(entry)) return;
         releaseHandle(entry.handle);
     }
 
-    function releaseIfIdle(entry) {
+    function releaseIfIdle(entry, batch = null) {
         if (entry.pins > 0) { entry.releaseWhenFree = true; return; }
-        removeHeld(entry);
+        if (!batch) { removeHeld(entry); return; }
+        if (detachHeld(entry)) batch.push(entry.handle);
     }
 
     function evictOldest(owner) {
@@ -95,8 +114,9 @@ export function createFingerprintService({ reader, now, limits = {}, onDegraded 
         const ownedBy = () => [...held.values()].filter((entry) => entry.owners.has(owner)).length;
         while (ownedBy() >= config.maxHeldPerOwner) if (!evictOldest(owner)) return null;
         while (held.size >= config.maxHeld) if (!evictOldest(null)) return null;
-        const entry = { key, handleKey, handle, size, owners: new Set([owner]), acquiredAt: now(), pins: 0, releaseWhenFree: false };
+        const entry = { key, handleKey, handle, size, owners: new Set([owner]), acquiredAt: now(), pins: 0, releaseWhenFree: false, shared: false };
         held.set(handleKey, entry);
+        heldByHandle.set(handle, entry);
         return entry;
     }
 
@@ -207,13 +227,28 @@ export function createFingerprintService({ reader, now, limits = {}, onDegraded 
         track({ info, which, waiter }) {
             const owner = waiter.owner;
             const key = fileKey(info);
-            const handleKey = waiter.handleKey || `${owner}:${info.handle}`;
-            const entry = hold(key, handleKey, info.handle, owner, info.size);
-            if (!entry) {
-                releaseHandle(info.handle);
-                onDegraded({ reason: 'handles', owner });
-                waiter.deliver({ unavailable: 'queue-full', reason: 'too many files held open' });
-                return { key, handleKey: null, handle: null };
+            let entry;
+            let handleKey;
+            if (info.reusedHandle) {
+                const reused = heldByHandle.get(info.handle);
+                if (!reused || reused.key !== key || !reused.owners.has(owner)) {
+                    const cached = cache.get(key);
+                    if (cached) { waiter.deliver(cached); return { key, handleKey: null, handle: null }; }
+                    waiter.deliver({ unavailable: 'queue-full', reason: 'file handle no longer held' });
+                    return { key, handleKey: null, handle: null };
+                }
+                reused.shared = true;
+                entry = reused;
+                handleKey = reused.handleKey;
+            } else {
+                handleKey = waiter.handleKey || `${owner}:${info.handle}`;
+                entry = hold(key, handleKey, info.handle, owner, info.size);
+                if (!entry) {
+                    releaseHandle(info.handle);
+                    onDegraded({ reason: 'handles', owner });
+                    waiter.deliver({ unavailable: 'queue-full', reason: 'too many files held open' });
+                    return { key, handleKey: null, handle: null };
+                }
             }
             const maxBytes = sizeLimitFor(which, config);
             if (info.size > maxBytes) {
@@ -274,18 +309,22 @@ export function createFingerprintService({ reader, now, limits = {}, onDegraded 
                 if (pendingVersions.get(job.groupKey) === job) pendingVersions.delete(job.groupKey);
                 unpin(job.entry);
             }
+            const batch = [];
             for (const entry of [...held.values()]) {
                 if (!entry.owners.delete(owner)) continue;
-                if (entry.owners.size === 0) releaseIfIdle(entry);
+                if (entry.owners.size === 0) releaseIfIdle(entry, batch);
             }
+            releaseHandles(batch);
             budget.delete(owner);
         },
         // Handles are released 60 seconds after they were taken, unless a read still uses them.
         sweep() {
             const at = now();
+            const batch = [];
             for (const entry of [...held.values()]) {
-                if (at - entry.acquiredAt >= config.holdMs) releaseIfIdle(entry);
+                if (at - entry.acquiredAt >= config.holdMs) releaseIfIdle(entry, batch);
             }
+            releaseHandles(batch);
         },
         closeAll() {
             cache.clear();
@@ -294,7 +333,9 @@ export function createFingerprintService({ reader, now, limits = {}, onDegraded 
             queue.length = 0;
             jobs.clear();
             pendingVersions.clear();
-            for (const entry of [...held.values()]) removeHeld(entry);
+            const batch = [];
+            for (const entry of [...held.values()]) if (detachHeld(entry)) batch.push(entry.handle);
+            releaseHandles(batch);
         },
         stats() {
             return { queued: queue.length, running, held: held.size, cached: cache.size, jobs: jobs.size };

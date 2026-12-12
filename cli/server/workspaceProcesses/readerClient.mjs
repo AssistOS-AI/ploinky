@@ -336,6 +336,7 @@ export function createReader({
             // Cancelled, timed out, or an internal cancel's answer. A late successful open
             // registered a handle in the helper: release it.
             if (frame.type === 'J' && record.lateOpens.delete(frame.id) && frame.message.ok === true
+                && frame.message.reusedHandle !== true
                 && Number.isSafeInteger(frame.message.handle) && frame.message.handle > 0 && !record.gone
                 && record.nextId <= MAX_REQUEST_ID) {
                 write(record, { id: record.nextId++, op: 'release', handle: frame.message.handle });
@@ -387,7 +388,7 @@ export function createReader({
     function spawnHelper(initial) {
         const record = {
             run, generation: ++generation, ready: false, gone: false, initial, probing: false, lateOpens: new Set(),
-            helperPid: null, helperStart: null, closeSeen: false, ending: null,
+            handlesById: new Map(), helperPid: null, helperStart: null, closeSeen: false, ending: null,
             pending: new Map(), nextId: 1, spawnedAt: Date.now(), stderrTail: '',
             child: null, readyTimer: null, exitTimer: null,
         };
@@ -494,8 +495,16 @@ export function createReader({
             }
             result.mount = Object.freeze({ ...result.mount, generation: record.generation });
             if (result.mount.ownTableHash) latestProof = Object.freeze({ generation: record.generation, ownTableHash: result.mount.ownTableHash });
+            if (message.reusedHandle === true) {
+                const reused = record.handlesById.get(message.handle);
+                const reusedEntry = reused ? handles.get(reused) : null;
+                if (reused && reusedEntry && !reusedEntry.released) {
+                    return Object.freeze({ handle: reused, reusedHandle: true, ...result });
+                }
+            }
             const handle = Object.freeze({ generation: record.generation, id: message.handle });
-            handles.set(handle, { generation: record.generation, id: message.handle, released: false, owner });
+            handles.set(handle, { generation: record.generation, id: message.handle, released: false, owner, record });
+            record.handlesById.set(message.handle, handle);
             return Object.freeze({ handle, ...result });
         };
     }
@@ -558,10 +567,15 @@ export function createReader({
         if (closed) gone(record, 'stopped'); else abandon(record, 'stopped');
         await record.ending;
     }
-    async function openExecutable({ pid, start: startTime, mark, owner, privateRoot } = {}) {
+    async function openExecutable({ pid, start: startTime, mark, owner, privateRoot, reuseHeld = false } = {}) {
         const program = checkIdentity(pid, startTime, mark, owner);
         const requested = privateRootRequest(privateRoot);
-        return submit({ op: 'openExecutable', ...program, ...(requested ? { privateRoot: requested } : {}) }, { parse: openedBy(owner, requested) }).promise;
+        if (typeof reuseHeld !== 'boolean') throw invalidArgument('reuseHeld must be a boolean');
+        return submit({
+            op: 'openExecutable', ...program,
+            ...(requested ? { privateRoot: requested } : {}),
+            ...(reuseHeld && !requested ? { reuseHeld: true } : {}),
+        }, { parse: openedBy(owner, requested) }).promise;
     }
     async function openScript({ pid, start: startTime, mark, path, owner, trustedBoxScript = false, privateRoot } = {}) {
         const program = checkIdentity(pid, startTime, mark, owner);
@@ -664,9 +678,28 @@ export function createReader({
         const entry = handles.get(handle);
         if (!entry || entry.released) throw invalidArgument('unknown or released handle');
         entry.released = true;
+        if (entry.record?.handlesById?.get(entry.id) === handle) entry.record.handlesById.delete(entry.id);
         if (!active) throw readerError('reader-unavailable', 'not-started');
         if (!helper?.ready || helper.generation !== entry.generation) throw readerError('reader-restarted');
         await submit({ op: 'release', handle: entry.id }, { generation: entry.generation }).promise;
+    }
+    async function releaseMany(list) {
+        if (!Array.isArray(list)) throw invalidArgument('handles must be an array');
+        if (!list.length) return;
+        const byGeneration = new Map();
+        for (const handle of list) {
+            const entry = handles.get(handle);
+            if (!entry || entry.released) throw invalidArgument('unknown or released handle');
+            entry.released = true;
+            if (entry.record?.handlesById?.get(entry.id) === handle) entry.record.handlesById.delete(entry.id);
+            if (!byGeneration.has(entry.generation)) byGeneration.set(entry.generation, []);
+            byGeneration.get(entry.generation).push(entry.id);
+        }
+        if (!active) throw readerError('reader-unavailable', 'not-started');
+        for (const [gen, ids] of byGeneration) {
+            if (!helper?.ready || helper.generation !== gen) throw readerError('reader-restarted');
+            await submit({ op: 'releaseMany', handles: ids }, { generation: gen }).promise;
+        }
     }
     // Resolves to a readable stream, or rejects when the handle or limit is unusable; later
     // failures destroy the stream with a coded error. Each chunk is a separate pull, so a slow
@@ -718,7 +751,7 @@ export function createReader({
     }
 
     return Object.freeze({
-        start, stop, openExecutable, openScript, confirmDeleted, fingerprint, read, release, stalledOwners,
+        start, stop, openExecutable, openScript, confirmDeleted, fingerprint, read, release, releaseMany, stalledOwners,
         resolveMountSources, describeProcessMounts, getProofStamp, retireOwner, stats,
     });
 }

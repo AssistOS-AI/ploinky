@@ -75,6 +75,9 @@ export function createDetailsReader({ reader, fingerprints, isLive, ownerMonitor
     async function releaseQuietly(handle) {
         try { await reader.release(handle); } catch { /* the helper may be gone */ }
     }
+    async function releaseIfOwned(info) {
+        if (info && !info.reusedHandle) await releaseQuietly(info.handle);
+    }
 
     // The answer for a failed open or hash: a failure the core will try again is flagged, and is not published as an answer.
     const answerFor = (error) => (isTransientFailure(error) ? { ...unavailableFromError(error), transient: true } : unavailableFromError(error));
@@ -94,7 +97,11 @@ export function createDetailsReader({ reader, fingerprints, isLive, ownerMonitor
         let info;
         try {
             info = await reader.openExecutable(
-                { pid: prog.pid, start: prog.start, mark: prog.startStack, owner: readerOwner(prog), privateRoot: prog.container?.privateRoot },
+                {
+                    pid: prog.pid, start: prog.start, mark: prog.startStack, owner: readerOwner(prog),
+                    privateRoot: prog.container?.privateRoot,
+                    reuseHeld: !prog.exe.linkText.endsWith(DELETED_SUFFIX) && !prog.container?.privateRoot,
+                },
                 eligible,
             );
         } catch (error) {
@@ -168,7 +175,7 @@ export function createDetailsReader({ reader, fingerprints, isLive, ownerMonitor
         const draft = { exe: { ...prog.exe }, script: scriptShape(prog.scriptChoice), files: { exe: null, script: null } };
         const opened = await openExecutable(prog, eligible);
         if (opened.stale || !eligible()) {
-            if (opened.info) await releaseQuietly(opened.info.handle);
+            await releaseIfOwned(opened.info);
             return;
         }
         if (opened.info) {
@@ -177,7 +184,7 @@ export function createDetailsReader({ reader, fingerprints, isLive, ownerMonitor
             draft.exe.location = locate(info.mount, prog);
             if (['ploinky-run', 'unverified'].includes(draft.exe.location)) {
                 // A run file or secret is never fingerprinted or held.
-                await releaseQuietly(info.handle);
+                await releaseIfOwned(info);
                 if (!eligible()) return;
                 if (draft.exe.location === 'unverified') answerUnverified(prog, id, 'exe', info.mount);
                 else deliverFingerprint(prog, id, 'exe', { unavailable: 'restricted', reason: 'file provided by Ploinky for the agent run' });
@@ -199,7 +206,7 @@ export function createDetailsReader({ reader, fingerprints, isLive, ownerMonitor
                         }
                     }
                     // The answer can come after the agent was switched off or the program replaced: the handle is not ours to keep then.
-                    if (!eligible()) { await releaseQuietly(info.handle); return; }
+                    if (!eligible()) { await releaseIfOwned(info); return; }
                 }
                 endProofWait(prog, id, 'exe');
                 const tracked = fingerprints.track({ info, which: 'exe', waiter: waiterFor(prog, id, 'exe', observation.epoch.exe, observation, referenceKey({ ...id, startStack: observation.mark, readerLabel: observation.owner }, 'exe', info)) });

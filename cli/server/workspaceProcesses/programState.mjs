@@ -38,9 +38,9 @@ export function processIdentity(procfs, identity) {
 // requested for a program that is new or whose digest changed, and then with the most the owner's budget still allows, so that a
 // longer line is not even copied (`deferred`).
 export async function readDirectDetails(procfs, pid, {
-    previousUid = null, previousOwnerId = null, analyze = true, budget = null, withholdEngine = false, inlineDigest = null, identity = null, active = () => true,
+    previousUid = null, previousOwnerId = null, analyze = true, budget = null, withholdEngine = false, inlineDigest = null, identity = null, preVerified = false, active = () => true,
 } = {}) {
-    if (!active() || (identity && !sameProcess(procfs, identity))) return null;
+    if (!active() || (!preVerified && identity && !sameProcess(procfs, identity))) return null;
     let cmdline;
     let unreadable = false;
     const cap = budget && budget.remaining < budget.initial ? Math.min(MAX_RAW_COMMAND_BYTES, budget.remaining) : MAX_RAW_COMMAND_BYTES;

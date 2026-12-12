@@ -1886,3 +1886,185 @@ print(json.dumps({
         reserved: 0,
     });
 });
+
+test('Question 4 review note (Q4-5): OWN_CHILDREN records starts on spawn/fork and cleans only when reaped', async () => {
+    const script = String.raw`
+import importlib.util, json, os, shutil, signal, subprocess, sys, tempfile, time
+spec = importlib.util.spec_from_file_location('helper', sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+proc_tmp = tempfile.mkdtemp()
+m.State.proc_fd = os.open(proc_tmp, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+
+def write_fake_stat(pid, start_val):
+    pdir = os.path.join(proc_tmp, str(pid))
+    os.makedirs(pdir, exist_ok=True)
+    fields = ['S', '1', '1', '1', '0', '-1', '0', '0', '0', '0', '0', '0', '0', '0', '0', '20', '0', '1', '0', str(start_val), '0', '0', '0', '0', '0', '123456']
+    with open(os.path.join(pdir, 'stat'), 'wb') as f:
+        f.write(f'{pid} (python3) ' .encode('ascii') + ' '.join(fields).encode('ascii'))
+
+p1 = subprocess.Popen([sys.executable, '-I', '-S', '-c', 'import time; time.sleep(60)'], cwd='/', env={})
+expected_s1 = '90001'
+write_fake_stat(p1.pid, expected_s1)
+orig_fork = m.os.fork
+orig_sockpair = m.socket.socketpair
+try:
+    class FakeSock:
+        def __init__(self, n): self._n = n
+        def fileno(self): return self._n
+        def setblocking(self, v): pass
+        def close(self): pass
+    m.socket.socketpair = lambda *a: (FakeSock(901), FakeSock(902))
+    m.os.fork = lambda: p1.pid
+    w = m.spawn_worker(('repo/o#1:1', 1, 2, 3, (1, 1), 1000, 1000, (1000,)), 1000, 1000, [1000], -1)
+    spawn_recorded = m.OWN_CHILDREN.get(p1.pid) == expected_s1
+
+    m.CHILDREN[p1.pid] = ['repo/o#1:1', None, w]
+    m.reap_children()
+    still_kept_alive = (p1.pid in m.CHILDREN) and (p1.pid in m.OWN_CHILDREN)
+
+    os.kill(p1.pid, signal.SIGKILL)
+    deadline = time.monotonic() + 2.0
+    while p1.pid in m.CHILDREN and time.monotonic() < deadline:
+        m.reap_children()
+        time.sleep(0.01)
+    reaped_from_both = (p1.pid not in m.CHILDREN) and (p1.pid not in m.OWN_CHILDREN)
+    p1.returncode = -9
+
+    p2 = subprocess.Popen([sys.executable, '-I', '-S', '-c', 'import time; time.sleep(60)'], cwd='/', env={})
+    expected_s2 = '90002'
+    write_fake_stat(p2.pid, expected_s2)
+    m.os.fork = lambda: p2.pid
+    job = m.ChildJob(1, -1, -1, (10, '1', '1', 'repo/o#1:1'), b'/x')
+    job.launch_fork()
+    fork_recorded = (m.OWN_CHILDREN.get(p2.pid) == expected_s2) and (p2.pid in m.CHILDREN)
+    m.RUNNING.clear()
+    os.kill(p2.pid, signal.SIGKILL)
+    deadline = time.monotonic() + 2.0
+    while p2.pid in m.CHILDREN and time.monotonic() < deadline:
+        m.reap_children()
+        time.sleep(0.01)
+    fork_reaped = (p2.pid not in m.CHILDREN) and (p2.pid not in m.OWN_CHILDREN)
+    p2.returncode = -9
+finally:
+    m.os.fork = orig_fork
+    m.socket.socketpair = orig_sockpair
+    m.close_quietly(m.State.proc_fd)
+    shutil.rmtree(proc_tmp, ignore_errors=True)
+    m.CHILDREN.clear(); m.OWN_CHILDREN.clear()
+
+print(json.dumps({
+    'spawnRecorded': spawn_recorded,
+    'stillKeptAlive': still_kept_alive,
+    'reapedFromBoth': reaped_from_both,
+    'forkRecorded': fork_recorded,
+    'forkReaped': fork_reaped,
+}))
+`;
+    const output = await new Promise((resolve, reject) => {
+        const child = spawn(PYTHON, ['-I', '-S', '-c', script, HELPER], { cwd: '/', env: {}, stdio: ['ignore', 'pipe', 'pipe'] });
+        let stdout = '', stderr = '';
+        child.stdout.on('data', (chunk) => { stdout += chunk; });
+        child.stderr.on('data', (chunk) => { stderr += chunk; });
+        child.on('close', (code) => code === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(stderr)));
+    });
+    assert.deepEqual(output, {
+        spawnRecorded: true,
+        stillKeptAlive: true,
+        reapedFromBoth: true,
+        forkRecorded: true,
+        forkReaped: true,
+    });
+});
+
+test('Slice 2 (S2-1 & S2-2): readerHelper reuseHeld deduplicates handles within age window and releaseMany closes batches', async () => {
+    const script = String.raw`
+import importlib.util, json, os, stat, sys
+spec = importlib.util.spec_from_file_location('helper', sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+
+answers = []
+m.answer = lambda rid, **fields: (answers.append((rid, fields)), True)[1]
+m.refuse = lambda rid, err: answers.append((rid, {'ok': False, 'code': err.code, 'reason': err.reason}))
+
+now_box = [1000.0]
+orig_mono = m.time.monotonic
+m.time.monotonic = lambda: now_box[0]
+
+st1 = os.stat_result((stat.S_IFREG | 0o755, 50001, 77, 1, 0, 0, 4096, 1, 2000, 3000))
+mt = {'id': 10, 'deviceId': '0:77', 'rootB64': 'Lw==', 'pointB64': 'Lw==', 'fsTypeB64': 'b3ZlcmxheQ=='}
+
+assert 'reuseHeld' in m.REQUEST_KEYS['openExecutable']
+assert sorted(m.REQUEST_KEYS['releaseMany']) == ['handles', 'id', 'op']
+
+fd1 = os.open('/dev/null', os.O_RDONLY)
+m.State.reserved = 1
+j1 = m.ExecutableJob(1, None, None, (101, '10', '20', 'repo/a#1:1'), b'/bin/sleep', fd1, st1, dict(mt), None, reuse_held=True)
+j1.publish(False)
+h1 = answers[-1][1]['handle']
+first_reused = answers[-1][1].get('reusedHandle', False)
+
+fd2 = os.open('/dev/null', os.O_RDONLY)
+m.State.reserved += 1
+j2 = m.ExecutableJob(2, None, None, (102, '11', '21', 'repo/a#1:1'), b'/bin/sleep', fd2, st1, dict(mt), None, reuse_held=True)
+j2.publish(False)
+r2 = answers[-1][1]
+dup_closed = False
+try: os.fstat(fd2)
+except OSError: dup_closed = True
+
+fd3 = os.open('/dev/null', os.O_RDONLY)
+m.State.reserved += 1
+j3 = m.ExecutableJob(3, None, None, (103, '12', '22', 'repo/b#2:2'), b'/bin/sleep', fd3, st1, dict(mt), None, reuse_held=True)
+j3.publish(False)
+r3 = answers[-1][1]
+
+now_box[0] += m.REUSE_HANDLE_MAX_AGE + 1.0
+fd4 = os.open('/dev/null', os.O_RDONLY)
+m.State.reserved += 1
+j4 = m.ExecutableJob(4, None, None, (104, '13', '23', 'repo/a#1:1'), b'/bin/sleep', fd4, st1, dict(mt), None, reuse_held=True)
+j4.publish(False)
+r4 = answers[-1][1]
+
+orig_require_platform = m.require_platform
+m.require_platform = lambda: None
+m.dispatch({'id': 5, 'op': 'releaseMany', 'handles': [h1, r3['handle'], 999999]}, 5)
+after_rm_count = len(m.HANDLES)
+m.dispatch({'id': 6, 'op': 'releaseMany', 'handles': [r4['handle']]}, 6)
+final_count = len(m.HANDLES)
+
+m.time.monotonic = orig_mono
+m.require_platform = orig_require_platform
+
+print(json.dumps({
+    'firstReused': first_reused,
+    'secondSameHandle': r2['handle'] == h1,
+    'secondReusedFlag': r2.get('reusedHandle') is True,
+    'dupClosed': dup_closed,
+    'reservedAfterSecond': m.State.reserved,
+    'otherOwnerNewHandle': r3['handle'] != h1 and r3.get('reusedHandle', False) is False,
+    'expiredAgeNewHandle': r4['handle'] != h1 and r4.get('reusedHandle', False) is False,
+    'afterReleaseManyCount': after_rm_count,
+    'finalCount': final_count,
+    'reusableCleared': len(m.REUSABLE_HANDLES) == 0,
+}))
+`;
+    const output = await new Promise((resolve, reject) => {
+        const child = spawn(PYTHON, ['-I', '-S', '-c', script, HELPER], { cwd: '/', env: {}, stdio: ['ignore', 'pipe', 'pipe'] });
+        let stdout = '', stderr = '';
+        child.stdout.on('data', (chunk) => { stdout += chunk; });
+        child.stderr.on('data', (chunk) => { stderr += chunk; });
+        child.on('close', (code) => code === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(stderr)));
+    });
+    assert.deepEqual(output, {
+        firstReused: false,
+        secondSameHandle: true,
+        secondReusedFlag: true,
+        dupClosed: true,
+        reservedAfterSecond: 0,
+        otherOwnerNewHandle: true,
+        expiredAgeNewHandle: true,
+        afterReleaseManyCount: 1,
+        finalCount: 0,
+        reusableCleared: true,
+    });
+});

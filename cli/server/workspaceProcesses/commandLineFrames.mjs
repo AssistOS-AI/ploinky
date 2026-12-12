@@ -15,13 +15,14 @@ export const ANSWER_CAP = 1024 * 1024;
 const HEADER = 5;
 const MAX_FRAME = ANSWER_CAP + 512 * 1024;
 
+const markBuffer = Buffer.allocUnsafe(13);
+markBuffer[0] = FRAME_MARK;
+markBuffer.writeUInt32LE(8, 1);
+
 export function encodeMark(batchId, index) {
-    const frame = Buffer.allocUnsafe(HEADER + 8);
-    frame[0] = FRAME_MARK;
-    frame.writeUInt32LE(8, 1);
-    frame.writeUInt32LE(batchId, HEADER);
-    frame.writeUInt32LE(index, HEADER + 4);
-    return frame;
+    markBuffer.writeUInt32LE(batchId, HEADER);
+    markBuffer.writeUInt32LE(index, HEADER + 4);
+    return markBuffer;
 }
 
 export function encodeAnswer(batchId, results, data, dataLength) {
@@ -54,6 +55,7 @@ function decode(type, payload, onFrame) {
 // and every byte is copied into it once: a frame that arrives in many chunks costs the same as one that arrives in one.
 export function createFrameParser(onFrame) {
     const header = Buffer.allocUnsafe(HEADER);
+    const markPayload = Buffer.allocUnsafe(8);
     let have = 0;
     let type = 0;
     let payload = null;
@@ -72,7 +74,7 @@ export function createFrameParser(onFrame) {
                     type = header[0];
                     const length = header.readUInt32LE(1);
                     if (length > MAX_FRAME) throw new Error('frame too long');
-                    payload = Buffer.allocUnsafe(length);
+                    payload = type === FRAME_MARK && length === 8 ? markPayload : Buffer.allocUnsafe(length);
                     filled = 0;
                     if (length === 0) { decode(type, payload, onFrame); payload = null; }
                     continue;
