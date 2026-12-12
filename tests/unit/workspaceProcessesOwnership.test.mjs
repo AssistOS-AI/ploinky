@@ -47,8 +47,8 @@ test('A16: a new container is attributed from the name its monitor carries, at o
     assert.equal(pendingSince.size, 0, 'a resolved namespace is forgotten');
 });
 
-test('A16: a process whose namespace cannot be read is unknown', () => {
-    const table = tableOf(entry(1, 0, BOX), entry(7, 1, null));
+test('A16: a process whose namespace cannot be read without a complete Box-ns chain is unknown', () => {
+    const table = tableOf(entry(1, 0, BOX), entry(7, 0, null));
     assert.equal(resolveOwners({ table, containers: [], pendingSince: new Map(), now: 0 }).get(7).kind, 'unknown');
 });
 
@@ -140,8 +140,96 @@ test('an unreadable process does not fail the poll: its details are empty and fl
     await rig.tick(1000);
     assert.equal(rig.inventory.status().completedPolls, 3, 'every poll completes');
     rig.proc.failRead(5, 'ns/pid', 'EACCES');
-    rig.proc.add(7, { ns: 'pid:[1]', ppid: 1, comm: 'seven', exe: '/usr/bin/seven', args: ['seven'] });
+    rig.proc.add(7, { ns: 'pid:[1]', ppid: 0, comm: 'seven', exe: '/usr/bin/seven', args: ['seven'] });
     rig.proc.failRead(7, 'ns/pid', 'EACCES');
     await rig.tick(1000);
-    assert.equal(rig.of('gap').some((record) => record.scope === 'unknown'), true, 'a process whose namespace cannot be read is unknown and not read');
+    assert.equal(rig.of('gap').some((record) => record.scope === 'unknown'), true, 'a process whose namespace cannot be read without a complete Box-ns chain is unknown and not read');
+});
+
+test('Q2-1: an unreadable-namespace helper under a complete Box-ns chain becomes ploinky with no unknown gap', async () => {
+    const table = tableOf(
+        entry(1, 0, BOX, 'podman-init'),
+        entry(379, 1, BOX, 'Watchdog.js'),
+        entry(387, 379, BOX, 'RoutingServer.js'),
+        entry(91067, 387, BOX, 'podman'),
+        entry(91084, 91067, BOX, 'exe'),
+        entry(91095, 91084, BOX, 'python3'),
+        entry(418378, 91095, null, 'python3'),
+    );
+    const owners = resolveOwners({ table, containers: [], pendingSince: new Map(), now: 0 });
+    assert.deepEqual([owners.get(418378).kind, owners.get(418378).origin], ['ploinky', 'tree']);
+
+    const rig = createRig();
+    rig.inventory.setPolicy({ revision: 1, off: [] }, { setBy: 'admin' });
+    rig.proc.add(379, { ns: BOX, ppid: 1, comm: 'Watchdog.js', exe: '/usr/local/bin/node', args: ['node', 'Watchdog.js'] });
+    rig.proc.add(91095, { ns: BOX, ppid: 379, comm: 'python3', exe: '/usr/bin/python3', args: ['python3', 'readerHelper.py'] });
+    rig.proc.add(418378, { ns: BOX, ppid: 91095, comm: 'python3', exe: '/usr/bin/python3', args: [] });
+    rig.proc.failRead(418378, 'ns/pid', 'EACCES');
+    await rig.open();
+    assert.equal(rig.of('gap').some((record) => record.scope === 'unknown'), false);
+    const helper = rig.of('snapshot').flatMap((part) => part.programs).find((program) => program.pid === 418378);
+    assert.equal(helper?.owner?.kind, 'ploinky');
+});
+
+test('Q2-2: an unreadable-namespace process under an agent container chain stays unknown', () => {
+    const table = tableOf(
+        entry(1, 0, BOX),
+        entry(900, 1, BOX, 'conmon'),
+        entry(100, 900, 'pid:[a]'),
+        entry(101, 100, null, 'worker'),
+        entry(102, 100, BOX, 'spoof'),
+        entry(103, 102, null, 'grandchild'),
+    );
+    const owners = resolveOwners({ table, containers: [{ name: 'c-a', agent: 'r/a', firstPid: 100 }], pendingSince: new Map(), now: 0 });
+    assert.equal(owners.get(101).kind, 'unknown');
+    assert.equal(owners.get(103).kind, 'unknown');
+});
+
+test('Q2-3: an incomplete chain, cycle, intermediate unreadable ancestor, or non-Box ancestor stays unknown', () => {
+    const table = tableOf(
+        entry(1, 0, BOX),
+        entry(10, 99, BOX),
+        entry(11, 10, null),
+        entry(20, 21, BOX),
+        entry(21, 20, BOX),
+        entry(22, 20, null),
+        entry(50, 1, null),
+        entry(51, 50, null),
+        entry(600, 1, 'pid:[pasta]', 'pasta'),
+        entry(601, 600, null),
+    );
+    const owners = resolveOwners({ table, containers: [], pendingSince: new Map(), now: 0 });
+    assert.equal(owners.get(11).kind, 'unknown');
+    assert.equal(owners.get(22).kind, 'unknown');
+    assert.equal(owners.get(51).kind, 'unknown');
+    assert.equal(owners.get(601).kind, 'unknown');
+});
+
+test('Q2-4: an unreadable-namespace process with ppid=0 stays unknown and still triggers unknown gap in sampler', async () => {
+    const table = tableOf(entry(1, 0, BOX), entry(420326, 0, null, 'podman'));
+    const owners = resolveOwners({ table, containers: [], pendingSince: new Map(), now: 0 });
+    assert.equal(owners.get(420326).kind, 'unknown');
+
+    const rig = createRig();
+    rig.inventory.setPolicy({ revision: 1, off: [] }, { setBy: 'admin' });
+    rig.proc.add(420326, { ns: BOX, ppid: 0, comm: 'podman', exe: '/usr/bin/podman', args: ['podman'] });
+    rig.proc.failRead(420326, 'ns/pid', 'EACCES');
+    await rig.open();
+    assert.equal(rig.of('gap').some((record) => record.scope === 'unknown'), true);
+});
+
+test('Q2-5: a persistent unreadable-namespace helper under the Box chain stays published as ploinky across polls', async () => {
+    const rig = createRig();
+    rig.inventory.setPolicy({ revision: 1, off: [] }, { setBy: 'admin' });
+    rig.proc.add(91095, { ns: BOX, ppid: 1, comm: 'python3', exe: '/usr/bin/python3', args: ['python3', 'readerHelper.py'] });
+    rig.proc.add(418378, { ns: BOX, ppid: 91095, comm: 'python3', exe: '/usr/bin/python3', args: [] });
+    rig.proc.failRead(418378, 'ns/pid', 'EACCES');
+    await rig.open();
+    await rig.tick(1000);
+    await rig.tick(1000);
+    const snap = rig.of('snapshot').at(-1);
+    const helper = snap?.programs?.find((program) => program.pid === 418378);
+    assert.equal(helper?.owner?.kind, 'ploinky');
+    assert.equal(rig.of('exited').some((record) => record.id.pid === 418378), false);
+    assert.equal(rig.of('gap').some((record) => record.scope === 'unknown'), false);
 });
