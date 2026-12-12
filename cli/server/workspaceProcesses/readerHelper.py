@@ -25,30 +25,29 @@ What is read, and with whose rights:
 - Program files are opened through the kernel link /proc/<pid>/exe with this helper's
   rights, which can include an execute-only file the process itself could not read (the
   plan accepts this).
-- A script path, a link text and an executable's directory are looked up by a forked child
-  that first checks the program's start time and start-of-stack mark, then enters the
-  process's root, takes the process's own ids and groups and drops every capability, and
-  only then resolves the path, with openat2(RESOLVE_NO_MAGICLINKS). The reopen for reading
-  that proves the process's own permission also happens in the child. Paths are otherwise
-  resolved as the process would resolve them, so the helper can read what the process could
-  reach (review note M4, accepted).
-- Before any child is forked for a process, the parent classifies that process's root the
-  same way (O_PATH, mount id, trust rule). A process whose root is on an unaccepted file
-  system, for example a robot's inner container served from inside its agent, is refused
-  `untrusted-fs` for every operation, with no child and no contact with that root.
-- A child can still block inside an agent's own file system while walking a path below an
-  accepted root. Children are counted per owner, an opaque name the trusted client sends with
-  each open (the agent and its container instance), so every namespace of one agent shares one
-  budget: one lookup slot. A child that is still running holds that slot, and so does a child
-  the helper has sent SIGKILL (at its deadline, or when the client gave up) until it is reaped
-  or stuck, so an owner never has a second child running meanwhile. A child is stuck only when
-  it is still unreaped KILL_GRACE_SECONDS after its SIGKILL: a process that survives SIGKILL
-  that long is blocked in the kernel, while a slow or cancelled lookup is not. An owner with two
-  stuck children is `agent-stalled`, and so, once the helper holds MAX_UNREAPED children, is
-  any owner with a stuck child. A slow owner is contained by its single slot alone and delays
-  nobody else. A stalled owner's script lookups and deletion checks are refused while every
-  other owner is served; its program files are still opened, with the directory mode unknown.
-  The parent never waits for a child and never holds a descriptor on an unaccepted file system.
+- Pooled workers and lookup children stay strictly out of unaccepted roots. Standard
+  `openExecutable` (`dirmode`) and `openScript` (`open`) requests reuse a bounded pool of
+  persistent confined workers (`MAX_WORKERS`, `MAX_WORKERS_PER_OWNER`, `WORKER_IDLE_SECONDS`)
+  keyed on owner, root device/inode/mount-id, mount namespace, and mapped credentials, and
+  revalidated on every hit. Before entering or creating a worker for a target process, the parent
+  checks the program's start time and start-of-stack mark, classifies the target root with
+  `O_PATH` and mount-id trust rules, and opens the target's `/proc/<pid>/mountinfo` plus, for
+  relative script paths, an `O_PATH` descriptor on its `/proc/<pid>/cwd` so workers never hold
+  `pid_fd` or touch an unaccepted root.
+- Each pooled worker chroots into the target root, drops capabilities and credentials, sets
+  `PR_SET_PDEATHSIG(SIGKILL)` strictly after the privilege drop and `PR_SET_DUMPABLE(0)`, checks
+  `getppid()`, arms `ITIMER_REAL` only around one request (disarming it afterwards), resolves
+  paths with `openat2(RESOLVE_NO_MAGICLINKS)` and resets its working directory to `/` after
+  relative lookups. Requests with `privateRoot`, `trustedBoxScript`, or `confirmDeleted` stay
+  on a one-shot forked child with the same containment.
+- Opens targeting one of this helper's own live unreaped children (verified against
+  `OWN_CHILDREN` by `(pid, start)` and matching `/proc/self/exe` device and inode) are answered
+  from the helper's own identity instead of entering the child's chrooted root. Healthy idle
+  pooled workers sit in `POOLED_WORKERS` outside `CHILDREN`; retired, evicted, idle-killed,
+  dead, and one-shot children enter `CHILDREN` so `reap_children()` collects them without waiting.
+  Owners remain isolated to `MAX_WORKERS_PER_OWNER` / single lookup slots, `KILL_GRACE_SECONDS`
+  bounds stuck-child detection (`agent-stalled`), and the parent never waits on a child and
+  never holds a descriptor on an unaccepted file system.
 
 Limits accepted in review:
 - The client ends a helper by its exact pid after checking its start time, argv and uid. A
@@ -254,6 +253,7 @@ GENERATORS = OrderedDict()
 CHILD_QUEUE = deque()
 RUNNING = {}
 CHILDREN = {}  # pid of every forked or killed child not yet reaped -> [owner, time of its SIGKILL or None, job/worker]
+OWN_CHILDREN = {}  # pid of every live unreaped child (pooled or one-shot) -> start time string
 POOLED_WORKERS = OrderedDict()  # worker key -> idle Worker (healthy idle workers are kept outside CHILDREN)
 WORKER_STATS = {
     'workerSpawns': 0,
@@ -393,6 +393,61 @@ def require_identity(pid_fd, start, mark):
         if seen[0] == start and seen[1] == '0' and mark != '0':
             raise Refusal('permission', 'process-not-inspectable')
         raise Refusal('identity-changed', 'start-or-mark')
+
+
+def record_child_start(pid):
+    if State.proc_fd is None:
+        return None
+    try:
+        return identity_of(read_small(State.proc_fd, f'{pid}/stat'))[0]
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def self_exe_identity():
+    st = os.stat('self/exe', dir_fd=State.proc_fd)
+    return st.st_dev, st.st_ino
+
+
+def child_exe_identity(pid_fd):
+    st = os.stat('exe', dir_fd=pid_fd)
+    return st.st_dev, st.st_ino
+
+
+def resolve_own_child(pid_fd, pid, start, mark, private_root):
+    expected_start = OWN_CHILDREN.get(pid)
+    if expected_start is None:
+        return None
+    if private_root is not None:
+        raise Refusal('untrusted-fs', 'own-child-private-root')
+    if expected_start != start:
+        raise Refusal('identity-changed', 'child-start-mismatch')
+    try:
+        seen = identity_of(read_small(pid_fd, 'stat'))
+    except OSError as error:
+        raise refusal(error, missing='exited')
+    if seen[0] != start or (mark != '0' and seen[1] != mark):
+        if seen[0] == start and seen[1] == '0' and mark != '0':
+            raise Refusal('permission', 'process-not-inspectable')
+        raise Refusal('identity-changed', 'start-or-mark')
+    try:
+        child_exe = child_exe_identity(pid_fd)
+        self_exe = self_exe_identity()
+    except OSError as error:
+        raise refusal(error, missing='exited')
+    if child_exe != self_exe:
+        raise Refusal('identity-changed', 'child-exe-mismatch')
+    self_pid = os.getpid()
+    self_pid_fd = open_process(self_pid)
+    try:
+        self_start, self_mark = identity_of(read_small(self_pid_fd, 'stat'))
+    except OSError as error:
+        close_quietly(self_pid_fd)
+        raise refusal(error, missing='exited')
+    except BaseException:
+        close_quietly(self_pid_fd)
+        raise
+    return self_pid_fd, self_pid, self_start, self_mark
 
 
 def open_root(pid_fd):
@@ -1248,7 +1303,8 @@ def kill_worker(worker, stat_key=None, now=None):
     if worker is None or worker.killed:
         return
     worker.killed = True
-    POOLED_WORKERS.pop(worker.key, None)
+    if POOLED_WORKERS.get(worker.key) is worker:
+        POOLED_WORKERS.pop(worker.key, None)
     if worker.sock is not None:
         RUNNING.pop(worker.sock.fileno(), None)
         worker.close_sock()
@@ -1285,6 +1341,9 @@ def spawn_worker(key, uid, gid, groups, root_fd):
         worker_main(child, root_fd, uid, gid, groups, parent_pid)
     child.close()
     parent.setblocking(False)
+    child_start = record_child_start(pid)
+    if child_start is not None:
+        OWN_CHILDREN[pid] = child_start
     WORKER_STATS['workerSpawns'] += 1
     return Worker(pid, parent, key)
 
@@ -1370,6 +1429,7 @@ def reap_children():
             done = pid
         if done:
             CHILDREN.pop(pid, None)
+            OWN_CHILDREN.pop(pid, None)
 
 
 def pool_request_inputs(pid_fd, root_fd, action, path):
@@ -1431,6 +1491,9 @@ class ChildJob:
             child_main(child, self.pid_fd, self.root_fd, self.spec)
         child.close()
         parent.setblocking(False)
+        child_start = record_child_start(pid)
+        if child_start is not None:
+            OWN_CHILDREN[pid] = child_start
         self.sock, self.child = parent, pid
         self.deadline = time.monotonic() + CHILD_SECONDS
         CHILDREN[pid] = [self.owner, None, self]
@@ -1524,6 +1587,7 @@ class ChildJob:
                         done, status = 0, 0
                     if done:
                         CHILDREN.pop(pid, None)
+                        OWN_CHILDREN.pop(pid, None)
                     alarmed = bool(done) and child_ended_by_alarm(status)
                     raise Refusal('timeout' if alarmed else 'reader-unavailable', 'child-ended')
                 if flags & socket.MSG_CTRUNC or len(fds) > 1:
@@ -1561,6 +1625,7 @@ class ChildJob:
                     done, status = 0, 0
                 if done:
                     CHILDREN.pop(pid, None)
+                    OWN_CHILDREN.pop(pid, None)
                 alarmed = bool(done) and child_ended_by_alarm(status)
                 raise Refusal('timeout' if alarmed else 'reader-unavailable', 'child-ended')
             if flags & socket.MSG_CTRUNC or len(fds) > 1:
@@ -1825,7 +1890,12 @@ def open_executable(rid, pid, start, mark, owner, private_root=None):
     pid_fd = root_fd = path_fd = fd = None
     try:
         pid_fd = open_process(pid)
-        require_identity(pid_fd, start, mark)
+        own = resolve_own_child(pid_fd, pid, start, mark, private_root)
+        if own is not None:
+            close_quietly(pid_fd)
+            pid_fd, pid, start, mark = own
+        else:
+            require_identity(pid_fd, start, mark)
         root_fd = trusted_root(pid_fd)
         identity = (pid, start, mark, owner)
         try:
@@ -1874,7 +1944,12 @@ def open_script(rid, pid, start, mark, path, owner, trusted_box_script=False, pr
     pid_fd = root_fd = None
     try:
         pid_fd = open_process(pid)
-        require_identity(pid_fd, start, mark)
+        own = resolve_own_child(pid_fd, pid, start, mark, private_root)
+        if own is not None:
+            close_quietly(pid_fd)
+            pid_fd, pid, start, mark = own
+        else:
+            require_identity(pid_fd, start, mark)
         root_fd = trusted_root(pid_fd)
     except BaseException:
         close_quietly(pid_fd)

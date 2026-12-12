@@ -1511,35 +1511,35 @@ for x in tables.values(): m.close_quietly(x)
     assert.equal(output.timers[5][1], 0);
 });
 
-test('Slice 1 (S1-6): exact retire_owner, in-flight retirement, idle expiry, and CHILDREN reaping', async () => {
+test('Slice 1 (S1-6): exact retire_owner, in-flight retirement, idle expiry, and real reap_children reaping', async () => {
     const script = String.raw`
-import importlib.util, json, socket, sys, time
+import importlib.util, json, os, socket, subprocess, sys, time
 spec = importlib.util.spec_from_file_location('helper', sys.argv[1])
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
-killed = []
-m.os.kill = lambda pid, sig: killed.append((pid, sig))
 def mkpair():
     kind = getattr(socket, 'SOCK_SEQPACKET', socket.SOCK_STREAM)
     try:
         return socket.socketpair(socket.AF_UNIX, kind)
     except OSError:
         return socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-def mkworker(pid, owner, last_used):
+procs = []
+def mkworker(owner, last_used):
+    p = subprocess.Popen([sys.executable, '-I', '-S', '-c', 'import time; time.sleep(60)'], cwd='/', env={})
+    procs.append(p)
     s1, s2 = mkpair()
     s2.close()
-    k = (owner, 1, pid, 1, (1, 1), 1000, 1000, (1000,))
-    w = m.Worker(pid, s1, k)
+    k = (owner, 1, p.pid, 1, (1, 1), 1000, 1000, (1000,))
+    w = m.Worker(p.pid, s1, k)
     w.last_used = last_used
     return w
 now = 1000.0
-w_exact = mkworker(8101, 'repo/a#1:10', now)
-w_prefix = mkworker(8102, 'repo/a#1:100', now)
-w_idle = mkworker(8103, 'repo/b#2:20', now - 65.0)
+w_exact = mkworker('repo/a#1:10', now)
+w_prefix = mkworker('repo/a#1:100', now)
+w_idle = mkworker('repo/b#2:20', now - 65.0)
+w_busy = mkworker('repo/a#1:10', now)
 m.POOLED_WORKERS[w_exact.key] = w_exact
 m.POOLED_WORKERS[w_prefix.key] = w_prefix
 m.POOLED_WORKERS[w_idle.key] = w_idle
-# Also simulate an in-flight worker on w_busy
-w_busy = mkworker(8104, 'repo/a#1:10', now)
 w_busy.in_flight = True
 class FakeJob: pass
 fj = FakeJob(); fj.worker = w_busy; fj.owner = w_busy.owner
@@ -1548,19 +1548,43 @@ retired_count = m.retire_owner('repo/a#1:10')
 idle_timeout = m.loop_timeout(now)
 m.sweep_workers(now)
 after_timeout = m.loop_timeout(now)
-print(json.dumps({
+deadline = time.monotonic() + 2.0
+while (w_exact.pid in m.CHILDREN or w_idle.pid in m.CHILDREN) and time.monotonic() < deadline:
+    m.reap_children()
+    time.sleep(0.01)
+def was_reaped(pid):
+    try:
+        done, _ = os.waitpid(pid, os.WNOHANG)
+        return done != 0
+    except ChildProcessError:
+        return True
+os.kill(w_prefix.pid, 0)
+prefix_alive = True
+out = {
     'retiredCount': retired_count,
     'busyMarkedRetired': w_busy.retired,
     'prefixStillPooled': w_prefix.key in m.POOLED_WORKERS,
-    'exactInChildren': 8101 in m.CHILDREN,
-    'idleInChildren': 8103 in m.CHILDREN,
+    'prefixAlive': prefix_alive,
+    'exactReapedFromChildren': w_exact.pid not in m.CHILDREN,
+    'idleReapedFromChildren': w_idle.pid not in m.CHILDREN,
+    'exactEchild': was_reaped(w_exact.pid),
+    'idleEchild': was_reaped(w_idle.pid),
     'idleKills': m.WORKER_STATS['workerIdleKills'],
     'retirements': m.WORKER_STATS['workerRetirements'],
     'timeoutWithPooledNotNone': idle_timeout is not None,
     'timeoutAfterClearNotNone': after_timeout is not None,
-    'killedPids': [p for p, _ in killed],
-}))
-m.kill_all_workers(); m.RUNNING.clear(); m.CHILDREN.clear()
+}
+m.RUNNING.clear()
+m.kill_all_workers()
+m.kill_worker(w_busy)
+deadline = time.monotonic() + 2.0
+while m.CHILDREN and time.monotonic() < deadline:
+    m.reap_children()
+    time.sleep(0.01)
+for p in procs:
+    if p.returncode is None:
+        p.returncode = -9
+print(json.dumps(out))
 `;
     const output = await new Promise((resolve, reject) => {
         const child = spawn(PYTHON, ['-I', '-S', '-c', script, HELPER], { cwd: '/', env: {}, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -1570,11 +1594,11 @@ m.kill_all_workers(); m.RUNNING.clear(); m.CHILDREN.clear()
         child.on('close', (code) => code === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(stderr)));
     });
     assert.deepEqual(output, {
-        retiredCount: 2, busyMarkedRetired: true, prefixStillPooled: true,
-        exactInChildren: true, idleInChildren: true,
+        retiredCount: 2, busyMarkedRetired: true, prefixStillPooled: true, prefixAlive: true,
+        exactReapedFromChildren: true, idleReapedFromChildren: true,
+        exactEchild: true, idleEchild: true,
         idleKills: 1, retirements: 1,
         timeoutWithPooledNotNone: true, timeoutAfterClearNotNone: true,
-        killedPids: [8101, 8103],
     });
 });
 
@@ -1611,5 +1635,254 @@ os.close(fd)
     assert.deepEqual(output, {
         pools: [true, false, true, false, false, false],
         hashMatches: true,
+    });
+});
+
+test('Slice 1 review notes (S1-8): worker_main sets PR_SET_PDEATHSIG after drop_privileges and kill_worker checks worker identity', async () => {
+    const script = String.raw`
+import importlib.util, json, os, signal, socket, sys
+spec = importlib.util.spec_from_file_location('helper', sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+class DoneExit(BaseException): pass
+def run_worker_main(returned_ppid):
+    log = []
+    s1, s2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    rfd = os.open('/dev/null', os.O_RDONLY)
+    opened = []
+    orig_open, orig_listdir, orig_fchdir, orig_chroot, orig_close, orig_exit, orig_getppid = (
+        m.os.open, m.os.listdir, m.os.fchdir, m.os.chroot, m.close_quietly, m.os._exit, m.os.getppid
+    )
+    def fake_open(p, flags, *a, **kw):
+        log.append(('open', p))
+        fd = orig_open('/dev/null', os.O_RDONLY)
+        opened.append(fd)
+        return fd
+    m.os.open = fake_open
+    m.os.listdir = lambda p: []
+    m.os.fchdir = lambda fd: log.append(('fchdir', fd))
+    m.os.chroot = lambda p: log.append(('chroot', p))
+    m.close_quietly = lambda fd: (log.append(('close', fd)), orig_close(fd) if fd is not None else None)
+    m.drop_privileges = lambda u, g, gr: log.append(('drop_privileges', u, g, list(gr)))
+    m.PRCTL = lambda opt, a2, a3, a4, a5: (log.append(('prctl', opt, a2)), 0)[1]
+    m.os.getppid = lambda: (log.append(('getppid',)), returned_ppid)[1]
+    m.worker_loop = lambda s, t: log.append(('worker_loop',))
+    def fake_exit(code):
+        log.append(('exit', code))
+        raise DoneExit(code)
+    m.os._exit = fake_exit
+    try:
+        try:
+            m.worker_main(s1, rfd, 1000, 1000, [1000], 4242)
+        except DoneExit:
+            pass
+    finally:
+        m.os.open, m.os.listdir, m.os.fchdir, m.os.chroot, m.close_quietly, m.os._exit, m.os.getppid = (
+            orig_open, orig_listdir, orig_fchdir, orig_chroot, orig_close, orig_exit, orig_getppid
+        )
+        s2.close()
+        for f in (s1.fileno(), rfd, *opened):
+            try: orig_close(f)
+            except OSError: pass
+    return log
+
+normal_log = run_worker_main(4242)
+idx_chroot = normal_log.index(('chroot', '.'))
+idx_drop = normal_log.index(('drop_privileges', 1000, 1000, [1000]))
+idx_pdeath = normal_log.index(('prctl', m.PR_SET_PDEATHSIG, signal.SIGKILL))
+idx_dump = normal_log.index(('prctl', m.PR_SET_DUMPABLE, 0))
+idx_ppid = normal_log.index(('getppid',))
+idx_loop = normal_log.index(('worker_loop',))
+
+reparent_log = run_worker_main(1)
+
+sa1, sa2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM); sa2.close()
+sb1, sb2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM); sb2.close()
+k = ('repo/x#1:1', 1, 2, 3, (1, 1), 1000, 1000, (1000,))
+old_w = m.Worker(0, sa1, k)
+new_w = m.Worker(0, sb1, k)
+m.POOLED_WORKERS[k] = new_w
+m.kill_worker(old_w, 'workerEvictions')
+kept_new_worker = m.POOLED_WORKERS.get(k) is new_w
+m.POOLED_WORKERS.pop(k, None)
+new_w.close_sock()
+print(json.dumps({
+    'orderOk': idx_chroot < idx_drop < idx_pdeath < idx_dump < idx_ppid < idx_loop,
+    'reparentSkippedLoop': ('worker_loop',) not in reparent_log and ('exit', 0) in reparent_log,
+    'keptNewWorker': kept_new_worker,
+}))
+`;
+    const output = await new Promise((resolve, reject) => {
+        const child = spawn(PYTHON, ['-I', '-S', '-c', script, HELPER], { cwd: '/', env: {}, stdio: ['ignore', 'pipe', 'pipe'] });
+        let stdout = '', stderr = '';
+        child.stdout.on('data', (chunk) => { stdout += chunk; });
+        child.stderr.on('data', (chunk) => { stderr += chunk; });
+        child.on('close', (code) => code === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(stderr)));
+    });
+    assert.deepEqual(output, { orderOk: true, reparentSkippedLoop: true, keptNewWorker: true });
+});
+
+test('Question 4 (Q4-1..4): own unreaped children get helper identity without root access; mismatched exe, non-child, and wrong start stay refused', async () => {
+    const script = String.raw`
+import importlib.util, json, os, stat, sys
+spec = importlib.util.spec_from_file_location('helper', sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+
+self_pid = os.getpid()
+CHILD_PID = 77701
+ONESHOT_PID = 77702
+NONCHILD_PID = 77703
+MISMATCH_PID = 77704
+CHILD_START = '55501'
+SELF_START = '11100'
+SELF_MARK = '99900'
+
+fake_stat_by_fd = {}
+fake_id_by_fd = {}
+fake_exe_id_by_fd = {}
+root_calls = []
+published = []
+enqueued = []
+
+m.State.proc_fd = os.open('/dev/null', os.O_RDONLY)
+m.State.fd_dir_fd = m.State.proc_fd
+m.State.fdinfo_fd = m.State.proc_fd
+
+def fake_open_process(pid):
+    fd = os.open('/dev/null', os.O_RDONLY)
+    if pid == self_pid:
+        fake_id_by_fd[fd] = (SELF_START, SELF_MARK)
+        fake_exe_id_by_fd[fd] = (126, 90001)
+    elif pid == CHILD_PID:
+        fake_id_by_fd[fd] = (CHILD_START, '0')
+        fake_exe_id_by_fd[fd] = (126, 90001)
+    elif pid == ONESHOT_PID:
+        fake_id_by_fd[fd] = ('55502', SELF_MARK)
+        fake_exe_id_by_fd[fd] = (126, 90001)
+    elif pid == NONCHILD_PID:
+        fake_id_by_fd[fd] = ('55503', SELF_MARK)
+        fake_exe_id_by_fd[fd] = (126, 90001)
+    elif pid == MISMATCH_PID:
+        fake_id_by_fd[fd] = ('55504', '0')
+        fake_exe_id_by_fd[fd] = (126, 88888)
+    fake_stat_by_fd[fd] = os.stat_result((stat.S_IFREG | 0o755, 90001, 126, 1, 0, 0, 1234, 1, 2, 3))
+    return fd
+
+m.open_process = fake_open_process
+m.self_exe_identity = lambda: (126, 90001)
+m.child_exe_identity = lambda pfd: fake_exe_id_by_fd[pfd]
+m.identity_of = lambda text: text
+m.read_small = lambda dir_fd, name, limit=None: fake_id_by_fd[dir_fd] if name == 'stat' else b''
+def fake_trusted_root(pid_fd):
+    root_calls.append(fake_id_by_fd.get(pid_fd))
+    if fake_id_by_fd.get(pid_fd) != (SELF_START, SELF_MARK):
+        raise m.Refusal('untrusted-fs', 'mount-not-in-process-table')
+    return os.open('/dev/null', os.O_RDONLY)
+m.trusted_root = fake_trusted_root
+orig_open = m.os.open
+m.os.open = lambda p, *a, **kw: orig_open('/dev/null', os.O_RDONLY) if p == 'exe' else orig_open(p, *a, **kw)
+m.os.readlink = lambda p, *a, **kw: b'/usr/bin/python3.14' if p == b'exe' else b'/'
+m.os.fstat = lambda fd: os.stat_result((stat.S_IFREG | 0o755, 90001, 126, 1, 0, 0, 1234, 1, 2, 3))
+m.classify_here = lambda path_fd, pid_fd: {'id': 855, 'deviceId': '0:126', 'rootB64': 'Lw==', 'pointB64': 'Lw==', 'fsTypeB64': 'b3ZlcmxheQ=='}
+m.reopen_for_reading = lambda pfd, fdd: orig_open('/dev/null', os.O_RDONLY)
+m.os.set_blocking = lambda fd, b: None
+m.os.getpid = lambda: self_pid
+def fake_enqueue(job):
+    enqueued.append((type(job).__name__, job.identity, job.spec.get('dev'), job.spec.get('ino'), job.spec.get('mountId'), getattr(job, 'mount', None)))
+    job.cleanup()
+m.enqueue = fake_enqueue
+
+# Ensure OWN_CHILDREN exists (fails before fix on 06e4f4f9)
+m.OWN_CHILDREN[CHILD_PID] = CHILD_START
+m.OWN_CHILDREN[ONESHOT_PID] = '55502'
+m.OWN_CHILDREN[MISMATCH_PID] = '55504'
+
+# Baseline helper self key
+m.open_executable(1, self_pid, SELF_START, SELF_MARK, 'ploinky')
+self_job = enqueued.pop()
+
+# Q4-1a: pooled child with non-dumpable mark='0' gets helper's exact key without calling trusted_root on child
+root_calls.clear()
+m.open_executable(2, CHILD_PID, CHILD_START, '0', 'ploinky')
+child_exe_job = enqueued.pop()
+root_calls_q1a = list(root_calls)
+
+# Q4-1b: one-shot child openScript with trustedBoxScript gets helper's identity without calling trusted_root on child
+root_calls.clear()
+m.open_script(3, ONESHOT_PID, '55502', SELF_MARK, b'/opt/ploinky/cli/server/workspaceProcesses/readerHelper.py', 'ploinky', True)
+child_script_job = enqueued.pop()
+root_calls_q1b = list(root_calls)
+
+# Q4-2: own child whose exe differs from /proc/self/exe is refused (both exe and script), zero trusted_root calls, reserved=0
+root_calls.clear()
+q2_exe = q2_script = None
+try:
+    m.open_executable(4, MISMATCH_PID, '55504', '0', 'ploinky')
+except m.Refusal as e:
+    q2_exe = (e.code, e.reason)
+try:
+    m.open_script(5, MISMATCH_PID, '55504', '0', b'/opt/ploinky/x.py', 'ploinky', True)
+except m.Refusal as e:
+    q2_script = (e.code, e.reason)
+root_calls_q2 = list(root_calls)
+
+# Q4-3: non-child with identical exe/cmdline falls through to trusted_root and stays refused
+root_calls.clear()
+q3_exe = q3_script = None
+try:
+    m.open_executable(6, NONCHILD_PID, '55503', SELF_MARK, 'ploinky')
+except m.Refusal as e:
+    q3_exe = (e.code, e.reason)
+try:
+    m.open_script(7, NONCHILD_PID, '55503', SELF_MARK, b'/opt/ploinky/x.py', 'ploinky', True)
+except m.Refusal as e:
+    q3_script = (e.code, e.reason)
+root_calls_q3 = list(root_calls)
+
+# Q4-4: own child with wrong start is refused without calling trusted_root on child
+root_calls.clear()
+q4_exe = None
+try:
+    m.open_executable(8, CHILD_PID, '99999', '0', 'ploinky')
+except m.Refusal as e:
+    q4_exe = (e.code, e.reason)
+root_calls_q4 = list(root_calls)
+
+print(json.dumps({
+    'sameKeyAsSelf': child_exe_job[1] == self_job[1] and child_exe_job[2:6] == self_job[2:6],
+    'scriptUsesSelf': child_script_job[1] == self_job[1],
+    'q1aRootOnlySelf': root_calls_q1a == [(SELF_START, SELF_MARK)],
+    'q1bRootOnlySelf': root_calls_q1b == [(SELF_START, SELF_MARK)],
+    'q2ExeRefusal': list(q2_exe),
+    'q2ScriptRefusal': list(q2_script),
+    'q2NoRootCalls': root_calls_q2 == [],
+    'q3ExeRefusal': list(q3_exe),
+    'q3ScriptRefusal': list(q3_script),
+    'q3CheckedChildRoot': root_calls_q3 == [('55503', SELF_MARK), ('55503', SELF_MARK)],
+    'q4WrongStartRefusal': list(q4_exe),
+    'q4NoRootCalls': root_calls_q4 == [],
+    'reserved': m.State.reserved,
+}))
+`;
+    const output = await new Promise((resolve, reject) => {
+        const child = spawn(PYTHON, ['-I', '-S', '-c', script, HELPER], { cwd: '/', env: {}, stdio: ['ignore', 'pipe', 'pipe'] });
+        let stdout = '', stderr = '';
+        child.stdout.on('data', (chunk) => { stdout += chunk; });
+        child.stderr.on('data', (chunk) => { stderr += chunk; });
+        child.on('close', (code) => code === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(stderr)));
+    });
+    assert.deepEqual(output, {
+        sameKeyAsSelf: true,
+        scriptUsesSelf: true,
+        q1aRootOnlySelf: true,
+        q1bRootOnlySelf: true,
+        q2ExeRefusal: ['identity-changed', 'child-exe-mismatch'],
+        q2ScriptRefusal: ['identity-changed', 'child-exe-mismatch'],
+        q2NoRootCalls: true,
+        q3ExeRefusal: ['untrusted-fs', 'mount-not-in-process-table'],
+        q3ScriptRefusal: ['untrusted-fs', 'mount-not-in-process-table'],
+        q3CheckedChildRoot: true,
+        q4WrongStartRefusal: ['identity-changed', 'child-start-mismatch'],
+        q4NoRootCalls: true,
+        reserved: 0,
     });
 });

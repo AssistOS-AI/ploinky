@@ -263,3 +263,30 @@ test('Q2-NSpid-6: start-time mismatch between initial stat and post-status re-re
     assert.equal(rig.of('gap').some((record) => record.scope === 'unknown'), true);
     assert.equal(rig.of('snapshot').flatMap((p) => p.programs).some((p) => p.pid === 510), false);
 });
+
+test('Q2-NSpid-7: EACCES gate in tableReader rejects non-EACCES namespace errors (EPERM/EIO) and keeps process unknown', async () => {
+    const { createProcfs } = await import('../../cli/server/workspaceProcesses/procfs.mjs');
+    const reads = [];
+    const fake = createFakeProc();
+    fake.add(1, { ns: BOX, ppid: 0, comm: 'init' });
+    fake.add(520, { ns: BOX, ppid: 1, comm: 'helper', nsPids: [520] });
+    fake.failRead(520, 'ns/pid', 'EPERM');
+    fake.add(521, { ns: BOX, ppid: 1, comm: 'helper2', nsPids: [521] });
+    fake.failRead(521, 'ns/pid', 'EIO');
+    const procfs = createProcfs({ fs: fake.fs, onRead: (kind, pid) => reads.push(`${kind}:${pid}`) });
+    const tr = createTableReader({ procfs, lastReinstall: async () => null });
+    const table = await tr.buildTable([1, 520, 521]);
+    assert.equal(table.get(520)?.ns, null);
+    assert.equal(table.get(520)?.boxPidNs, false);
+    assert.equal(table.get(521)?.ns, null);
+    assert.equal(table.get(521)?.boxPidNs, false);
+    assert.equal(reads.some((r) => r.startsWith('status:')), false);
+
+    const rig = createRig();
+    rig.inventory.setPolicy({ revision: 1, off: [] }, { setBy: 'admin' });
+    rig.proc.add(520, { ns: BOX, ppid: 1, comm: 'helper', nsPids: [520] });
+    rig.proc.failRead(520, 'ns/pid', 'EPERM');
+    await rig.open();
+    assert.equal(rig.of('gap').some((record) => record.scope === 'unknown'), true);
+    assert.equal(rig.of('snapshot').flatMap((p) => p.programs).some((p) => p.pid === 520), false);
+});
