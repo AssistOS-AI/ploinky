@@ -56,10 +56,17 @@ export function createFingerprintService({ reader, now, limits = {}, onDegraded 
     const budget = new Map();
     let running = 0;
     const submittedBy = new Map();
+    const retryRelease = new Set();
+
+    function queueRetryRelease(handles) {
+        for (const handle of handles) retryRelease.add(handle);
+    }
 
     function releaseHandle(handle) {
         try {
-            Promise.resolve(reader.release(handle)).catch(() => {});
+            Promise.resolve(reader.release(handle)).catch((error) => {
+                if (error?.code !== 'reader-restarted' && error?.code !== 'invalid-argument') retryRelease.add(handle);
+            });
         } catch { /* a reader that is gone has nothing left to release */ }
     }
 
@@ -67,7 +74,13 @@ export function createFingerprintService({ reader, now, limits = {}, onDegraded 
         if (!handles.length) return;
         if (typeof reader.releaseMany === 'function') {
             try {
-                Promise.resolve(reader.releaseMany(handles)).catch(() => {});
+                Promise.resolve(reader.releaseMany(handles)).catch((error) => {
+                    if (error?.code === 'reader-restarted') return;
+                    const retry = Array.isArray(error?.failedHandles)
+                        ? error.failedHandles
+                        : (error?.code === 'invalid-argument' ? [] : handles);
+                    queueRetryRelease(retry);
+                });
             } catch { /* a reader that is gone has nothing left to release */ }
             return;
         }
@@ -234,8 +247,7 @@ export function createFingerprintService({ reader, now, limits = {}, onDegraded 
                 if (!reused || reused.key !== key || !reused.owners.has(owner)) {
                     const cached = cache.get(key);
                     if (cached) { waiter.deliver(cached); return { key, handleKey: null, handle: null }; }
-                    waiter.deliver({ unavailable: 'queue-full', reason: 'file handle no longer held' });
-                    return { key, handleKey: null, handle: null };
+                    return { key, handleKey: null, handle: null, reuseMissed: true };
                 }
                 reused.shared = true;
                 entry = reused;
@@ -320,7 +332,8 @@ export function createFingerprintService({ reader, now, limits = {}, onDegraded 
         // Handles are released 60 seconds after they were taken, unless a read still uses them.
         sweep() {
             const at = now();
-            const batch = [];
+            const batch = [...retryRelease];
+            retryRelease.clear();
             for (const entry of [...held.values()]) {
                 if (at - entry.acquiredAt >= config.holdMs) releaseIfIdle(entry, batch);
             }
@@ -333,7 +346,8 @@ export function createFingerprintService({ reader, now, limits = {}, onDegraded 
             queue.length = 0;
             jobs.clear();
             pendingVersions.clear();
-            const batch = [];
+            const batch = [...retryRelease];
+            retryRelease.clear();
             for (const entry of [...held.values()]) if (detachHeld(entry)) batch.push(entry.handle);
             releaseHandles(batch);
         },

@@ -1890,7 +1890,7 @@ print(json.dumps({
     });
 });
 
-test('Question 4 review note (Q4-5): OWN_CHILDREN records starts on spawn/fork and cleans only when reaped', async () => {
+test('Question 4 review note (Q4-5, pinning test): OWN_CHILDREN records starts on spawn/fork and cleans only when reaped', async () => {
     const script = String.raw`
 import importlib.util, json, os, shutil, signal, subprocess, sys, tempfile, time
 spec = importlib.util.spec_from_file_location('helper', sys.argv[1])
@@ -2151,8 +2151,8 @@ test('Slice-2 hardening (S2-H1): released reusedHandle reply returns handle:null
     const second = await pendingSecond;
     assert.equal(second.reusedHandle, true);
     assert.equal(second.handle, null, 'already-released handle id must not be re-registered as a zombie handle');
-    // A subsequent release(77) on a leaked handle must NOT have been registered; only the initial release occurred
-    await assert.rejects(() => reader.release(second.handle), { code: 'ERR_INVALID_ARG_VALUE' }).catch(() => assert.ok(true));
+    // A subsequent release(null) must reject with invalid-argument; no extra release RPC occurred.
+    await assert.rejects(() => reader.release(second.handle), { code: 'invalid-argument' });
     assert.equal(sent.filter((m) => m.op === 'release' && m.handle === 77).length, 1);
 });
 
@@ -2187,4 +2187,209 @@ test('Slice-2 hardening (S2-H3): consecutive encodeMark calls return non-aliased
     assert.equal(b1.readUInt32LE(9), 0);
     assert.equal(b2.readUInt32LE(5), 2);
     assert.equal(b2.readUInt32LE(9), 1);
+});
+
+function createMultiGenMockReader(t, handler) {
+    const generations = [];
+    const encodeJ = (msg) => {
+        const body = Buffer.from(JSON.stringify(msg), 'utf8');
+        const hdr = Buffer.alloc(5);
+        hdr.writeUInt32BE(body.length, 0);
+        hdr[4] = 0x4a;
+        return Buffer.concat([hdr, body]);
+    };
+    const reader = createReader({
+        command: ['/usr/bin/python3', '-I', '-S', HELPER],
+        timeoutMs: 2000,
+        restartDelayMs: 10,
+        readIdentity: async () => ({ start: '10', argv: ['/usr/bin/python3', '-I', '-S', HELPER], uid: 0 }),
+        spawn() {
+            const genIndex = generations.length + 1;
+            const child = new EventEmitter();
+            const openHandles = new Set();
+            const state = { genIndex, child, openHandles, requests: [], crash() {
+                child.exitCode = 1;
+                child.emit('exit', 1, null);
+                child.emit('close', 1, null);
+            } };
+            generations.push(state);
+            child.stdin = new PassThrough();
+            child.stdout = new PassThrough();
+            child.stderr = new PassThrough();
+            child.exitCode = null;
+            child.signalCode = null;
+            child.kill = () => {
+                if (child.exitCode !== null) return;
+                child.exitCode = 0;
+                child.emit('exit', 0, null);
+                child.emit('close', 0, null);
+            };
+            let buf = '';
+            const send = (reply) => child.stdout.write(encodeJ(reply));
+            child.stdin.on('data', (chunk) => {
+                buf += chunk.toString('utf8');
+                for (let idx = buf.indexOf('\n'); idx >= 0; idx = buf.indexOf('\n')) {
+                    const line = buf.slice(0, idx);
+                    buf = buf.slice(idx + 1);
+                    if (!line.trim()) continue;
+                    const msg = JSON.parse(line);
+                    state.requests.push(msg);
+                    handler({ genIndex, msg, openHandles, send, state });
+                }
+            });
+            queueMicrotask(() => send({
+                id: 0, ready: true, protocol: 2, pid: 5000 + genIndex, start: '10',
+                argv: ['/usr/bin/python3', '-I', '-S', HELPER], uid: 0,
+            }));
+            return child;
+        },
+    });
+    t.after(async () => { await reader.stop(); });
+    return { reader, generations };
+}
+
+test('Slice-2 review (S2-R1): mixed-generation releaseMany drops stale generation locally and closes current handles without throwing', async (t) => {
+    let nextHandle = 1;
+    const { reader, generations } = createMultiGenMockReader(t, ({ msg, openHandles, send }) => {
+        if (msg.op === 'openExecutable') {
+            const hid = nextHandle++;
+            openHandles.add(hid);
+            send({
+                id: msg.id, ok: true, handle: hid, size: 10, inode: String(100 + hid), device: '1',
+                mtimeNs: '1000', ctimeNs: '1000', dirWorldWritable: false,
+                mount: { id: 1, point: '/usr/bin', fstype: 'overlay', readOnly: true },
+            });
+        } else if (msg.op === 'releaseMany') {
+            for (const hid of msg.handles) openHandles.delete(hid);
+            send({ id: msg.id, ok: true });
+        } else if (msg.op === 'release') {
+            openHandles.delete(msg.handle);
+            send({ id: msg.id, ok: true });
+        }
+    });
+    await reader.start();
+    const oldOpened = await reader.openExecutable({ pid: 10, start: 100, mark: '1', owner: 'repo/a' });
+    generations[0].crash();
+    // Wait until generation 2 is ready and can open a handle
+    let newOpened = null;
+    for (let i = 0; i < 40; i += 1) {
+        try {
+            newOpened = await reader.openExecutable({ pid: 11, start: 101, mark: '2', owner: 'repo/a' });
+            break;
+        } catch {
+            await new Promise((r) => setTimeout(r, 10));
+        }
+    }
+    assert.ok(newOpened && generations.length >= 2, 'second helper must start after first crashes');
+    await reader.releaseMany([oldOpened.handle, newOpened.handle]);
+    assert.equal(generations[1].openHandles.size, 0, 'new helper must have zero open handles left');
+});
+
+test('Slice-2 review (S2-R2): failing middle chunk still sends trailing chunk and keeps failed chunk releasable', async (t) => {
+    let failChunk2Once = true;
+    const { reader, generations } = createMultiGenMockReader(t, ({ msg, openHandles, send }) => {
+        if (msg.op === 'openExecutable') {
+            openHandles.add(msg.id);
+            send({
+                id: msg.id, ok: true, handle: msg.id, size: 10, inode: String(500 + msg.id), device: '1',
+                mtimeNs: '1000', ctimeNs: '1000', dirWorldWritable: false,
+                mount: { id: 1, point: '/usr/bin', fstype: 'overlay', readOnly: true },
+            });
+        } else if (msg.op === 'releaseMany') {
+            if (failChunk2Once && msg.handles.length === 128 && openHandles.size < 260) {
+                failChunk2Once = false;
+                send({ id: msg.id, ok: false, error: 'timeout', reason: 'simulated-chunk-failure' });
+                return;
+            }
+            for (const hid of msg.handles) openHandles.delete(hid);
+            send({ id: msg.id, ok: true });
+        }
+    });
+    await reader.start();
+    const handles = [];
+    for (let i = 0; i < 260; i += 1) {
+        handles.push((await reader.openExecutable({ pid: 300 + i, start: 100 + i, mark: String(i), owner: 'repo/a' })).handle);
+    }
+    assert.equal(generations[0].openHandles.size, 260);
+    let caught = null;
+    try {
+        await reader.releaseMany(handles);
+    } catch (error) {
+        caught = error;
+    }
+    assert.ok(caught, 'middle chunk failure must reject');
+    assert.equal(caught.failedHandles?.length, 128, 'err.failedHandles must name only the 128 failed handles');
+    // Chunks 1 (128) and 3 (4) must already be released in the helper even though chunk 2 failed!
+    assert.equal(generations[0].openHandles.size, 128, 'chunk 1 and trailing chunk 3 must both be released');
+    await reader.releaseMany(caught.failedHandles);
+    assert.equal(generations[0].openHandles.size, 0, 'retrying err.failedHandles must close remaining handles cleanly');
+});
+
+test('Slice-2 review (S2-R3): already-released handle in releaseMany still releases valid siblings without leaking', async (t) => {
+    const { reader, generations } = createMultiGenMockReader(t, ({ msg, openHandles, send }) => {
+        if (msg.op === 'openExecutable') {
+            openHandles.add(msg.id);
+            send({
+                id: msg.id, ok: true, handle: msg.id, size: 10, inode: String(900 + msg.id), device: '1',
+                mtimeNs: '1000', ctimeNs: '1000', dirWorldWritable: false,
+                mount: { id: 1, point: '/usr/bin', fstype: 'overlay', readOnly: true },
+            });
+        } else if (msg.op === 'release') {
+            openHandles.delete(msg.handle);
+            send({ id: msg.id, ok: true });
+        } else if (msg.op === 'releaseMany') {
+            for (const hid of msg.handles) openHandles.delete(hid);
+            send({ id: msg.id, ok: true });
+        }
+    });
+    await reader.start();
+    const live1 = (await reader.openExecutable({ pid: 401, start: 10, mark: '1', owner: 'repo/a' })).handle;
+    const preReleased = (await reader.openExecutable({ pid: 402, start: 11, mark: '2', owner: 'repo/a' })).handle;
+    const live2 = (await reader.openExecutable({ pid: 403, start: 12, mark: '3', owner: 'repo/a' })).handle;
+    await reader.release(preReleased);
+    await assert.rejects(
+        () => reader.releaseMany([live1, preReleased, live2]),
+        { code: 'invalid-argument' },
+    );
+    assert.equal(generations[0].openHandles.size, 0, 'live1 and live2 must both be released even when one item is invalid');
+});
+
+test('Slice-2 review (S2-R4): readerGate.releaseMany batches per owner so a saturated owner cannot delay another owner', async () => {
+    const { createReaderGate } = await import('../../cli/server/workspaceProcesses/readerGate.mjs');
+    const releasedBatches = [];
+    let releaseSlowGate;
+    const slowBlocker = new Promise((resolve) => { releaseSlowGate = resolve; });
+    const hSlowHeld = { id: 'slow-held' };
+    const hSlow = { id: 'slow-1' };
+    const hFast = { id: 'fast-1' };
+    const gate = createReaderGate({
+        perOwner: 1,
+        reader: {
+            async openExecutable(req) {
+                if (req.owner === 'repo/slow') return { handle: req.pid === 1 ? hSlowHeld : hSlow };
+                return { handle: hFast };
+            },
+            async fingerprint() {
+                await slowBlocker;
+                return { sha256: 'a'.repeat(64), bytes: 1 };
+            },
+            async releaseMany(handles) {
+                releasedBatches.push(handles);
+            },
+        },
+    });
+    await gate.openExecutable({ owner: 'repo/slow', pid: 1 });
+    await gate.openExecutable({ owner: 'repo/slow', pid: 2 });
+    await gate.openExecutable({ owner: 'repo/fast', pid: 3 });
+    // Saturate repo/slow's 1 concurrent slot with a blocked fingerprint call
+    const hung = gate.fingerprint(hSlowHeld, { maxBytes: 10 });
+    const pendingMany = gate.releaseMany([hSlow, hFast]);
+    // Give microtasks a turn: repo/fast must release immediately even though repo/slow is saturated and listed first!
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(releasedBatches.length, 1, 'repo/fast releaseMany batch must run without waiting on saturated repo/slow');
+    assert.deepEqual(releasedBatches[0], [hFast]);
+    releaseSlowGate();
+    await Promise.all([hung, pendingMany]);
+    assert.equal(releasedBatches.length, 2);
+    assert.deepEqual(releasedBatches[1], [hSlow]);
 });

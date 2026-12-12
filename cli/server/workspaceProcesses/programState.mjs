@@ -37,6 +37,12 @@ export function processIdentity(procfs, identity) {
 // fails the poll. With `analyze: false` (the periodic check) only a digest of the command line is asked for: the bytes are
 // requested for a program that is new or whose digest changed, and then with the most the owner's budget still allows, so that a
 // longer line is not even copied (`deferred`).
+//
+// Same-poll bracket (`preVerified: true`): callers that already verified `(pid, start, startStack)` in this poll via
+// `tableReader` (t0 = poll-start table read in `discover` and the 5 s `deepCheck`) may skip the duplicate pre-read check here
+// because line 64 still performs a real post-read `sameProcess(procfs, identity)` read of `/proc/<pid>/stat` (t2) after reading
+// cmdline, exe and owner/uid, catching exit, PID reuse and `execve` (`startStack`). Applies strictly to `/proc` metadata reads;
+// file opens in `readerHelper.py` must never rely on `preVerified`.
 export async function readDirectDetails(procfs, pid, {
     previousUid = null, previousOwnerId = null, analyze = true, budget = null, withholdEngine = false, inlineDigest = null, identity = null, preVerified = false, active = () => true,
 } = {}) {

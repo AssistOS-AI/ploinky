@@ -120,6 +120,7 @@ export function createDeepCheck({ procfs, reader, fingerprints, config, isLive, 
             && prog.detailsVersion === version && prog.commandEpoch === commandEpoch;
         const current = () => stateValid() && sameProcess(procfs, identity);
         const direct = await readDirectDetails(procfs, prog.pid, {
+            // Same-poll [t0, t2] metadata bracket (post-read sameProcess at programState.mjs:64; metadata reads only, never file opens).
             identity, preVerified, active: () => isLive(prog) && !prog.exited, previousUid: prog.uid, previousOwnerId: prog.ownerId, analyze: false,
         });
         if (!direct || !stateValid()) return;

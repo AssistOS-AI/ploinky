@@ -131,12 +131,46 @@ export function createReaderGate({
         },
         async releaseMany(handles) {
             if (!Array.isArray(handles) || !handles.length) return;
-            const owner = ownerOfHandle(handles[0]);
-            for (const handle of handles) handleOwner.delete(handle);
-            if (typeof reader.releaseMany === 'function') {
-                return run(owner, () => reader.releaseMany(handles), { priority: true });
+            const byOwner = new Map();
+            for (const handle of handles) {
+                const owner = ownerOfHandle(handle);
+                if (!byOwner.has(owner)) byOwner.set(owner, []);
+                byOwner.get(owner).push(handle);
             }
-            for (const handle of handles) await run(owner, () => reader.release(handle), { priority: true });
+            const failedSet = new Set();
+            let firstError = null;
+            await Promise.all([...byOwner].map(async ([owner, group]) => {
+                if (typeof reader.releaseMany === 'function') {
+                    try {
+                        await run(owner, () => reader.releaseMany(group), { priority: true });
+                        for (const handle of group) handleOwner.delete(handle);
+                    } catch (error) {
+                        const groupFailed = Array.isArray(error?.failedHandles)
+                            ? new Set(error.failedHandles)
+                            : (error?.code === 'invalid-argument' || error?.code === 'reader-restarted' ? new Set() : new Set(group));
+                        for (const handle of group) {
+                            if (groupFailed.has(handle)) failedSet.add(handle);
+                            else handleOwner.delete(handle);
+                        }
+                        firstError ||= error;
+                    }
+                    return;
+                }
+                for (const handle of group) {
+                    try {
+                        await run(owner, () => reader.release(handle), { priority: true });
+                        handleOwner.delete(handle);
+                    } catch (error) {
+                        if (error?.code === 'invalid-argument' || error?.code === 'reader-restarted') handleOwner.delete(handle);
+                        else failedSet.add(handle);
+                        firstError ||= error;
+                    }
+                }
+            }));
+            if (firstError) {
+                if (failedSet.size) firstError.failedHandles = [...failedSet];
+                throw firstError;
+            }
         },
         stats: () => ({ active, queued: [...queues.values()].reduce((sum, queue) => sum + queue.length, 0), peak }),
     };

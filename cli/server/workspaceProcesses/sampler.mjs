@@ -450,6 +450,7 @@ export function createSampler(deps) {
     // Returns the new program, null when the process is gone, or 'deferred' when the owner's analysis budget for this poll is spent.
     async function discover(entry, owner, t, via) {
         const direct = await readDirectDetails(via, entry.pid, {
+            // Same-poll [t0, t2] metadata bracket (post-read sameProcess at programState.mjs:64; metadata reads only, never file opens).
             identity: entry, preVerified: true, active: () => running, budget: budgetFor(owner.key),
             withholdEngine: owner.kind === 'ploinky', inlineDigest: digestFor(owner.key),
         });
@@ -775,6 +776,7 @@ export function createSampler(deps) {
                 settleProofWait(prog, t);
                 if (!prog.ready || prog.checking || t - prog.lastDeepAt < config.deepIntervalMs) continue;
                 prog.checking = true;
+                // Same-poll [t0, t2] metadata bracket verified by tableReader at poll start and programState.mjs:64 post-read.
                 deepCheck(prog, t, { preVerified: true }).catch(() => {}).finally(() => { prog.checking = false; });
             }
             // The details of new programs are waited for only when a snapshot is due, so that it is complete; otherwise each is

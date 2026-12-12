@@ -688,21 +688,72 @@ export function createReader({
         if (!Array.isArray(list)) throw invalidArgument('handles must be an array');
         if (!list.length) return;
         const byGeneration = new Map();
+        const seen = new Set();
+        let invalidError = null;
         for (const handle of list) {
+            if (seen.has(handle)) continue;
+            seen.add(handle);
             const entry = handles.get(handle);
-            if (!entry || entry.released) throw invalidArgument('unknown or released handle');
-            entry.released = true;
-            if (entry.record?.handlesById?.get(entry.id) === handle) entry.record.handlesById.delete(entry.id);
-            if (!byGeneration.has(entry.generation)) byGeneration.set(entry.generation, []);
-            byGeneration.get(entry.generation).push(entry.id);
-        }
-        if (!active) throw readerError('reader-unavailable', 'not-started');
-        const CHUNK = 128;
-        for (const [gen, ids] of byGeneration) {
-            if (!helper?.ready || helper.generation !== gen) throw readerError('reader-restarted');
-            for (let i = 0; i < ids.length; i += CHUNK) {
-                await submit({ op: 'releaseMany', handles: ids.slice(i, i + CHUNK) }, { generation: gen }).promise;
+            if (!entry || entry.released) {
+                invalidError ||= invalidArgument('unknown or released handle');
+                continue;
             }
+            if (!byGeneration.has(entry.generation)) byGeneration.set(entry.generation, []);
+            byGeneration.get(entry.generation).push({ handle, entry });
+        }
+        const failedHandles = [];
+        let firstError = null;
+        const markReleased = (items) => {
+            for (const { handle, entry } of items) {
+                entry.released = true;
+                if (entry.record?.handlesById?.get(entry.id) === handle) entry.record.handlesById.delete(entry.id);
+            }
+        };
+        const unmarkReleased = (items) => {
+            for (const { handle, entry } of items) {
+                entry.released = false;
+                if (!entry.record?.gone && entry.record?.handlesById) entry.record.handlesById.set(entry.id, handle);
+            }
+        };
+        const isDeadGeneration = (gen, sampleEntry) => Boolean(sampleEntry.record?.gone) || gen < generation;
+        const CHUNK = 128;
+        for (const [gen, items] of byGeneration) {
+            if (isDeadGeneration(gen, items[0].entry)) {
+                // Dead or replaced helper: its OS fds no longer exist, so drop locally without throwing.
+                markReleased(items);
+                continue;
+            }
+            for (let i = 0; i < items.length; i += CHUNK) {
+                const chunk = items.slice(i, i + CHUNK);
+                if (isDeadGeneration(gen, chunk[0].entry)) {
+                    markReleased(chunk);
+                    continue;
+                }
+                if (!active || !helper?.ready || helper.generation !== gen) {
+                    for (const { handle } of chunk) failedHandles.push(handle);
+                    firstError ||= active ? readerError('reader-restarted') : readerError('reader-unavailable', 'not-started');
+                    continue;
+                }
+                const op = submit({ op: 'releaseMany', handles: chunk.map(({ entry }) => entry.id) }, { generation: gen });
+                const sent = Boolean(op.record);
+                if (sent) markReleased(chunk);
+                try {
+                    await op.promise;
+                } catch (error) {
+                    if (isDeadGeneration(gen, chunk[0].entry)) {
+                        markReleased(chunk);
+                    } else {
+                        if (sent) unmarkReleased(chunk);
+                        for (const { handle } of chunk) failedHandles.push(handle);
+                        firstError ||= error;
+                    }
+                }
+            }
+        }
+        const err = firstError || invalidError;
+        if (err) {
+            if (failedHandles.length) err.failedHandles = failedHandles;
+            throw err;
         }
     }
     // Resolves to a readable stream, or rejects when the handle or limit is unusable; later

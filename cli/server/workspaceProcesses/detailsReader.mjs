@@ -93,13 +93,13 @@ export function createDetailsReader({ reader, fingerprints, isLive, ownerMonitor
 
     const optionalBoolean = (value) => (value === true || value === false ? value : null);
 
-    async function openExecutable(prog, eligible) {
+    async function openExecutable(prog, eligible, { allowReuse = true } = {}) {
         let info;
         try {
             const request = {
                 pid: prog.pid, start: prog.start, mark: prog.startStack, owner: readerOwner(prog),
                 privateRoot: prog.container?.privateRoot,
-                reuseHeld: !prog.exe.linkText.endsWith(DELETED_SUFFIX) && !prog.container?.privateRoot,
+                reuseHeld: allowReuse && !prog.exe.linkText.endsWith(DELETED_SUFFIX) && !prog.container?.privateRoot,
             };
             info = await reader.openExecutable(request, eligible);
             if (info?.reusedHandle && !info.handle && eligible()) {
@@ -166,6 +166,27 @@ export function createDetailsReader({ reader, fingerprints, isLive, ownerMonitor
         draft.files.script = { key: tracked.key, handleKey: tracked.handleKey, size: info.size, mount: info.mount, location: draft.script.location, path };
     }
 
+    async function handleBlockedExe(prog, id, draft, eligible, info) {
+        draft.exe.dirWorldWritable = optionalBoolean(info.dirWorldWritable);
+        draft.exe.location = locate(info.mount, prog);
+        if (!['ploinky-run', 'unverified'].includes(draft.exe.location)) return false;
+        // A run file or secret is never fingerprinted or held.
+        await releaseIfOwned(info);
+        if (!eligible()) return 'ineligible';
+        if (draft.exe.location === 'unverified') answerUnverified(prog, id, 'exe', info.mount);
+        else deliverFingerprint(prog, id, 'exe', { unavailable: 'restricted', reason: 'file provided by Ploinky for the agent run' });
+        return 'handled';
+    }
+
+    function handleExeOpenFailure(prog, id, draft, observation, opened) {
+        const disagrees = readerDisagrees(prog, observation.mark, opened.error);
+        endProofWait(prog, id, 'exe');
+        deliverFingerprint(prog, id, 'exe', withheldReason(observation, 'exe', disagrees ? disagreement(opened.error) : opened.result));
+        if (GONE.has(opened.error?.code) && !disagrees) return false;
+        draft.exe.location = 'other';
+        return true;
+    }
+
     async function readDetails(prog) {
         prog.detailsVersion += 1;
         prog.retryDetails = false;
@@ -174,22 +195,16 @@ export function createDetailsReader({ reader, fingerprints, isLive, ownerMonitor
         const observation = { exe: { ...prog.exe }, scriptChoice: prog.scriptChoice, owner: readerOwner(prog), mark: prog.startStack, cmd: prog.cmd, comm: prog.comm, scriptChoiceLiteral: prog.scriptChoiceLiteral, epoch: { ...prog.fileEpoch }, mountRevision: prog.container?.mountRevision, proof: prog.container?.mountProof };
         const eligible = () => isLive(prog) && prog.gen === id.gen && prog.detailsVersion === version;
         const draft = { exe: { ...prog.exe }, script: scriptShape(prog.scriptChoice), files: { exe: null, script: null } };
-        const opened = await openExecutable(prog, eligible);
+        let opened = await openExecutable(prog, eligible);
         if (opened.stale || !eligible()) {
             await releaseIfOwned(opened.info);
             return;
         }
         if (opened.info) {
             const { info } = opened;
-            draft.exe.dirWorldWritable = optionalBoolean(info.dirWorldWritable);
-            draft.exe.location = locate(info.mount, prog);
-            if (['ploinky-run', 'unverified'].includes(draft.exe.location)) {
-                // A run file or secret is never fingerprinted or held.
-                await releaseIfOwned(info);
-                if (!eligible()) return;
-                if (draft.exe.location === 'unverified') answerUnverified(prog, id, 'exe', info.mount);
-                else deliverFingerprint(prog, id, 'exe', { unavailable: 'restricted', reason: 'file provided by Ploinky for the agent run' });
-            } else {
+            const blocked = await handleBlockedExe(prog, id, draft, eligible, info);
+            if (blocked === 'ineligible') return;
+            if (!blocked) {
                 if (observation.exe.linkText.endsWith(DELETED_SUFFIX)) {
                     const confirmed = await confirmDeleted(info.handle, observation.exe.linkText, eligible);
                     if (confirmed === null) draft.confirmUnknown = true;
@@ -209,16 +224,39 @@ export function createDetailsReader({ reader, fingerprints, isLive, ownerMonitor
                     // The answer can come after the agent was switched off or the program replaced: the handle is not ours to keep then.
                     if (!eligible()) { await releaseIfOwned(info); return; }
                 }
+                const trackExe = (exeInfo) => fingerprints.track({
+                    info: exeInfo,
+                    which: 'exe',
+                    waiter: waiterFor(prog, id, 'exe', observation.epoch.exe, observation, referenceKey({ ...id, startStack: observation.mark, readerLabel: observation.owner }, 'exe', exeInfo)),
+                });
                 endProofWait(prog, id, 'exe');
-                const tracked = fingerprints.track({ info, which: 'exe', waiter: waiterFor(prog, id, 'exe', observation.epoch.exe, observation, referenceKey({ ...id, startStack: observation.mark, readerLabel: observation.owner }, 'exe', info)) });
-                draft.files.exe = { key: tracked.key, handleKey: tracked.handleKey, size: info.size, mount: info.mount, location: draft.exe.location };
+                let tracked = trackExe(info);
+                let activeInfo = info;
+                if (tracked.reuseMissed && eligible()) {
+                    // The held handle missed the service's heldByHandle table in flight (for example evicted/swept); reopen un-reused once.
+                    opened = await openExecutable(prog, eligible, { allowReuse: false });
+                    if (opened.stale || !eligible()) { await releaseIfOwned(opened.info); return; }
+                    if (opened.info) {
+                        activeInfo = opened.info;
+                        const retryBlocked = await handleBlockedExe(prog, id, draft, eligible, activeInfo);
+                        if (retryBlocked === 'ineligible') return;
+                        if (retryBlocked) tracked = null;
+                        else {
+                            endProofWait(prog, id, 'exe');
+                            tracked = trackExe(activeInfo);
+                        }
+                    } else {
+                        if (!handleExeOpenFailure(prog, id, draft, observation, opened)) return;
+                        activeInfo = null;
+                        tracked = null;
+                    }
+                }
+                if (tracked && activeInfo) {
+                    draft.files.exe = { key: tracked.key, handleKey: tracked.handleKey, size: activeInfo.size, mount: activeInfo.mount, location: draft.exe.location };
+                }
             }
-        } else {
-            const disagrees = readerDisagrees(prog, observation.mark, opened.error);
-            endProofWait(prog, id, 'exe');
-            deliverFingerprint(prog, id, 'exe', withheldReason(observation, 'exe', disagrees ? disagreement(opened.error) : opened.result));
-            if (GONE.has(opened.error?.code) && !disagrees) return;
-            draft.exe.location = 'other';
+        } else if (!handleExeOpenFailure(prog, id, draft, observation, opened)) {
+            return;
         }
         if (draft.script.status === 'found') await readScript(prog, id, draft, eligible, observation);
         if (!eligible()) return;
