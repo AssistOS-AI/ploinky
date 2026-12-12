@@ -171,3 +171,32 @@ test('A4: a reader answer that arrives after the agent was switched off is relea
     assert.deepEqual(rig.records.slice(countBefore), [], 'nothing about the agent reaches the stream');
     assert.ok(!rig.inventory.sampler.fingerprints.heldOwners().includes('repo/alpha'));
 });
+
+test('D18: a gap record naming a switched-off agent carries only the agent ref and reason, with no pid, command or path', async () => {
+    const rig = createRig();
+    const alpha = rig.addAgent('repo/alpha', { firstPid: 100 });
+    alpha.spawn(101, { comm: 'worker', exe: '/tmp/secret-sleep-bin', args: ['/tmp/secret-sleep-bin', '--flag', '300'] });
+    rig.inventory.setPolicy({ revision: 1, off: [] }, { setBy: 'admin' });
+    await rig.open();
+
+    // Switch off while alpha has a running process, then switch back on so both opening and closing gaps are inspected.
+    rig.inventory.setPolicy({ revision: 2, off: ['repo/alpha'] }, { setBy: 'admin' });
+    await rig.tick(1000);
+    await rig.tick(3000);
+    rig.inventory.setPolicy({ revision: 3, off: [] }, { setBy: 'admin' });
+    await rig.tick(1000);
+
+    const gaps = rig.of('gap').filter((record) => record.scope === 'repo/alpha');
+    assert.equal(gaps.length, 2, 'opening and closing monitoring-off gaps');
+    const forbidden = ['pid', 'ppid', 'program', 'programs', 'cmd', 'exe', 'path', 'script', 'comm', 'name', 'uid', 'detail', 'sha256', 'owner'];
+    for (const gap of gaps) {
+        assert.deepEqual(Object.keys(gap).sort(), ['at', 'e', 'from', 'reason', 's', 'scope', 't', 'to']);
+        assert.equal(gap.reason, 'monitoring-off');
+        assert.equal(gap.scope, 'repo/alpha');
+        for (const key of forbidden) assert.equal(key in gap, false, `gap must not carry ${key}`);
+        const text = JSON.stringify(gap);
+        for (const leaked of ['secret-sleep-bin', '--flag', 'worker', '101', '300']) {
+            assert.equal(text.includes(leaked), false, `gap must not leak ${leaked}`);
+        }
+    }
+});
