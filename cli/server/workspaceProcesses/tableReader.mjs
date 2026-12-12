@@ -35,23 +35,44 @@ export function createTableReader({ procfs, lastReinstall }) {
         if (!stat) return;
         let cached = nsCache.get(pid);
         let ns;
+        let boxPidNs = false;
         if (cached && cached.start === stat.start) {
             ns = cached.ns;
+            boxPidNs = Boolean(cached.boxPidNs);
         } else {
             // Only a link that was read is remembered: a failed read is tried again at the next poll. A link that
             // answers "gone" belongs to a process that exited since its status line was read: it is not in this table.
+            let nsError = null;
             try {
                 ns = procfs.readNamespace(pid);
-            } catch {
+            } catch (error) {
                 ns = ''; // cannot be read (a permission error, for example): the process stays, with no namespace
+                nsError = error;
             }
             if (ns === null) return;
-            if (ns) nsCache.set(pid, { start: stat.start, ns });
-            else ns = null;
+            if (ns) {
+                nsCache.set(pid, { start: stat.start, ns, boxPidNs: false });
+            } else {
+                ns = null;
+                if (nsError?.code === 'EACCES' && typeof procfs.readStatusNsPid === 'function') {
+                    try {
+                        const nsPids = procfs.readStatusNsPid(pid);
+                        if (Array.isArray(nsPids) && nsPids.length === 1 && nsPids[0] === String(pid)) {
+                            const again = procfs.readStatFresh ? procfs.readStatFresh(pid) : procfs.readStat(pid);
+                            if (again && again.start === stat.start) boxPidNs = true;
+                        }
+                    } catch {
+                        boxPidNs = false;
+                    }
+                }
+                if (boxPidNs) nsCache.set(pid, { start: stat.start, ns: null, boxPidNs: true });
+            }
         }
         // A status line that did not change gives the same parsed object: the entry of the last poll is reused as it is.
         const known = previous.get(pid);
-        table.set(pid, known && known.source === stat && known.ns === ns ? known : { ...stat, ns, source: stat, key: programKey(stat.pid, stat.start) });
+        table.set(pid, known && known.source === stat && known.ns === ns && Boolean(known.boxPidNs) === boxPidNs
+            ? known
+            : { ...stat, ns, boxPidNs, source: stat, key: programKey(stat.pid, stat.start) });
     }
 
     function prune(cache, table) {

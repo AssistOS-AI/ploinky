@@ -57,6 +57,7 @@ export function createFakeProc(root = '/proc') {
     const procs = new Map();
     const set = (fields, number, value) => { fields[number] = String(value); };
     function statText(pid, proc) {
+        if (typeof proc.onStat === 'function') proc.onStat(proc);
         const fields = Array(52).fill('0');
         set(fields, 3, 'S');
         set(fields, 4, proc.ppid);
@@ -110,7 +111,11 @@ export function createFakeProc(root = '/proc') {
             const { pid, proc, name } = locate(path);
             count('sync', name);
             if (name === 'stat') return statText(pid, proc);
-            if (name === 'status') return `Name:\t${proc.comm}\nUid:\t${proc.boxUid}\t${proc.boxUid}\t${proc.boxUid}\t${proc.boxUid}\n`;
+            if (name === 'status') {
+                if (proc.statusText !== undefined) return proc.statusText;
+                const nsLine = Array.isArray(proc.nsPids) ? `NSpid:\t${proc.nsPids.join('\t')}\n` : '';
+                return `Name:\t${proc.comm}\nUid:\t${proc.boxUid}\t${proc.boxUid}\t${proc.boxUid}\t${proc.boxUid}\n${nsLine}`;
+            }
             if (name === 'uid_map') {
                 if (proc.uidMap === null) throw enoent(path);
                 return proc.uidMap;

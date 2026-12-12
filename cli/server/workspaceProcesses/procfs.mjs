@@ -104,6 +104,20 @@ export function parseStatLine(text) {
     };
 }
 
+// Parses `NSpid:` from `/proc/<pid>/status`. Returns an array of positive integer PID strings only
+// when there is strictly one valid `NSpid:` line with at least one entry, otherwise null.
+export function parseNsPid(statusText) {
+    const matches = String(statusText || '').match(/^NSpid:[ \t]*.*$/gm);
+    if (!matches || matches.length !== 1) return null;
+    const body = matches[0].slice(6).trim();
+    if (!body) return null;
+    const tokens = body.split(/[ \t]+/);
+    for (const token of tokens) {
+        if (!/^[1-9]\d*$/.test(token) || !Number.isSafeInteger(Number(token))) return null;
+    }
+    return tokens;
+}
+
 // Translates a user id seen from the reader's namespace into the id inside the process's own user namespace, or null.
 export function translateUid(value, mapText) {
     if (!Number.isSafeInteger(value)) return null;
@@ -211,6 +225,13 @@ export function createProcfs({ root = '/proc', fs = defaultProcFs, onRead = () =
             if (stat) statMemo.set(pid, { bytes: Buffer.from(scratch.subarray(0, used)), stat });
             return stat;
         }),
+        readStatFresh: (pid) => guardedSync('stat', pid, () => {
+            const path = at(pid, 'stat');
+            const used = fs.readInto(path, scratch);
+            if (used >= scratch.length) return parseStatLine(String(fs.readFileSync(path)));
+            return parseStatLine(scratch.toString('utf8', 0, used));
+        }),
+        readStatusNsPid: (pid) => guardedSync('status', pid, () => parseNsPid(String(fs.readFileSync(at(pid, 'status'))))),
         readNamespace: (pid) => guardedSync('ns', pid, () => fs.readlinkSync(at(pid, 'ns/pid'))),
         readExeLink: (pid) => guardedSync('exe', pid, () => fs.readlinkSync(at(pid, 'exe'))),
         // The one asynchronous read: it reads the target's memory.

@@ -32,8 +32,6 @@ export function analyzeTable({ table, containers, boxFirstPid = 1 }) {
         if (first?.ns) byNamespace.set(first.ns, container);
         if (container.name) byName.set(container.name, container);
     }
-    const boxFirst = table.get(boxFirstPid);
-    const boxNs = boxFirst?.ns || null;
     const info = new Map();
     const candidates = new Map();
 
@@ -50,16 +48,11 @@ export function analyzeTable({ table, containers, boxFirstPid = 1 }) {
         }
         if (role === 'candidate' && !sameNamespace) candidates.set(ns, { first: entry, conmon: parentEntry });
         const rootPid = listed ? listed.firstPid : first;
-        const trusted = !agentish(role) && (entry.pid === boxFirstPid || Boolean(parent?.trusted));
-        const inBoxNs = Boolean(boxNs && ns === boxNs && !agentish(role) && (entry.pid === boxFirstPid || Boolean(parent?.inBoxNs)));
         return {
             role,
             first,
             outer: parent ? (agentish(parent.role) && parentEntry.ns !== ns ? parentEntry.ns : parent.outer) : null,
-            trusted,
-            inBoxNs,
-            // Only true when a real parent chain exists and every ancestor's PID namespace was read as the Box's own.
-            boxChain: Boolean(parent && parent.trusted && parent.inBoxNs),
+            trusted: !agentish(role) && (entry.pid === boxFirstPid || Boolean(parent?.trusted)),
             reachesBox: entry.pid === boxFirstPid || Boolean(parent?.reachesBox),
             complete: entry.pid === boxFirstPid || entry.ppid === 0 || Boolean(parent?.complete),
             tree: entry.pid === rootPid || (sameNamespace && parent.tree),
@@ -135,10 +128,10 @@ export function resolveOwners({
             if (previous) return previous;
         }
         if (!entry.ns) {
-            return {
-                kind: facts.complete && facts.boxChain ? 'ploinky' : 'unknown',
-                container: null, nested: false, origin: 'tree',
-            };
+            if (entry.boxPidNs === true) {
+                return { kind: 'ploinky', container: null, nested: false, origin: facts.reachesBox ? 'tree' : (facts.complete ? 'exec' : 'tree') };
+            }
+            return { kind: 'unknown', container: null, nested: false, origin: 'tree' };
         }
         if (facts.outer) {
             const outerListed = byNamespace.get(facts.outer);
