@@ -643,3 +643,26 @@ test('Slice 2 (S2-3): release-on-hit sends zero release RPCs on churn and still 
     await rig.tick(65_000);
     assert.ok(releaseManyCalls.length >= 1 && releaseManyCalls[0].length === heldBefore111, 'expiry batches through releaseMany');
 });
+
+test('Slice-2 hardening (S2-H4): detailsReader retries openExecutable once with reuseHeld:false on null-reused race', async () => {
+    const rig = await rigWithPolicy();
+    const alpha = rig.addAgent('repo/alpha', { firstPid: 100 });
+    const origOpen = rig.reader.openExecutable;
+    const reuseFlags = [];
+    rig.reader.openExecutable = async (req, guard) => {
+        if (req.pid === 120) reuseFlags.push(Boolean(req.reuseHeld));
+        const res = await origOpen(req, guard);
+        if (req.pid === 120 && reuseFlags.length === 1) {
+            return { ...res, handle: null, reusedHandle: true };
+        }
+        return res;
+    };
+    alpha.spawn(120, { comm: 'sleep', exe: '/usr/bin/sleep', args: ['sleep', '0.5'] });
+    rig.reader.setExecutable(120, { inode: 777, content: 'ELF-retry-binary' });
+    await rig.open();
+    assert.deepEqual(reuseFlags, [true, false], 'detailsReader must retry openExecutable once with reuseHeld:false');
+    const fpRec = rig.of('fingerprint').find((r) => r.id.pid === 120);
+    const snap = rig.of('snapshot').flatMap((r) => r.programs).find((p) => p.pid === 120);
+    const sha256 = snap?.exe?.fingerprint?.sha256 || fpRec?.sha256;
+    assert.equal(sha256, sha256Of('ELF-retry-binary'), 'pid 120 must finish with the real exe sha256');
+});

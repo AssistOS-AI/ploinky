@@ -112,7 +112,7 @@ export function createReaderGate({
         stop: () => reader.stop?.(),
         async openExecutable(request, guard, { priority = false } = {}) {
             const info = await run(request.owner || '', () => reader.openExecutable(request), { guard, priority });
-            if (info?.handle !== undefined) handleOwner.set(info.handle, request.owner || '');
+            if (info?.handle && !info.reusedHandle) handleOwner.set(info.handle, request.owner || '');
             return info;
         },
         async openScript(request, guard, { priority = false } = {}) {

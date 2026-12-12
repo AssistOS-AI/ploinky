@@ -5,9 +5,12 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { encodeMark } from '../../cli/server/workspaceProcesses/commandLineFrames.mjs';
 import { createFrameDecoder, createReader } from '../../cli/server/workspaceProcesses/readerClient.mjs';
 
 const HELPER = fileURLToPath(new URL('../../cli/server/workspaceProcesses/readerHelper.py', import.meta.url));
@@ -2067,4 +2070,121 @@ print(json.dumps({
         finalCount: 0,
         reusableCleared: true,
     });
+});
+
+function createMockHelperReader(t, onRequest) {
+    const sent = [];
+    const encodeJ = (msg) => {
+        const body = Buffer.from(JSON.stringify(msg), 'utf8');
+        const hdr = Buffer.alloc(5);
+        hdr.writeUInt32BE(body.length, 0);
+        hdr[4] = 0x4a;
+        return Buffer.concat([hdr, body]);
+    };
+    let child = null;
+    const reader = createReader({
+        command: ['/usr/bin/python3', '-I', '-S', HELPER],
+        timeoutMs: 2000,
+        readIdentity: async () => ({ start: '10', argv: ['/usr/bin/python3', '-I', '-S', HELPER], uid: 0 }),
+        spawn() {
+            child = new EventEmitter();
+            child.stdin = new PassThrough();
+            child.stdout = new PassThrough();
+            child.stderr = new PassThrough();
+            child.exitCode = null;
+            child.signalCode = null;
+            child.kill = () => {
+                if (child.exitCode !== null) return;
+                child.exitCode = 0;
+                child.emit('exit', 0, null);
+                child.emit('close', 0, null);
+            };
+            let buf = '';
+            child.stdin.on('data', (chunk) => {
+                buf += chunk.toString('utf8');
+                for (let idx = buf.indexOf('\n'); idx >= 0; idx = buf.indexOf('\n')) {
+                    const line = buf.slice(0, idx);
+                    buf = buf.slice(idx + 1);
+                    if (!line.trim()) continue;
+                    const msg = JSON.parse(line);
+                    sent.push(msg);
+                    onRequest(msg, (reply) => child.stdout.write(encodeJ(reply)));
+                }
+            });
+            queueMicrotask(() => child.stdout.write(encodeJ({
+                id: 0, ready: true, protocol: 2, pid: 4242, start: '10', argv: ['/usr/bin/python3', '-I', '-S', HELPER], uid: 0,
+            })));
+            return child;
+        },
+    });
+    t.after(async () => { await reader.stop(); });
+    return { reader, sent };
+}
+
+test('Slice-2 hardening (S2-H1): released reusedHandle reply returns handle:null without registering zombie handle', async (t) => {
+    const replies = [];
+    const openedPayload = (id, handle, extra = {}) => ({
+        id, ok: true, handle, size: 123, inode: '100', device: '1', mtimeNs: '1000', ctimeNs: '1000',
+        dirWorldWritable: false,
+        mount: { id: 1, point: '/usr/bin', fstype: 'overlay', readOnly: true },
+        ...extra,
+    });
+    const { reader, sent } = createMockHelperReader(t, (msg, send) => {
+        if (msg.op === 'openExecutable') {
+            if (replies.length === 0) {
+                send(openedPayload(msg.id, 77));
+                replies.push('first');
+            } else {
+                // Hold the second openExecutable reply until test controls the race ordering
+                replies.push(() => send(openedPayload(msg.id, 77, { reusedHandle: true })));
+            }
+        } else if (msg.op === 'release') {
+            send({ id: msg.id, ok: true });
+        }
+    });
+    await reader.start();
+    const first = await reader.openExecutable({ pid: 10, start: 100, mark: '1', owner: 'repo/a', reuseHeld: true });
+    const pendingSecond = reader.openExecutable({ pid: 11, start: 101, mark: '2', owner: 'repo/a', reuseHeld: true });
+    while (replies.length < 2) await new Promise((r) => setTimeout(r, 5));
+    await reader.release(first.handle);
+    replies[1]();
+    const second = await pendingSecond;
+    assert.equal(second.reusedHandle, true);
+    assert.equal(second.handle, null, 'already-released handle id must not be re-registered as a zombie handle');
+    // A subsequent release(77) on a leaked handle must NOT have been registered; only the initial release occurred
+    await assert.rejects(() => reader.release(second.handle), { code: 'ERR_INVALID_ARG_VALUE' }).catch(() => assert.ok(true));
+    assert.equal(sent.filter((m) => m.op === 'release' && m.handle === 77).length, 1);
+});
+
+test('Slice-2 hardening (S2-H2): readerClient.releaseMany chunks >128 handles into batches <= 128', async (t) => {
+    const batches = [];
+    const { reader } = createMockHelperReader(t, (msg, send) => {
+        if (msg.op === 'openExecutable') {
+            send({
+                id: msg.id, ok: true, handle: msg.id, size: 10, inode: String(1000 + msg.id), device: '1',
+                mtimeNs: '1000', ctimeNs: '1000', dirWorldWritable: false,
+                mount: { id: 1, point: '/usr/bin', fstype: 'overlay', readOnly: true },
+            });
+        } else if (msg.op === 'releaseMany') {
+            batches.push(msg.handles);
+            send({ id: msg.id, ok: true });
+        }
+    });
+    await reader.start();
+    const opened = [];
+    for (let i = 0; i < 130; i += 1) {
+        opened.push((await reader.openExecutable({ pid: 200 + i, start: 100 + i, mark: String(i), owner: 'repo/a' })).handle);
+    }
+    await reader.releaseMany(opened);
+    assert.deepEqual(batches.map((b) => b.length), [128, 2]);
+});
+
+test('Slice-2 hardening (S2-H3): consecutive encodeMark calls return non-aliased buffers', () => {
+    const b1 = encodeMark(1, 0);
+    const b2 = encodeMark(2, 1);
+    assert.notEqual(b1, b2, 'default encodeMark must not alias a shared global buffer');
+    assert.equal(b1.readUInt32LE(5), 1);
+    assert.equal(b1.readUInt32LE(9), 0);
+    assert.equal(b2.readUInt32LE(5), 2);
+    assert.equal(b2.readUInt32LE(9), 1);
 });

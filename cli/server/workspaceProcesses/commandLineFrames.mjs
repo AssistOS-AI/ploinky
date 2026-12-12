@@ -15,14 +15,12 @@ export const ANSWER_CAP = 1024 * 1024;
 const HEADER = 5;
 const MAX_FRAME = ANSWER_CAP + 512 * 1024;
 
-const markBuffer = Buffer.allocUnsafe(13);
-markBuffer[0] = FRAME_MARK;
-markBuffer.writeUInt32LE(8, 1);
-
-export function encodeMark(batchId, index) {
-    markBuffer.writeUInt32LE(batchId, HEADER);
-    markBuffer.writeUInt32LE(index, HEADER + 4);
-    return markBuffer;
+export function encodeMark(batchId, index, out = Buffer.allocUnsafe(HEADER + 8)) {
+    out[0] = FRAME_MARK;
+    out.writeUInt32LE(8, 1);
+    out.writeUInt32LE(batchId, HEADER);
+    out.writeUInt32LE(index, HEADER + 4);
+    return out;
 }
 
 export function encodeAnswer(batchId, results, data, dataLength) {

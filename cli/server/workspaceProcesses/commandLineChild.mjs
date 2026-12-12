@@ -52,12 +52,13 @@ function readOne(pid) {
 
 function runBatch(batchId, requests) {
     const results = new Array(requests.length);
+    const markBuffer = Buffer.allocUnsafe(13);
     let capacity = Math.min(ANSWER_CAP, Math.max(1024, requests.length * 256));
     let out = Buffer.allocUnsafe(capacity);
     let total = 0;
     for (let index = 0; index < requests.length; index += 1) {
         const { pid, mode, cap } = requests[index];
-        writeAll(encodeMark(batchId, index));
+        writeAll(encodeMark(batchId, index, markBuffer));
         const read = readOne(pid);
         if (read.status !== 'ok') { results[index] = read; continue; }
         const overLimit = read.used > limit;
@@ -80,7 +81,7 @@ function runBatch(batchId, requests) {
             total += length;
         }
     }
-    writeAll(encodeMark(batchId, requests.length));
+    writeAll(encodeMark(batchId, requests.length, markBuffer));
     writeAll(encodeAnswer(batchId, results, out, total));
 }
 

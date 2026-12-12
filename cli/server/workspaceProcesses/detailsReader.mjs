@@ -76,7 +76,7 @@ export function createDetailsReader({ reader, fingerprints, isLive, ownerMonitor
         try { await reader.release(handle); } catch { /* the helper may be gone */ }
     }
     async function releaseIfOwned(info) {
-        if (info && !info.reusedHandle) await releaseQuietly(info.handle);
+        if (info && !info.reusedHandle && info.handle) await releaseQuietly(info.handle);
     }
 
     // The answer for a failed open or hash: a failure the core will try again is flagged, and is not published as an answer.
@@ -96,14 +96,15 @@ export function createDetailsReader({ reader, fingerprints, isLive, ownerMonitor
     async function openExecutable(prog, eligible) {
         let info;
         try {
-            info = await reader.openExecutable(
-                {
-                    pid: prog.pid, start: prog.start, mark: prog.startStack, owner: readerOwner(prog),
-                    privateRoot: prog.container?.privateRoot,
-                    reuseHeld: !prog.exe.linkText.endsWith(DELETED_SUFFIX) && !prog.container?.privateRoot,
-                },
-                eligible,
-            );
+            const request = {
+                pid: prog.pid, start: prog.start, mark: prog.startStack, owner: readerOwner(prog),
+                privateRoot: prog.container?.privateRoot,
+                reuseHeld: !prog.exe.linkText.endsWith(DELETED_SUFFIX) && !prog.container?.privateRoot,
+            };
+            info = await reader.openExecutable(request, eligible);
+            if (info?.reusedHandle && !info.handle && eligible()) {
+                info = await reader.openExecutable({ ...request, reuseHeld: false }, eligible);
+            }
         } catch (error) {
             if (error?.code === 'cancelled') return { stale: true };
             // An owner that has reached its limit of stuck readers: a final answer for that owner, not a temporary failure.

@@ -501,6 +501,7 @@ export function createReader({
                 if (reused && reusedEntry && !reusedEntry.released) {
                     return Object.freeze({ handle: reused, reusedHandle: true, ...result });
                 }
+                return Object.freeze({ handle: null, reusedHandle: true, ...result });
             }
             const handle = Object.freeze({ generation: record.generation, id: message.handle });
             handles.set(handle, { generation: record.generation, id: message.handle, released: false, owner, record });
@@ -696,9 +697,12 @@ export function createReader({
             byGeneration.get(entry.generation).push(entry.id);
         }
         if (!active) throw readerError('reader-unavailable', 'not-started');
+        const CHUNK = 128;
         for (const [gen, ids] of byGeneration) {
             if (!helper?.ready || helper.generation !== gen) throw readerError('reader-restarted');
-            await submit({ op: 'releaseMany', handles: ids }, { generation: gen }).promise;
+            for (let i = 0; i < ids.length; i += CHUNK) {
+                await submit({ op: 'releaseMany', handles: ids.slice(i, i + CHUNK) }, { generation: gen }).promise;
+            }
         }
     }
     // Resolves to a readable stream, or rejects when the handle or limit is unusable; later
