@@ -1,5 +1,5 @@
 import { createComposer } from './composer.js';
-import { showCodingConflict, showTerminalConflict } from './codingSessionConflict.js';
+import { showCodingConflict, createCodingTerminal } from './codingSessionConflict.js';
 import { createMessages } from './messages.js';
 import { createSidePanel } from './sidePanel.js';
 import { createHeaderMenu, createResponsiveHeaderActions } from './headerMenu.js';
@@ -66,6 +66,8 @@ const terminalButton = el('sessionsBtn');
 terminalButton.textContent = 'Open terminal';
 terminalButton.title = 'Open the same session in its native terminal';
 terminalButton.disabled = true;
+const terminal = createCodingTerminal({ button: terminalButton, request,
+    sessionId: () => sessionId, link: () => savedLink, capabilities: () => capabilities });
 
 const themeSelect = el('themeSelect');
 try { themeSelect.value = localStorage.getItem('webchat_theme') || 'explorer'; } catch { /* Optional preference. */ }
@@ -77,7 +79,7 @@ theme();
 themeSelect.addEventListener('change', theme);
 createHeaderMenu({ button: el('settingsBtn'), panel: el('settingsPanel') });
 createResponsiveHeaderActions({
-    actions: [terminalButton], desktopContainer: el('headerActions'),
+    actions: [terminal.container], desktopContainer: el('headerActions'),
     mobileContainer: el('settingsActionSlot'), mobileSection: el('settingsMobileActions'),
 });
 let codingFiles;
@@ -418,19 +420,6 @@ async function openLogin() {
     } catch (error) { popup.close(); notice.textContent = error.message; }
     finally { loginOpening = false; modelPicker.setEnabled(canControl && !busy && !terminalEnded); }
 }
-terminalButton.addEventListener('click', async () => {
-    const popup = window.open('about:blank', '_blank');
-    if (!popup) { notice.textContent = 'Allow popups to open the terminal.'; return; }
-    popup.opener = null;
-    try {
-        const handoff = await request(`/webtty/live-sessions/${encodeURIComponent(sessionId)}/attach-tokens`, {});
-        if (!/^[A-Za-z0-9_-]{32}$/u.test(handoff.attach || '')) throw new Error('Invalid terminal handoff.');
-        popup.location.replace(`/webtty/#attach=${encodeURIComponent(handoff.attach)}`);
-    } catch (error) {
-        popup.close(); notice.textContent = error.message;
-        showTerminalConflict({ error, notice, request, link: savedLink, navigate: url => location.assign(url) });
-    }
-});
 window.addEventListener('pagehide', () => { stopped = true; modelStatus.invalidate(); usage.invalidate(); clearTimeout(pollTimer); });
 window.addEventListener('pageshow', event => { if (event.persisted && !terminalEnded) { stopped = false; void poll(); } });
 document.addEventListener('visibilitychange', () => {

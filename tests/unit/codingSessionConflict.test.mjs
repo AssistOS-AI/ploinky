@@ -17,12 +17,17 @@ function fixture(t) {
     const body = new Element();
     globalThis.document = { body, createElement: () => new Element() };
     t.after(() => { globalThis.document = previous; });
-    const notice = new Element(), calls = [];
+    const notice = new Element(), calls = [], popups = [];
+    const openWindow = () => {
+        const popup = { closed: false, close() { this.closed = true; },
+            location: { replace: url => calls.push(url) } };
+        popups.push(popup); return popup;
+    };
     const error = { code: 'CODING_SESSIONS_INTERFACE_CONFLICT', message: 'Already open in Terminal.',
         conflict: { terminalId: 's'.repeat(32), surface: 'terminal' } };
     const show = request => showCodingConflict({ error, notice, dir: 'project', request,
         reopen: async () => calls.push('reopen') });
-    return { body, notice, calls, error, show };
+    return { body, notice, calls, error, show, openWindow, popups };
 }
 test('Kill it requires confirmation and only reopens after the exact session stop succeeds', async t => {
     const f = fixture(t);
@@ -65,11 +70,12 @@ test('WebChat stops on one click without a dialog before resuming the same conve
             f.calls.push(body);
             if (body.action === 'kill') await new Promise(resolve => { release = resolve; });
             return { ok: true, attach: token };
-        }, navigate: url => f.calls.push(url) }), true);
+        }, openWindow: f.openWindow }), true);
     assert.equal(f.notice.children[0].textContent, 'Kill current session and open in Terminal');
     assert.deepEqual(f.calls, []);
     const switching = f.notice.children[0].click();
     assert.equal(f.body.children.length, 0);
+    assert.equal(f.popups.length, 1, 'the terminal tab opens during the click, before stopping');
     await f.notice.children[0].click();
     assert.deepEqual(f.calls, [{ action: 'kill', dir: 'project', id: 's'.repeat(32) }]);
     release(); await switching;
@@ -84,7 +90,7 @@ test('direct terminal switch preserves the selected supervised role', async t =>
     f.error.conflict.surface = 'webchat';
     showTerminalConflict({ error: f.error, notice: f.notice,
         link: { pair: 'pair-id', role: 'worker', dir: 'project' },
-        request: async (_url, body) => { f.calls.push(body); return { attach: 'b'.repeat(32) }; }, navigate: () => {} });
+        request: async (_url, body) => { f.calls.push(body); return { attach: 'b'.repeat(32) }; }, openWindow: f.openWindow });
     assert.deepEqual(f.calls, []);
     await f.notice.children[0].click();
     assert.deepEqual(f.calls[1], { action: 'open-role', surface: 'terminal', dir: 'project', id: 'pair-id', role: 'worker' });
@@ -101,7 +107,7 @@ test('terminal switch does not launch after failed cleanup or navigate with an i
                 calls.push(body.action);
                 if (failStop) throw new Error('Stop unconfirmed');
                 return { attach: 'invalid' };
-            }, navigate: () => assert.fail('Must not navigate') });
+            }, openWindow: () => ({ close() {}, location: { replace: () => assert.fail('Must not navigate') } }) });
         await f.notice.children.at(-1).click();
         assert.deepEqual(calls, failStop ? ['kill'] : ['kill', 'launch']);
         assert.equal(f.notice.textContent, failStop ? 'Stop unconfirmed' : 'Invalid terminal handoff.');

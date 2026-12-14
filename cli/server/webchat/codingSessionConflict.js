@@ -1,6 +1,7 @@
 import { codingChatLink, codingChatOpenRequest } from './codingChatLink.js';
 
-export function showCodingConflict({ error, notice, request, dir, reopen, destination = 'webchat' }) {
+export function showCodingConflict({ error, notice, request, dir, reopen, destination = 'webchat',
+    beforeStop = () => {}, onFailure = () => {} }) {
     if (!['webchat', 'terminal'].includes(destination)) return false;
     const source = destination === 'terminal' ? 'webchat' : 'terminal';
     if (error.code !== 'CODING_SESSIONS_INTERFACE_CONFLICT'
@@ -18,9 +19,10 @@ export function showCodingConflict({ error, notice, request, dir, reopen, destin
             if (kill.disabled) return;
             kill.disabled = true;
             try {
+                beforeStop();
                 await request('/webtty/coding-sessions', { action: 'kill', dir, id }, true, 150000);
                 await reopen();
-            } catch (failure) { notice.textContent = failure.message; }
+            } catch (failure) { onFailure(); notice.textContent = failure.message; }
         });
         return true;
     }
@@ -53,16 +55,91 @@ export function showCodingConflict({ error, notice, request, dir, reopen, destin
     return true;
 }
 
-export function showTerminalConflict({ error, notice, request, link, navigate }) {
+export function showTerminalConflict({ error, notice, request, link, openWindow, onOpened = () => {} }) {
     const saved = codingChatLink(link) || codingChatLink(error.conflict?.link);
     if (!saved) return false;
+    let popup;
     return showCodingConflict({ error, notice, request, dir: saved.dir, destination: 'terminal',
+        beforeStop: () => { popup = openWindow(); },
+        onFailure: () => popup?.close(),
         reopen: async () => {
+            if (popup.closed) throw new Error('The terminal tab was closed. Open the conversation from Coding sessions.');
             const handoff = await request('/webtty/coding-sessions', {
                 ...codingChatOpenRequest(saved), surface: 'terminal',
             }, true, 150000);
             if (!/^[A-Za-z0-9_-]{32}$/u.test(handoff.attach || '')) throw new Error('Invalid terminal handoff.');
-            navigate(`/webtty/#attach=${encodeURIComponent(handoff.attach)}`);
+            popup.location.replace(`/webtty/#attach=${encodeURIComponent(handoff.attach)}`);
+            onOpened();
         },
     });
+}
+
+export function createCodingTerminal({ button, request, sessionId, link, capabilities,
+    documentRef = document, windowRef = window }) {
+    const container = documentRef.createElement('div');
+    container.className = 'coding-terminal-action';
+    button.before(container);
+    container.append(button);
+    // Keep the mobile menu and its anchor visible while the conflict is displayed.
+    button.removeAttribute('data-menu-action');
+    button.setAttribute('aria-haspopup', 'dialog');
+    button.setAttribute('aria-expanded', 'false');
+    button.setAttribute('aria-controls', 'codingTerminalNotice');
+    const panel = documentRef.createElement('div');
+    panel.id = 'codingTerminalNotice';
+    panel.className = 'coding-terminal-notice';
+    panel.hidden = true;
+    panel.setAttribute('role', 'dialog');
+    panel.setAttribute('aria-label', 'Open terminal');
+    const notice = documentRef.createElement('p');
+    notice.setAttribute('role', 'status');
+    panel.append(notice);
+    container.append(panel);
+    let opening = false;
+    function close(restoreFocus = false) {
+        panel.hidden = true;
+        button.setAttribute('aria-expanded', 'false');
+        if (restoreFocus) button.focus();
+    }
+    function show() {
+        panel.hidden = false;
+        button.setAttribute('aria-expanded', 'true');
+    }
+    function openWindow() {
+        const popup = windowRef.open('about:blank', '_blank');
+        if (!popup) throw new Error('Allow popups to open the terminal.');
+        popup.opener = null;
+        popup.document.title = 'Opening terminal';
+        popup.document.body.textContent = 'Opening the coding agent in Terminal…';
+        return popup;
+    }
+    async function open(event) {
+        event.preventDefault();
+        if (opening) return;
+        if (!panel.hidden) { close(); return; }
+        opening = true;
+        let popup;
+        try {
+            // An exclusive WebChat session cannot be attached in Terminal. Ask the server for
+            // the conflict without first opening and closing an empty tab.
+            if (capabilities()?.simultaneousViews !== false) popup = openWindow();
+            const handoff = await request(`/webtty/live-sessions/${encodeURIComponent(sessionId())}/attach-tokens`, {});
+            if (!/^[A-Za-z0-9_-]{32}$/u.test(handoff.attach || '')) throw new Error('Invalid terminal handoff.');
+            popup ||= openWindow();
+            if (!popup.closed) popup.location.replace(`/webtty/#attach=${encodeURIComponent(handoff.attach)}`);
+        } catch (error) {
+            popup?.close();
+            notice.textContent = error.message;
+            showTerminalConflict({ error, notice, request, link: link(), openWindow, onOpened: () => close() });
+            show();
+        } finally { opening = false; }
+    }
+    button.addEventListener('click', open);
+    documentRef.addEventListener('pointerdown', event => {
+        if (!container.contains(event.target)) close();
+    });
+    documentRef.addEventListener('keydown', event => {
+        if (event.key === 'Escape' && !panel.hidden) close(true);
+    });
+    return { container, close };
 }
