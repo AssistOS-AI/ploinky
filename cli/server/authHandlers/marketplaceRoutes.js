@@ -1662,9 +1662,21 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
                     recordMarketplaceActionLog(logLifecycle, audit, 'invalid_agent_instance');
                     throw lifecycleRefusal('invalid_agent_instance', 'The agent instance is invalid.', 400);
                 }
+                // Optional: the instance a finding was about. The Marketplace's own dialog sends neither.
+                const { expectedInstanceId, expectedEnableGeneration } = body || {};
+                if (expectedInstanceId !== undefined && typeof expectedInstanceId !== 'string') {
+                    recordMarketplaceActionLog(logLifecycle, audit, 'invalid_expected_instance_id');
+                    throw lifecycleRefusal('invalid_expected_instance_id', 'The expected agent instance id is invalid.', 400);
+                }
+                if (expectedEnableGeneration !== undefined && typeof expectedEnableGeneration !== 'string') {
+                    recordMarketplaceActionLog(logLifecycle, audit, 'invalid_expected_enable_generation');
+                    throw lifecycleRefusal('invalid_expected_enable_generation', 'The expected agent enable generation is invalid.', 400);
+                }
                 let outcome;
                 try {
-                    const admission = agentsSvc.admitMarketplaceDisable(loadAgentRegistry(), { agentRef: ref, instance });
+                    const admission = agentsSvc.admitMarketplaceDisable(loadAgentRegistry(), {
+                        agentRef: ref, instance, expectedInstanceId, expectedEnableGeneration,
+                    });
                     audit.alias = admission.identity?.alias ?? null;
                     outcome = admission.status ? admission : await disableAgentAction(admission);
                 } catch (error) {
@@ -1674,6 +1686,10 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
                 if (outcome.status === 'agent_instance_not_found') {
                     recordMarketplaceActionLog(logLifecycle, audit, 'agent_instance_not_found');
                     throw lifecycleRefusal('agent_instance_not_found', 'This agent instance is not enabled. Refresh Marketplace and choose an enabled instance.');
+                }
+                if (outcome.status === 'stale_target') {
+                    recordMarketplaceActionLog(logLifecycle, audit, 'stale_target');
+                    throw lifecycleRefusal('stale_target', 'A different instance of this agent is running now. Review the current instance before disabling it.');
                 }
                 if (outcome.status === 'agent_instance_required') {
                     recordMarketplaceActionLog(logLifecycle, audit, 'agent_instance_required');

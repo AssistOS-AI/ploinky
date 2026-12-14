@@ -712,6 +712,17 @@ const assertRefused = (step, code, label) => {
     assert.equal(step.serialized.marketplaceRefusal, true, `${label}: serialised as a refusal with its own code`);
 };
 
+test('ordinary service launch preserves its monitor provenance in the final registry record', (t) => {
+    const s = scenario(t);
+    const steps = s.drive([...s.setup, { action: 'launch', delegated: false, label: 'start' }]);
+    assertOk(steps.start, 'initial start');
+    const record = JSON.parse(fs.readFileSync(path.join(s.ws, '.ploinky', 'agents.json'), 'utf8'))[CONTAINER];
+    assert.equal(record.containerId, steps.start.value.containerId);
+    assert.ok(Object.hasOwn(record.config, 'workspaceProcessOrigins'));
+    assert.equal(record.config.workspaceProcessCredentialMount, null);
+    assert.ok(Object.hasOwn(record.config, 'workspaceProcessCredentialMount'));
+});
+
 test('launch: /code is the admitted directory even when .ploinky/code/<agent> holds something else', (t) => {
     for (const delegated of [true, false]) {
         const s = scenario(t);

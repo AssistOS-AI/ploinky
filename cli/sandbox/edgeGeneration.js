@@ -681,6 +681,13 @@ export function agentLifecycleConsumersOf(generation) {
     return collectRouterAccessConsumers(generation?.routing || {}, generation?.manifests || {}, generation?.agents || {}, 'agentLifecycle');
 }
 
+// Agents whose manifest sets routerAccess.workspaceProcesses may read the private process inventory
+// (/api/edge/workspace-processes): its stream, its monitoring switch list and the bytes of eligible
+// files. Derived per request from the verified generation like agentExec, so nothing is stored.
+export function workspaceProcessConsumersOf(generation) {
+    return collectRouterAccessConsumers(generation?.routing || {}, generation?.manifests || {}, generation?.agents || {}, 'workspaceProcesses');
+}
+
 function collectRouterAccessConsumers(routing, manifests, agents, field) {
     const consumers = [];
     for (const [routeKey, route] of Object.entries(routing.routes || {})) {
@@ -1393,6 +1400,7 @@ function compileGeneration({ routing, policy, desired, agents, manifests }, work
     const workspaceLogConsumers = collectWorkspaceLogConsumers(routing, manifests, agents);
     // Validated like workspaceLogs; the holders are derived per request, so nothing is stored.
     collectRouterAccessConsumers(routing, manifests, agents, 'agentLifecycle');
+    collectRouterAccessConsumers(routing, manifests, agents, 'workspaceProcesses');
     const turnCredentialConsumers = (normalizedDesired.turn?.credentialConsumers || []).flatMap((agentRef) => (
         resolvePrivateRouteMembers(resolveAgentRoute(agentRef, routing), agents)
     ));
@@ -4031,6 +4039,9 @@ function authorityOutside(generation, owned, inherited) {
         // either. Only whether the own route holds it is compared, so its rotated identity is not a change.
         'agent lifecycle access': [agentLifecycleConsumersOf(generation).filter(foreign),
             agentLifecycleConsumersOf(generation).some((entry) => !foreign(entry))],
+        // Compared the same way: a targeted restart can neither give its own route the process inventory nor take it away.
+        'process inventory access': [workspaceProcessConsumersOf(generation).filter(foreign),
+            workspaceProcessConsumersOf(generation).some((entry) => !foreign(entry))],
         'host services': hosts.map((host) => {
             const services = edgeHostServiceRoutes(generation, host);
             return [services.agentMcpRoutes.filter((routeKey) => !owned.has(routeKey)), services.dependencyHttpRoutes.filter(foreign)];

@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
 
+import { WORKSPACE_PROCESSES_BODY_MAX_BYTES } from './workspaceProcesses/requestLimits.mjs';
+
 import { verifyJws } from '../../Agent/lib/jwtVerify.mjs';
 import {
     createPartitionedReplayCache,
@@ -13,6 +15,7 @@ import {
     agentExecConsumersOf,
     principalHasEnabledIdentity,
     resolvePrivateCallerIdentity,
+    workspaceProcessConsumersOf,
 } from '../sandbox/edgeGeneration.js';
 import { readSecretsFile } from '../utils/security/encryptedSecretsFile.js';
 import { derivePrivateAgentRequestSecret } from '../utils/security/masterKey.js';
@@ -154,6 +157,17 @@ function callerAclForPlan(plan) {
                 paths: ['/api/edge/agent-exec', '/api/edge/agent-exec/*'],
             };
         }
+        if (plan.operation === 'workspace-processes') {
+            // Holders of routerAccess.workspaceProcesses in the request's own generation; none when no manifest declares it.
+            let callers = [];
+            try { callers = workspaceProcessConsumersOf(plan.snapshot); } catch (_) { callers = []; }
+            return {
+                operation: plan.operation,
+                callers,
+                methods: ['GET', 'POST'],
+                paths: ['/api/edge/workspace-processes'],
+            };
+        }
         if (plan.operation === 'turn-credentials') {
             return {
                 operation: plan.operation,
@@ -265,7 +279,9 @@ export function authorizePrivateRoutePlan({ req, plan, body = Buffer.alloc(0), a
     return req.privateAgentIdentity;
 }
 
-export function readPrivateRequestBody(req, { maxBytes = PRIVATE_BODY_MAX_BYTES } = {}) {
+export function readPrivateRequestBody(req, { plan, maxBytes = PRIVATE_BODY_MAX_BYTES } = {}) {
+    const limit = plan?.kind === 'private-operation' && plan.operation === 'workspace-processes'
+        ? Math.min(maxBytes, WORKSPACE_PROCESSES_BODY_MAX_BYTES) : maxBytes;
     return new Promise((resolve, reject) => {
         const chunks = [];
         let total = 0;
@@ -277,16 +293,16 @@ export function readPrivateRequestBody(req, { maxBytes = PRIVATE_BODY_MAX_BYTES 
         };
         req.on('data', (chunk) => {
             if (settled) return;
-            const bytes = Buffer.from(chunk);
-            total += bytes.length;
-            if (total > maxBytes) {
+            total += Buffer.byteLength(chunk);
+            if (total > limit) {
+                chunks.length = 0;
                 const error = new Error('private request body exceeds limit');
                 error.code = 'PRIVATE_BODY_TOO_LARGE';
                 error.status = 413;
                 fail(error);
                 return;
             }
-            chunks.push(bytes);
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
         });
         req.on('end', () => {
             if (settled) return;
