@@ -406,3 +406,12 @@ test('profile and non-profile discoveries cannot mix HOME bindings', () => {
     const consumed = records.consume({ launch: plain.targets[0].launch, owner: OWNER, routeBinding: ROUTE });
     assert.equal('profile' in consumed.target || 'home' in consumed.target, false);
 });
+
+test('attachment interface is bound inside the one-use server record', () => {
+    const store = new WebttyLaunchRecordStore();
+    const token = store.createAttachment({ owner: OWNER, routeBinding: ROUTE, sessionId: 's'.repeat(32), surface: 'webchat' });
+    assert.equal(token.surface, undefined);
+    const record = store.consumeAttachment({ attach: token.attach, owner: OWNER, routeBinding: ROUTE });
+    assert.equal(record.surface, 'webchat');
+    assert.throws(() => store.createAttachment({ owner: OWNER, routeBinding: ROUTE, sessionId: 's'.repeat(32), surface: 'both' }));
+});

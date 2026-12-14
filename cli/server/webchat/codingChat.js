@@ -1,4 +1,5 @@
 import { createComposer } from './composer.js';
+import { showCodingConflict, showTerminalConflict } from './codingSessionConflict.js';
 import { createMessages } from './messages.js';
 import { createSidePanel } from './sidePanel.js';
 import { createHeaderMenu, createResponsiveHeaderActions } from './headerMenu.js';
@@ -14,7 +15,7 @@ import { codingChatLink, codingChatOpenRequest, codingChatUrl, codingChatLinkFro
 
 const el = id => document.getElementById(id);
 const params = new URLSearchParams(location.hash.slice(1));
-const attach = params.get('attach');
+let attach = params.get('attach');
 let sessionId = params.get('session') || '';
 const query = new URLSearchParams(location.search);
 const dir = query.get('dir') ?? params.get('dir') ?? '';
@@ -117,6 +118,7 @@ async function request(url, body, retryProof = true, timeout = 20000) {
                     : ['chat-models', 'chat-model-state', 'chat-model-set'].includes(body?.action) ? 'Model controls are temporarily unavailable. Try again shortly.'
                     : 'The session is unavailable. Reopen it from Coding sessions.'));
         error.status = response.status;
+        error.code = result.error; error.conflict = result.conflict;
         throw error;
     }
     return result;
@@ -257,6 +259,7 @@ async function poll() {
         el('bannerText').textContent = error.message;
         el('connBanner').classList.add('show', 'error');
         if ([400, 401, 403, 404, 409].includes(error.status)) stopped = true;
+        handleConflict(error);
     } finally {
         polling = false;
         if (!stopped) pollTimer = setTimeout(poll, document.hidden ? 5000 : busy ? 500 : 1500);
@@ -288,12 +291,13 @@ function showTermination({ reason, closure }) {
         return;
     }
     const timerMessages = {
-        timer_delivery_error: 'The session was closed because the completion check could not be sent.',
-        timer_response_timeout: 'The session was closed because the agent did not answer the completion check within 10 minutes.',
-        timer_agent_error: 'The session was closed because an error occurred while checking whether the task was complete.',
+        timer_no_work: 'The session was closed automatically by the timer after the agent confirmed that the task was complete.',
+        timer_delivery_error: 'The session was closed by the timer because its completion check could not be sent.',
+        timer_response_timeout: 'The session was closed by the timer because the agent did not answer its completion check within 10 minutes.',
+        timer_agent_error: 'The session was closed by the timer because an error occurred while checking whether the task was complete.',
     };
     status(reason === 'timer_no_work' ? 'Completed' : 'Closed', Object.hasOwn(timerMessages, reason) && reason !== 'timer_no_work');
-    notice.textContent = reason === 'timer_no_work' ? '' : timerMessages[reason] || 'The session was closed.';
+    notice.textContent = timerMessages[reason] || 'The session was closed.';
 }
 
 function commandHelp(text) {
@@ -422,7 +426,10 @@ terminalButton.addEventListener('click', async () => {
         const handoff = await request(`/webtty/live-sessions/${encodeURIComponent(sessionId)}/attach-tokens`, {});
         if (!/^[A-Za-z0-9_-]{32}$/u.test(handoff.attach || '')) throw new Error('Invalid terminal handoff.');
         popup.location.replace(`/webtty/#attach=${encodeURIComponent(handoff.attach)}`);
-    } catch (error) { popup.close(); notice.textContent = error.message; }
+    } catch (error) {
+        popup.close(); notice.textContent = error.message;
+        showTerminalConflict({ error, notice, request, link: savedLink, navigate: url => location.assign(url) });
+    }
 });
 window.addEventListener('pagehide', () => { stopped = true; modelStatus.invalidate(); usage.invalidate(); clearTimeout(pollTimer); });
 window.addEventListener('pageshow', event => { if (event.persisted && !terminalEnded) { stopped = false; void poll(); } });
@@ -434,6 +441,7 @@ window.addEventListener('focus', () => { if (!terminalEnded && canControl && !mo
 async function start() {
     status('Connecting');
     let token = attach;
+    attach = null;
     if (!token && savedLink) {
         const deadline = Date.now() + 120000;
         while (!stopped) {
@@ -465,4 +473,19 @@ async function start() {
     notice.textContent = defaultNotice;
     await poll();
 }
-void start().catch(error => { status('Unavailable', true); notice.textContent = error.message; });
+async function openSession() {
+    try { stopped = false; await start(); }
+    catch (error) {
+        status(error.code === 'CODING_SESSIONS_INTERFACE_CONFLICT' ? 'Open in Terminal' : 'Unavailable', true);
+        notice.textContent = error.message;
+        handleConflict(error);
+    }
+}
+function handleConflict(error) {
+    if (error.code !== 'CODING_SESSIONS_INTERFACE_CONFLICT') return;
+    savedLink ||= codingChatLink(error.conflict?.link);
+    if (!savedLink) return;
+    history.replaceState(null, '', codingChatUrl(savedLink));
+    showCodingConflict({ error, notice, request, dir, reopen: openSession });
+}
+void openSession();

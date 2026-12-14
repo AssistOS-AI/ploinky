@@ -66,6 +66,22 @@ test('normal coding launch uses writable provider terminal and returns Live Sess
     assert.equal(f.calls.find(([operation]) => operation === 'discover')[1].directory, 'project');
 });
 
+test('provider-supplied Kiro sessions launch and resume without a core backend registration', async t => {
+    const f = fixture(t), original = f.manager.homeProfiles.callCodingSession;
+    f.manager.homeProfiles.callCodingSession = async request => request.operation === 'agents'
+        ? { ok: true, codingAgents: ['kiro'] } : original(request);
+    assert.deepEqual((await f.call('agents', { robot: 'default' })).codingAgents, ['kiro']);
+    for (const resume of [null, 'kiro-native-1']) {
+        const result = await f.call('launch', { robot: 'default', codingAgent: 'kiro', resume });
+        assert.ok(result.attach);
+        const body = f.calls.filter(([operation]) => operation === 'launch').at(-1)[1];
+        assert.equal(body.codingAgent, 'kiro');
+        assert.equal(body.resume, resume);
+        assert.equal(body.directory, 'project');
+        f.sessions.clear();
+    }
+});
+
 test('concurrent direct conversation links reuse one process and resume the same native ID after stopping', async t => {
     const f = fixture(t);
     f.manager.codingTimers.launched = async (session, launched) => {
@@ -277,6 +293,32 @@ test('catalog failure does not prevent Kill and cannot target another folder', a
     assert.equal(f.sessions.has(id), false);
 });
 
+test('Kill accepts an exact proven closure after the menu was rendered, including repeated requests', async t => {
+    const f = fixture(t), id = 'k'.repeat(32);
+    f.sessions.set(id, { id, cwd: 'project', status: 'exited', closure: 'proven',
+        profileProvider: 'provider', profileId: 'default.default.kiro.p-observation' });
+    f.manager.closeAuthorized = async () => assert.fail('An already stopped process must not be stopped again');
+    for (let attempt = 0; attempt < 2; attempt++) {
+        assert.deepEqual(await f.call('kill', { id }), { ok: true, historySaved: true, alreadyStopped: true });
+    }
+    for (const changes of [{ cwd: 'other' }, { profileProvider: 'another-provider' }]) {
+        const original = { ...f.sessions.get(id) };
+        Object.assign(f.sessions.get(id), changes);
+        await assert.rejects(f.call('kill', { id }), /no longer running/);
+        f.sessions.set(id, original);
+    }
+    f.sessions.delete(id);
+    await assert.rejects(f.call('kill', { id }), /no longer running/);
+});
+
+test('Kill refuses a retained unconfirmed closure even when close returns successfully', async t => {
+    const f = fixture(t), id = 'k'.repeat(32);
+    f.sessions.set(id, { id, cwd: 'project', status: 'exited', closure: 'unconfirmed',
+        profileProvider: 'provider', profileId: 'default.default.kiro.p-observation' });
+    f.manager.closeAuthorized = async () => true;
+    await assert.rejects(f.call('kill', { id }), { code: 'CODING_SESSIONS_STOP_UNCONFIRMED' });
+});
+
 
 test('readiness waits for provider preparation without listing robots or launching sessions', async t => {
     const f = fixture(t);
@@ -293,6 +335,7 @@ test('readiness waits for provider preparation without listing robots or launchi
         result = { ok: true, ready: false, phase, message: 'private error' };
         const waiting = await codingSessionReadiness(f.manager, {}, f.routePlan);
         assert.equal(waiting.ready, false);
+        assert.match(waiting.message, /provider/);
         assert.doesNotMatch(waiting.message, /private error/);
     }
     result = { ok: true, ready: true, phase: 'ready' };
@@ -607,4 +650,55 @@ test('a new empty session stays above older saved conversations after Kill, rega
     assert.deepEqual(stopped.sessions.map(row => row.id), [empty.id, 'updated', 'old', 'unknown']);
     assert.equal(stopped.sessions[0].nativePending, true);
     assert.deepEqual(entries.map(row => row.id), ['old', 'updated', 'unknown', empty.id], 'listing does not mutate the index');
+});
+
+for (const simultaneousViews of [false, true]) test(`concurrent interface opens share one process only when supported (${simultaneousViews})`, async t => {
+    const f = fixture(t), original = f.manager.homeProfiles.callCodingSession;
+    const observation = '00000000-0000-0000-0000-000000000001';
+    let source;
+    f.manager.homeProfiles.callCodingSession = async request => {
+        if (request.operation === 'presentation') return { ok: true, surface: source, simultaneousViews };
+        if (request.operation === 'launch') source = request.body.surface;
+        return original(request);
+    };
+    f.manager.codingTimers.launched = async (session, launch) => Object.assign(session, {
+        nativeSessionId: launch.nativeSessionId, codingNativeSessionId: launch.nativeSessionId,
+        cwdRelative: 'project', profileProvider: 'provider', profileId: `default.default.agent.p-${observation}`,
+        profile: { provider: 'provider', id: `default.default.agent.p-${observation}` },
+    });
+    const selection = { robot: 'default', codingAgent: 'agent', resume: 'saved' };
+    const results = await Promise.allSettled([
+        f.call('launch', { ...selection, surface: 'terminal' }),
+        f.call('launch', { ...selection, surface: 'webchat' }),
+    ]);
+    assert.equal(f.calls.filter(([operation]) => operation === 'launch').length, 1);
+    assert.equal(f.sessions.size, 1);
+    assert.equal(results[0].status, 'fulfilled');
+    if (simultaneousViews) {
+        assert.equal(results[1].value.terminalId, results[0].value.terminalId);
+    } else {
+        assert.equal(results[1].reason.code, 'CODING_SESSIONS_INTERFACE_CONFLICT');
+        assert.equal(results[1].reason.conflict.terminalId, results[0].value.terminalId);
+        await f.call('kill', { id: results[0].value.terminalId });
+        await f.call('launch', { ...selection, surface: 'webchat' });
+        assert.equal(f.calls.filter(([operation]) => operation === 'launch').length, 2);
+        assert.equal(source, 'webchat');
+        assert.equal([...f.sessions.values()][0].nativeSessionId, 'saved');
+    }
+});
+
+test('an unconfirmed kill cannot be reported as a successful interface switch', async t => {
+    const f = fixture(t), id = 'x'.repeat(32);
+    const session = { id, status: 'running', cwd: 'project', profileProvider: 'provider', profileId: 'default.default.agent.r-native' };
+    f.sessions.set(id, session);
+    f.manager.closeAuthorized = async () => { session.status = 'exited'; session.closure = 'unconfirmed'; return true; };
+    await assert.rejects(f.call('kill', { id }), { code: 'CODING_SESSIONS_STOP_UNCONFIRMED' });
+    assert.ok(!f.calls.some(([operation]) => operation === 'launch'));
+});
+
+test('a retained unconfirmed closure blocks reopening its native conversation', async t => {
+    const f = fixture(t), id = 'x'.repeat(32);
+    f.sessions.set(id, { id, status: 'exited', closure: 'unconfirmed', cwd: 'project', profileProvider: 'provider', profileId: 'default.default.agent.r-native' });
+    await assert.rejects(f.call('launch', { robot: 'default', codingAgent: 'agent', resume: 'native', surface: 'webchat' }), { code: 'CODING_SESSIONS_STOP_UNCONFIRMED' });
+    assert.ok(!f.calls.some(([operation]) => operation === 'launch'));
 });

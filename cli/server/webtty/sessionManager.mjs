@@ -21,6 +21,7 @@ import {
 } from './runtimeRecords.mjs';
 import { AgentWebttyWorkerClient } from './agentWorkerClient.mjs';
 import { WebttyLaunchRecordStore } from './launchRecords.mjs';
+import { requireCodingSurface } from './codingSessionPresentation.mjs';
 import {
     TerminalTargetResolver,
     terminalTargetRouteBinding,
@@ -959,14 +960,16 @@ export class WebttySessionManager {
         return { pending: true, until: pending.deadline };
     }
 
-    async createAttachToken({ req, routePlan, id, supersedes = null }) {
+    async createAttachToken({ req, routePlan, id, supersedes = null, surface = 'terminal' }) {
         const session = await this.authorize(req, routePlan, id);
         if (!session) throw errorWithCode('WEBTTY_SESSION_NOT_FOUND');
+        await requireCodingSurface(this, req, routePlan, session, surface);
         const lease = this.auth.createLease(req);
         this.ensureLaunchInvalidationSubscription(lease);
         try {
             return this.launchStore.createAttachment({
                 owner: this.launchOwner(lease), routeBinding: terminalTargetRouteBinding(routePlan), sessionId: id,
+                surface,
                 ...(supersedes === null ? {} : { supersedes }),
             });
         } catch (error) {
@@ -985,6 +988,8 @@ export class WebttySessionManager {
         } finally { this.cleanupLaunchSubscription(lease.sessionFingerprint); }
         const session = await this.authorize(req, routePlan, record.sessionId, 'attach');
         if (!session) throw errorWithCode('WEBTTY_SESSION_NOT_FOUND');
+        await requireCodingSurface(this, req, routePlan, session, record.surface || 'terminal');
+        if (session.closed || session.closing) throw errorWithCode('WEBTTY_SESSION_NOT_FOUND');
         const principal = browserPrincipal(lease.mode, lease.userId);
         // A second window of another size must not redraw the terminal under
         // the window that already shows it: the window that holds the size

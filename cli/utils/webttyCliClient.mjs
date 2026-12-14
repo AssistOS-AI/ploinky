@@ -260,6 +260,10 @@ export class TerminalRelay {
     run() {
         return new Promise((resolve) => {
             this.resolve = resolve;
+            // Menus and native TUIs share the host terminal. Start each attached
+            // view on a clean normal screen before replaying its own output;
+            // reconnects keep the current screen and resume the existing stream.
+            this.output.write(`${TERMINAL_INPUT_RESET}\x1b[?1049l\x1b[0m\x1b[r\x1b[?6l\x1b[2J\x1b[H`);
             this.onData = chunk => this.queueInput(this.decoder.write(chunk));
             this.onEnd = () => this.finish({ reason: 'input_closed' });
             // Resizing this terminal is an explicit act: it claims the shared

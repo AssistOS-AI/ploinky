@@ -1,4 +1,5 @@
 import { codingChat } from './codingChat.mjs';
+import { requireCodingSurface } from './codingSessionPresentation.mjs';
 import fs from 'node:fs';
 import { CodingSessionMetadata, conversationKey, pairMetadataKey, savedSessionHasId, savedSessionMatchesLive } from './codingSessionMetadata.mjs';
 import { archiveConversation } from './codingSessionArchive.mjs';
@@ -39,10 +40,12 @@ export function validateCodingSessionRequest(body) {
     if (body.action === 'chat-model-set' && (typeof body.model !== 'string' || !body.model || body.model.length > 256
         || /[\s\u0000-\u001f\u007f]/u.test(body.model))) return false;
     const modelEffort = body.action === 'chat-model-set' && Object.hasOwn(body, 'effort');
+    const surface = ['launch', 'open-role', 'create-pair'].includes(body.action) && Object.hasOwn(body, 'surface');
+    if (surface && !['terminal', 'webchat'].includes(body.surface)) return false;
     if (modelEffort && body.effort !== null && (typeof body.effort !== 'string' || !/^[A-Za-z0-9_-]{1,32}$/u.test(body.effort))) return false;
     const savedIdentity = ['get-timer', 'set-timer', 'archive'].includes(body.action) && ('robot' in body || 'codingAgent' in body);
     const creationTimer = (body.action === 'create-pair' || body.action === 'launch' && body.resume === null) && Object.hasOwn(body, 'timer');
-    if (Object.keys(body).sort().join(',') !== ['action', 'dir', ...shapes[body.action], ...(savedIdentity ? ['robot', 'codingAgent'] : []), ...(creationTimer ? ['timer'] : []), ...(modelEffort ? ['effort'] : [])].sort().join(',')) return false;
+    if (Object.keys(body).sort().join(',') !== ['action', 'dir', ...shapes[body.action], ...(surface ? ['surface'] : []), ...(savedIdentity ? ['robot', 'codingAgent'] : []), ...(creationTimer ? ['timer'] : []), ...(modelEffort ? ['effort'] : [])].sort().join(',')) return false;
     if (['get-timer', 'set-timer', 'register-timer'].includes(body.action) && !identifier(body.id)) return false;
     if (body.action === 'set-timer' || creationTimer) { try { timerSettings(body.timer); } catch { return false; } }
     if (body.action === 'register-timer' && (!body.launch || !['historyBefore,nativeSessionId', 'historyBefore,interruptInput,nativeSessionId'].includes(Object.keys(body.launch).sort().join(','))
@@ -69,15 +72,16 @@ export async function codingSessionReadiness(manager, req, routePlan) {
     const candidates = Object.entries(routePlan.snapshot.manifests || {}).filter(([key, manifest]) =>
         codingSessionDeclaration(manifest, key) && findHomeProfileProvider(routePlan.snapshot, key));
     if (candidates.length !== 1) return { ok: true, ready: false, message: 'Waiting for the coding-session provider…' };
+    const providerName = candidates[0][0];
     try {
         const result = await manager.homeProfiles.callCodingSession({ req, routePlan, providerName: candidates[0][0], operation: 'readiness', body: {} });
         if (result?.ok === true && result.ready === true) return { ok: true, ready: true };
         return { ok: true, ready: false, message: result?.phase === 'failed'
-            ? 'Coding environment preparation failed. Retrying automatically…'
-            : 'Preparing coding agents and their environment…' };
+            ? `${providerName}: coding environment preparation failed. Retrying automatically…`
+            : `${providerName}: preparing coding agents and their environment…` };
     } catch (error) {
         if (['WEBTTY_AUTH_INVALID', 'WEBTTY_ADMIN_REQUIRED', 'WEBTTY_AUTH_SESSION_REQUIRED'].includes(error.code)) throw error;
-        return { ok: true, ready: false, message: 'Waiting for coding-session services…' };
+        return { ok: true, ready: false, message: `Waiting for the coding-session service (${providerName}) to become available…` };
     }
 }
 
@@ -102,9 +106,10 @@ async function execute(manager, req, routePlan, body) {
     if (candidates.length !== 1) throw fail('Exactly one enabled coding session provider is required.', 'CODING_SESSIONS_UNAVAILABLE');
     const provider = findHomeProfileProvider(routePlan.snapshot, candidates[0][0]);
     const api = (operation, input) => manager.homeProfiles.callCodingSession({ req, routePlan,
-        providerName: candidates[0][0], operation, body: input });
+        providerName: candidates[0][0], operation, body: operation === 'launch' ? { ...input, surface: body.surface || 'terminal' } : input });
     if (body.action.startsWith('chat-')) return codingChat({ manager, req, routePlan, body, dir, provider: candidates[0][0], api });
-    const live = async () => (await manager.listLiveSessions({ req, routePlan })).sessions.filter(row => row.status !== 'exited');
+    const live = async () => (await manager.listLiveSessions({ req, routePlan })).sessions.filter(row => row.status !== 'exited'
+        || ['pending', 'unconfirmed'].includes(row.closure));
     const metadata = manager.codingMetadata || new CodingSessionMetadata(manager.workspaceRoot);
     const keyOf = entry => conversationKey(candidates[0][0], dir, entry);
     const meta = metadata.read();
@@ -187,7 +192,12 @@ async function execute(manager, req, routePlan, body) {
         await manager.codingTimers.launched(manager.sessions.get(created.id), launched);
         return { sessionId: created.id, viewId: created.view.id };
     };
-    const handoff = async id => ({ ok: true, terminalId: id, ...(await manager.createAttachToken({ req, routePlan, id })) });
+    const handoff = async id => {
+        const session = await manager.authorize(req, routePlan, id, 'attach');
+        if (!session) throw fail('This coding session is no longer available.');
+        await requireCodingSurface(manager, req, routePlan, session, body.surface || 'terminal');
+        return { ok: true, terminalId: id, ...(await manager.createAttachToken({ req, routePlan, id, surface: body.surface || 'terminal' })) };
+    };
     if (body.action === 'robots') return { ...await api('robots', {}), timerDefaults: DEFAULT_TIMER_SETTINGS };
     if (body.action === 'agents') return api('agents', { robot: body.robot });
     if (body.action === 'overview') {
@@ -223,7 +233,10 @@ async function execute(manager, req, routePlan, body) {
             (row.nativeSessionId === entry.id || ['r', 'n'].some(prefix => row.profileId.endsWith(`.${prefix}-${entry.id}`))))) };
     }
     if (body.action === 'kill') {
-        const row = (await live()).find(entry => entry.id === body.id && entry.cwd === dir
+        // A terminal can exit while the confirmation is open. Retained, proven
+        // closures make stopping that exact process idempotent, without treating
+        // missing processes or unconfirmed cleanup as a successful stop.
+        const row = (await manager.listLiveSessions({ req, routePlan })).sessions.find(entry => entry.id === body.id && entry.cwd === dir
             && entry.profileProvider === candidates[0][0]);
         if (!row) throw fail('This coding session is no longer running. Refresh the list.');
         const [robot, , codingAgent] = (row.profileId || '').split('.');
@@ -236,8 +249,13 @@ async function execute(manager, req, routePlan, body) {
             catch { /* Previously indexed conversations remain available. */ }
         };
         await capture();
+        if (row.status === 'exited' && row.closure === 'proven') return { ok: true, historySaved, alreadyStopped: true };
         await manager.closeAuthorized(req, routePlan, body.id);
         await capture();
+        const ended = (await manager.listLiveSessions({ req, routePlan })).sessions.find(entry => entry.id === body.id);
+        if (ended && (ended.status !== 'exited' || ended.closure !== 'proven')) {
+            throw fail('The session has not been confirmed stopped. It cannot be reopened yet.', 'CODING_SESSIONS_STOP_UNCONFIRMED');
+        }
         return { ok: true, historySaved };
     }
     if (body.action === 'launch') {
@@ -248,6 +266,9 @@ async function execute(manager, req, routePlan, body) {
             if (metadataFor(entry)?.archivedAt) throw fail('Restore this archived session before opening it.');
             const existing = (await live()).filter(row => row.cwd === dir && row.profileProvider === candidates[0][0]
                 && savedSessionMatchesLive(entry, row));
+            if (existing.some(row => row.status === 'exited')) {
+                throw fail('The previous session has not been confirmed stopped. It cannot be reopened yet.', 'CODING_SESSIONS_STOP_UNCONFIRMED');
+            }
             if (existing.length === 1) return handoff(existing[0].id);
             if (existing.length > 1) throw fail('Several terminals use this conversation. Choose a running terminal.');
         }

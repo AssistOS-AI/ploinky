@@ -1,3 +1,4 @@
+import { codingSurfaceError } from '../webtty/codingSessionPresentation.mjs';
 import { CODING_CHAT_ASSETS, renderCodingChatPage } from '../webtty/codingChatPage.mjs';
 import { isCodingChatPage } from '../webtty/codingChatRoute.mjs';
 import { codingChatFiles } from '../webtty/codingChatFiles.mjs';
@@ -182,7 +183,9 @@ const STALE_TARGET_ERRORS = new Set([
 
 function mapOperationError(res, error) {
     const code = String(error?.code || '');
-    if (code === 'WEBTTY_AUTH_INVALID' || code === 'WEBTTY_AUTH_SESSION_REQUIRED') {
+    if (code.startsWith('CODING_SESSIONS_')) {
+        sendJson(res, 409, codingSurfaceError(error));
+    } else if (code === 'WEBTTY_AUTH_INVALID' || code === 'WEBTTY_AUTH_SESSION_REQUIRED') {
         sendError(res, 401, 'authentication_required');
     } else if (code === 'WEBTTY_ADMIN_REQUIRED') {
         sendError(res, 403, 'administrator_required');
@@ -263,7 +266,7 @@ export async function handleWebtty(req, res, parsedUrl, {
             const result = await browserCodingSessions(manager, req, routePlan, body);
             sendJson(res, 200, result);
         } catch (error) {
-            if (error.code?.startsWith('CODING_SESSIONS_')) sendJson(res, 409, { ok: false, error: error.code, message: error.message });
+            if (error.code?.startsWith('CODING_SESSIONS_')) sendJson(res, 409, codingSurfaceError(error));
             else mapOperationError(res, error);
         }
         return true;

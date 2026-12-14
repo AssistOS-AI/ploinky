@@ -14,8 +14,8 @@ export function codingChatLink(value) {
 }
 
 export function codingChatOpenRequest(link) {
-    return link.pair ? { action: 'open-role', dir: link.dir, id: link.pair, role: link.role }
-        : { action: 'launch', dir: link.dir, robot: link.robot, codingAgent: link.agent, resume: link.conversation };
+    return link.pair ? { action: 'open-role', surface: 'webchat', dir: link.dir, id: link.pair, role: link.role }
+        : { action: 'launch', surface: 'webchat', dir: link.dir, robot: link.robot, codingAgent: link.agent, resume: link.conversation };
 }
 
 export function codingChatUrl(link) {

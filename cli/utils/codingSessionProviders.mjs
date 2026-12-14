@@ -18,8 +18,9 @@ import { AGENT_PORT_ROUTE, parseAgentPortSelector } from '../server/agentPortCon
 //   robots   {}                                       -> {robots: [{id, name, default}]}
 //   agents   {robot}                                  -> {robot: {id, name}, active, codingAgents: [name]}
 //   history  {robot, codingAgent, directory}          -> {sessions: [{id, title, createdAt, updatedAt}]}
-//   launch   {robot, codingAgent, directory, resume, systemPrompt?, skill?}
+//   launch   {robot, codingAgent, directory, resume, surface?, systemPrompt?, skill?}
 //                                                     -> {profile, robot: {id, name}, codingAgent, nativeSessionId, skill}
+//   presentation {robot, codingAgent, directory, observationId} -> {surface, simultaneousViews}
 // `robot` is an id, a name or null for the default robot; `directory` is the
 // workspace-relative folder, '' for the root; `resume` is a native session id
 // or null. `systemPrompt` configures native instructions without submitting a user turn.

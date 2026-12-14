@@ -1,4 +1,5 @@
 import { browserPrincipal } from './authLease.mjs';
+import { requireCodingSurface } from './codingSessionPresentation.mjs';
 import { resolveCodingChatLink } from './codingChatLink.mjs';
 import { openCodingLogin } from './codingChatLogin.mjs';
 import { resolveCodingChatHeader } from './codingChatHeader.mjs';
@@ -80,6 +81,7 @@ async function activeCodingChat({ manager, req, routePlan, body, dir, provider, 
         return session;
     };
     const session = await authorize();
+    await requireCodingSurface(manager, req, routePlan, session, 'webchat');
     const profile = session.profile.id.match(/^([A-Za-z0-9_-]+)\.default\.([A-Za-z0-9_-]+)\.p-([a-f0-9-]{36})$/u);
     if (!profile) throw fail('This terminal has no chat observation channel. Reopen the saved session to use WebChat.');
     if (body.action === 'chat-login') return openCodingLogin({ manager, req, routePlan, profile, dir, provider, api, authorize });

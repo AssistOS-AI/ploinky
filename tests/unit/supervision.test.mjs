@@ -307,6 +307,7 @@ test('a supervised session is created, switched with Ctrl+\\, killed and left wi
             if (pathname === '/webtty/live-sessions' && method === 'GET') return live();
             if (pathname === `${API}/robots`) return { ok: true, robots: [{ id: 'ana-1', name: 'Ana', default: true }, { id: 'bob-1', name: 'Bob' }] };
             if (pathname === `${API}/agents`) return { ok: true, active: 'claude', codingAgents: ['claude', 'codex'] };
+            if (pathname === '/webtty/coding-sessions/readiness') return { ok: true, ready: true };
             if (pathname === `${API}/launch`) return { ok: true, profile: 'p.default.x', nativeSessionId: `native-${body.codingAgent}` };
             if (pathname === '/webtty/target-discoveries') {
                 return { ok: true, discovery: { id: 'd'.repeat(32), targets: [{ launch: 'l'.repeat(32), kind: 'agent', detail: 'Repo/robots', access: 'rw' }] } };
@@ -319,6 +320,7 @@ test('a supervised session is created, switched with Ctrl+\\, killed and left wi
                 // The attach token names the terminal it belongs to.
                 return { ok: true, attach: pathname.split('/')[3] };
             }
+            if (pathname === '/webtty/coding-sessions' && body.action === 'open-role') return { ok: true, attach: body.role === 'supervisor' ? supervisor : worker };
             if (pathname === '/webtty/attachments') return { ok: true, session: { id: body.attach }, view: { id: 'v'.repeat(32) } };
             return { ok: true };
         },
@@ -370,15 +372,15 @@ test('a supervised session is created, switched with Ctrl+\\, killed and left wi
     // Only this tab asks the view to silence the report modes the agents switch on.
     assert.deepEqual(relays.map(relay => relay.stripReports), [true, true]);
     const selects = menu.views.filter(view => view[0] === 'select');
-    assert.deepEqual(selects[1][1].tabs, ['Coding sessions', 'Supervised sessions']);
+    assert.deepEqual(selects[1][1].tabs, ['Coding sessions', 'Supervised sessions', 'Archived']);
     assert.equal(selects[1][1].activeTab, 1);
     assert.match(selects[6][1].status, /Detached: the session keeps running/u);
     assert.deepEqual(selects[6][1].items.map(item => item.label), ['● Supervisor · claude', '● Worker · claude']);
-    // Killing the worker closed that terminal, and Shift+Tab returned to the coding tab.
+    // Killing the worker closed that terminal, and Shift+Tab advanced to the Archived tab.
     assert.deepEqual(calls.filter(call => call[0] === 'DELETE').map(call => call[1]), [`/webtty/sessions/${worker}`]);
     assert.match(selects[7][1].status, /Killed Worker/u);
     assert.equal(selects[7][1].activeTab, 1);
-    assert.equal(selects[8][1].activeTab, 0);
+    assert.equal(selects[8][1].activeTab, 2);
     assert.match(errors.join(''), /Ctrl\+\\ switch/u);
     assert.equal(menu.views.at(-1)[0], 'close');
 });
@@ -390,7 +392,7 @@ test('Shift+Tab and the horizontal arrows both move between the two menus', asyn
         menu.draw = () => {};
         const choice = menu.select({ title: [], items: [{ label: 'a' }], tabs: ['one', 'two'], activeTab: 0 });
         input.emit('data', Buffer.from(key));
-        assert.deepEqual(await choice, { action: 'tab', index: 0 }, key);
+        assert.deepEqual(await choice, { action: 'tab', index: 0, direction: ['\x1b[D', '\x1bOD'].includes(key) ? -1 : 1 }, key);
     }
     // A screen without tabs ignores them: the arrows stay ordinary keys.
     const input = Object.assign(new EventEmitter(), { isTTY: true, setRawMode() {}, resume() {}, pause() {} });

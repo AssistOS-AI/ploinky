@@ -151,7 +151,7 @@ export class ListMenu {
     // shows tabs, 'tab'; plus the letters or keys of `actions` (for example
     // {k: 'kill', delete: 'kill'}). `refreshMs` with `load` redraws a live
     // screen in place, so a list of running terminals stays current.
-    select(view, { selected = 0, actions = {}, refreshMs = 0, load = null } = {}) {
+    select(view, { selected = 0, actions = {}, refreshMs = 0, load = null, signal = null, itemKey = null } = {}) {
         this.open();
         let current = view;
         let index = Math.min(Math.max(0, selected), Math.max(0, current.items.length - 1));
@@ -166,8 +166,10 @@ export class ListMenu {
                 clearTimeout(timer);
                 this.input.off('data', onData);
                 this.output.off?.('resize', onResize);
-                resolve(result);
+                signal?.removeEventListener('abort', onAbort);
+                resolve(itemKey ? { ...result, item: current.items[result.index] } : result);
             };
+            const onAbort = () => finish({ action: 'cancel', index });
             const onResize = () => this.draw({ ...current, selected: index, status });
             const schedule = () => {
                 if (!refreshMs || typeof load !== 'function' || settled) return;
@@ -176,8 +178,12 @@ export class ListMenu {
                     try {
                         const next = await load();
                         if (next && !settled) {
+                            const selectedKey = itemKey && current.items[index] ? itemKey(current.items[index]) : null;
                             current = { ...current, ...next };
-                            index = Math.min(index, Math.max(0, current.items.length - 1));
+                            if (itemKey && selectedKey !== null) {
+                                const retained = current.items.findIndex(item => itemKey(item) === selectedKey);
+                                index = retained < 0 ? 0 : retained;
+                            } else index = Math.min(index, Math.max(0, current.items.length - 1));
                             if (typeof next.status === 'string') status = next.status;
                             this.draw({ ...current, selected: index, status });
                         }
@@ -208,6 +214,8 @@ export class ListMenu {
             };
             this.input.on('data', onData);
             this.output.on?.('resize', onResize);
+            signal?.addEventListener('abort', onAbort, { once: true });
+            if (signal?.aborted) { onAbort(); return; }
             schedule();
         });
     }

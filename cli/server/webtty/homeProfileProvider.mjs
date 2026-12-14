@@ -366,7 +366,7 @@ export class WebttyHomeProfileProvider {
 
     async callCodingSession({ req, routePlan, providerName, operation, body }) {
         if (!isAdminUser(req?.user)) throw profileError('administrator');
-        if (!['readiness', 'robots', 'agents', 'history', 'sync-history', 'launch', 'login', 'index', 'observe', 'chat', 'models', 'control', 'control-create', 'control-close'].includes(operation)) {
+        if (!['readiness', 'robots', 'agents', 'history', 'sync-history', 'launch', 'presentation', 'login', 'index', 'observe', 'chat', 'models', 'control', 'control-create', 'control-close'].includes(operation)) {
             throw profileError('coding_operation');
         }
         const snapshot = currentSnapshot(routePlan);
@@ -376,7 +376,7 @@ export class WebttyHomeProfileProvider {
         return this.callProvider({ req, routePlan, snapshot, provider,
             control: { path: `${declaration.api}/${operation}`, body },
             // Native history runs a confined helper; it is not a cheap home-path lookup.
-            ...(['history', 'sync-history', 'observe', 'chat'].includes(operation) ? { deadlineMs: 15_000 } : {}),
+            ...(['history', 'sync-history', 'observe', 'chat', 'presentation'].includes(operation) ? { deadlineMs: 15_000 } : {}),
             // A cold launch prepares the coding environment and shell tools before returning a profile.
             ...(['launch', 'login'].includes(operation) ? { deadlineMs: 120_000 } : {}),
             ...(['models', 'control'].includes(operation) ? { deadlineMs: 20_000, responseBytes: 65536 } : {}),

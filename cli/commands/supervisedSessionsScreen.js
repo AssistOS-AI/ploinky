@@ -1,14 +1,15 @@
 import {
-    rememberRoleConversations, attachRole, createSupervisedPair, registerSupervisedPair, findLiveRow, killRoles, pairItems, pairRoleItems, runningTerminals,
+    rememberRoleConversations, resolveSupervisedResume, createSupervisedPair, registerSupervisedPair, findLiveRow, killRoles, pairItems, pairRoleItems, runningTerminals,
     RELAY_EXIT_REASONS, relayStatus, supervisionTabs, nextSessionTab,
 } from '../utils/supervisionFlow.mjs';
 import { chooseSessionOption } from './codingSessionOptions.mjs';
+import { showCodingInterfaceConflict } from './codingSessionInterface.mjs';
 import { editCodingTimer } from './codingTimerScreen.mjs';
 import { SUPERVISION_ROLE_LABELS } from '../utils/supervisionRoles.mjs';
 import {
     findSession, readStore, removeSession, updateSession, upsertSession, writeStore,
 } from '../utils/supervisedSessions.mjs';
-import { DETACH_KEY, RELAY_KEY_LABELS, SWITCH_KEY } from '../utils/webttyCliClient.mjs';
+import { DETACH_KEY, RELAY_KEY_LABELS, SWITCH_KEY, terminalDimensions } from '../utils/webttyCliClient.mjs';
 
 // The supervised tab of `ploinky cs`: a list of pairs, one pair's two sessions,
 // and registration of each pair with server-owned control and monitoring.
@@ -33,7 +34,7 @@ export function createSupervisedScreen({
         writeStore(storeFile(), next);
         return next;
     };
-    const failure = error => error?.message || String(error);
+    const failure = error => error?.body?.message || error?.message || String(error);
 
     // Reconcile UI records with server-owned supervision. Leaving the CLI never revokes it.
     async function sync() {
@@ -69,17 +70,25 @@ export function createSupervisedScreen({
         let role = initialRole;
         let session = findSession(read(), pairId);
         if (!session || session.archivedAt) throw new Error('That supervised session is no longer available.');
-        const remember = async (name, record) => {
-            if (record.terminalId === session[name].terminalId) return;
-            mutate(store => updateSession(store, pairId, () => ({ [name]: record, phase: 'running' }), now));
-            await sync();
+        const openRole = async name => {
+            session = findSession(read(), pairId);
+            if (!session || session.archivedAt) throw new Error('That supervised session is no longer available.');
+            // Preserve explicit selection for old role records before entering the shared launch queue.
+            if (!session[name].nativeSessionId && !session[name].sessionBinding
+                && !findLiveRow(await runningTerminals(client), session[name].terminalId)) {
+                const resume = await resolveSupervisedResume({ api, session, role: name, directory, chooseResume });
+                if (resume) mutate(store => updateSession(store, pairId, current => ({
+                    [name]: { ...current[name], nativeSessionId: resume },
+                }), now));
+            }
+            let handoff;
+            try { handoff = await client.json('POST', '/webtty/coding-sessions', {
+                action: 'open-role', surface: 'terminal', dir: directory, id: pairId, role: name,
+            }); } catch (error) { await showCodingInterfaceConflict(menu, error); throw error; }
+            const attached = await client.json('POST', '/webtty/attachments', { attach: handoff.attach, ...terminalDimensions(output) });
+            return { sessionId: attached.session.id, viewId: attached.view.id };
         };
-        const first = await attachRole({
-            client, api, attachTerminal, openTerminal,
-            session, role, directory, output, chooseResume, live: await runningTerminals(client),
-        });
-        await remember(role, first.record);
-        let terminal = first.terminal;
+        let terminal = await openRole(role);
         while (true) {
             const result = await createRelay({ client, ...terminal, input, output,
                 keys: { detach: DETACH_KEY, switch: SWITCH_KEY }, stripReports: true }).run();
@@ -88,13 +97,8 @@ export function createSupervisedScreen({
             const other = role === 'supervisor' ? 'worker' : 'supervisor';
             session = findSession(read(), pairId);
             if (!session) return { reason: 'ended' };
-            const switched = await attachRole({
-                client, api, attachTerminal, openTerminal,
-                session, role: other, directory, output, chooseResume, live: await runningTerminals(client),
-            });
-            await remember(other, switched.record);
+            terminal = await openRole(other);
             role = other;
-            terminal = switched.terminal;
         }
     }
 

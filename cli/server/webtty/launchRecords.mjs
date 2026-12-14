@@ -157,7 +157,8 @@ export class WebttyLaunchRecordStore {
     // `supersedes` optionally names the view an explicit recovery replaces.
     // Only its format is checked here; the session manager decides whether
     // the claim applies when the single-use record is consumed.
-    createAttachment({ owner, routeBinding, sessionId, supersedes = null } = {}) {
+    createAttachment({ owner, routeBinding, sessionId, supersedes = null, surface = 'terminal' } = {}) {
+        if (!['terminal', 'webchat'].includes(surface)) throw launchError('WEBTTY_ATTACH_CLAIM_INVALID');
         this.cleanupExpired();
         if (this.attachments.size >= this.limits.maxAttachRecords) throw launchError('WEBTTY_LAUNCH_QUOTA');
         if (!/^[A-Za-z0-9_-]{32}$/.test(sessionId)) throw launchError('WEBTTY_SESSION_NOT_FOUND');
@@ -170,6 +171,7 @@ export class WebttyLaunchRecordStore {
             routeBinding: exactRouteBinding(routeBinding),
             sessionId,
             supersedes,
+            surface,
             expiresAt: this.now() + this.limits.attachTtlMs,
         });
         this.attachments.set(record.id, record);

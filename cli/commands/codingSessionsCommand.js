@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import { showCodingInterfaceConflict } from './codingSessionInterface.mjs';
+import { waitForCodingSessionReadiness } from './codingSessionReadiness.mjs';
 import { chooseSessionOption } from './codingSessionOptions.mjs';
 import { editCodingTimer } from './codingTimerScreen.mjs';
 import path from 'node:path';
@@ -24,6 +26,7 @@ import { createSupervisedScreen } from './supervisedSessionsScreen.js';
 // or Live Sessions, ends it.
 
 const PAIR_REFRESH_MS = 5_000;
+const SESSION_REFRESH_MS = 2_000;
 
 export function codingSessionsError(message, code = 'PLOINKY_CODING_SESSIONS_FAILED') {
     return Object.assign(new Error(message), { code });
@@ -53,6 +56,11 @@ export function workspaceRelativeDirectory(workspaceRoot, directory, { realpath 
 }
 
 export function describeFailure(error, provider) {
+    if (error?.body?.error === 'terminal_profile_unavailable') {
+        return `The terminal profile from ${provider.agent} is unavailable. Refresh the session list and retry; if it persists, check the service status.`;
+    }
+    if (typeof error?.body?.error === 'string' && error.body.error.startsWith('CODING_SESSIONS_')
+        && typeof error.body.message === 'string' && error.body.message.trim()) return error.body.message;
     if (!(error instanceof RouterRequestError)) {
         if (['ECONNREFUSED', 'ECONNRESET', 'ROUTER_TIMEOUT'].includes(error?.code)) {
             return 'The Ploinky Router is not reachable. Start the workspace (`ploinky start`) and retry.';
@@ -177,13 +185,20 @@ export function codingSessionTitle(entry) {
 export function folderSessionItems({ running = [], sessions = [] }, now = Date.now()) {
     return [
         { kind: 'new', label: '+ New session' },
-        ...running.map(row => ({ kind: 'live', row,
-            label: `● ${codingSessionTitle(row)}`,
+        ...running.filter(row => row.status !== 'exited' || ['pending', 'unconfirmed'].includes(row.closure)).map(row => ({ kind: row.status === 'exited' ? 'closing' : 'live', row,
+            label: row.status === 'exited' ? `[${row.closure === 'unconfirmed' ? 'Cleanup unconfirmed' : 'Closing'}] ${codingSessionTitle(row)}` : `● ${codingSessionTitle(row)}`,
             detail: `robot: ${row.robotName || row.robotId} · ${row.codingAgent} · ${row.status} · ${ago(row.lastActivityAt, now)}` })),
         ...sessions.map(session => ({ kind: 'history', session,
             label: `  ${codingSessionTitle(session)}`,
             detail: `robot: ${session.robotName || session.robotId} · ${session.codingAgent} · ${ago(session.updatedAt, now)}` })),
     ];
+}
+
+function sessionItemKey(item) {
+    if (item.kind === 'new') return 'new';
+    const row = item.row || item.session;
+    const native = item.session?.id || item.row?.nativeSessionId;
+    return JSON.stringify([row.robotId, row.codingAgent, native ? 'conversation' : 'process', native || row.id]);
 }
 
 export async function runCodingSessionsCommand({
@@ -198,6 +213,7 @@ export async function runCodingSessionsCommand({
     createRelay = options => new TerminalRelay(options),
     createMenu = options => new ListMenu(options),
     pairRefreshMs = PAIR_REFRESH_MS,
+    sessionRefreshMs = SESSION_REFRESH_MS,
     now = () => Date.now(),
 } = {}) {
     const workspaceRoot = env.PLOINKY_WORKSPACE_ROOT;
@@ -214,7 +230,8 @@ export async function runCodingSessionsCommand({
     }
     if (!routerPort) routerPort = (await import('../sandbox/routerPort.js')).resolvePersistedRouterPort();
     const client = createClient({ port: routerPort, mintSessionToken });
-    const api = codingSessionApi(client, provider);
+    const providerApi = codingSessionApi(client, provider);
+    const api = (operation, body) => providerApi(operation, operation === 'launch' ? { ...body, surface: 'terminal' } : body);
     const menu = createMenu({ input, output });
     const folder = directory || 'workspace root';
     // The absolute folder the agents and the courier both see.
@@ -250,6 +267,7 @@ export async function runCodingSessionsCommand({
     };
 
     try {
+        if (!await waitForCodingSessionReadiness({ client, menu, folder })) return 0;
         while (true) {
             if (mode === 'supervised') {
                 const outcome = await supervised.screen(supervisedState);
@@ -330,21 +348,34 @@ export async function runCodingSessionsCommand({
             let item = { kind: 'new' };
             if (level !== 'launch') {
                 let items;
-                try {
-                    const result = await menu.busy(header, () => client.json('POST', '/webtty/coding-sessions', { action: 'overview', dir: directory }));
-                    items = folderSessionItems(result, now());
+                const load = async () => {
+                    const result = await client.json('POST', '/webtty/coding-sessions', { action: 'overview', dir: directory });
                     const recent = result.timerClosures?.[0];
-                    if (recent && !status) status = `Last timer stop: ${recent.reason.replaceAll('_', ' ')}${recent.state === 'cleanup_failed' ? '; cleanup could not be confirmed' : ''}.`;
+                    return { items: folderSessionItems(result, now()),
+                        ...(recent && !status ? { status: `Last timer stop: ${recent.reason.replaceAll('_', ' ')}${recent.state === 'cleanup_failed' ? '; cleanup could not be confirmed' : ''}.` } : {}) };
+                };
+                try {
+                    const result = await menu.busy(header, load);
+                    items = result.items;
+                    status = result.status || status;
                 } catch (error) { status = failure(error); items = [{ kind: 'new', label: '+ New session' }]; }
                 const view = { ...header, items, status,
                     help: `↑/↓ select · Enter open · n new · o options · r refresh · Shift+Tab supervised · q quit · in a session: ${keyHelp}` };
-                const choice = await menu.select(view, { selected: remembered.sessions, actions: { n: 'new', o: 'options', t: 'timer', k: 'kill', delete: 'kill', r: 'refresh' } });
+                const choice = await menu.select(view, { selected: remembered.sessions, itemKey: sessionItemKey,
+                    refreshMs: sessionRefreshMs, load, actions: { n: 'new', o: 'options', t: 'timer', k: 'kill', delete: 'kill', r: 'refresh' } });
                 status = '';
                 remembered.sessions = choice.index;
                 if (choice.action === 'tab') { mode = nextSessionTab(mode, choice.direction); supervisedState.level = 'pairs'; continue; }
                 if (choice.action === 'quit' || choice.action === 'back') return 0;
                 if (choice.action === 'refresh') continue;
-                item = choice.action === 'new' ? items[0] : items[choice.index];
+                item = choice.action === 'new' ? items[0] : choice.item || items[choice.index];
+                if (!item) continue;
+                if (item.kind === 'closing') {
+                    status = item.row.closure === 'unconfirmed'
+                        ? 'The process exited, but cleanup is unconfirmed. Check Live Sessions.'
+                        : 'The process exited. Waiting for cleanup to finish…';
+                    continue;
+                }
                 if (choice.action === 'options') {
                     if (!['live', 'history'].includes(item?.kind)) { status = 'Select a session to see its options.'; continue; }
                     choice.action = await chooseSessionOption(menu, item.label, { running: item.kind === 'live' });
@@ -352,7 +383,7 @@ export async function runCodingSessionsCommand({
                     if (!['timer', 'kill', 'archive'].includes(choice.action)) continue;
                 }
                 if (choice.action === 'archive') {
-                    if (!await menu.confirm({ ...view, selected: choice.index }, 'Archive this session? Its running process will stop.')) continue;
+                    if (!await menu.confirm({ ...view, items: [item], selected: 0 }, 'Archive this session? Its running process will stop.')) continue;
                     const target = item.kind === 'live' ? { id: item.row.id }
                         : { id: item.session.id, robot: item.session.robotId, codingAgent: item.session.codingAgent };
                     try { await client.json('POST', '/webtty/coding-sessions', { action: 'archive', dir: directory, ...target }); status = 'Session archived.'; }
@@ -369,8 +400,11 @@ export async function runCodingSessionsCommand({
                 }
                 if (choice.action === 'kill') {
                     if (item.kind !== 'live') { status = 'Only a running session can be killed.'; continue; }
-                    if (!await menu.confirm({ ...view, selected: choice.index }, `Kill ${item.label.slice(2)}? Its conversation stays resumable.`)) continue;
-                    try { await client.json('POST', '/webtty/coding-sessions', { action: 'kill', dir: directory, id: item.row.id }); status = 'Session killed.'; }
+                    if (!await menu.confirm({ ...view, items: [item], selected: 0 }, `Kill ${item.label.slice(2)}? Its conversation stays resumable.`)) continue;
+                    try {
+                        const result = await client.json('POST', '/webtty/coding-sessions', { action: 'kill', dir: directory, id: item.row.id });
+                        status = result.alreadyStopped ? 'Session already closed.' : 'Session killed.';
+                    }
                     catch (error) { status = failure(error); }
                     continue;
                 }
@@ -384,11 +418,15 @@ export async function runCodingSessionsCommand({
             try {
                 terminal = await menu.busy({ ...header, status: item.kind === 'live' ? 'Attaching…' : 'Starting…' }, async () => {
                     if (item.kind === 'live') return attachSessionTerminal(client, item.row, { output });
-                    const launched = await api('launch', { robot: robot.id, codingAgent, directory,
-                        resume: item.kind === 'history' ? item.session.id : null });
-                    return openSessionTerminal(client, provider, launched, { directory, output });
+                    const handoff = await client.json('POST', '/webtty/coding-sessions', { action: 'launch', surface: 'terminal',
+                        dir: directory, robot: robot.id, codingAgent, resume: item.kind === 'history' ? item.session.id : null });
+                    const attached = await client.json('POST', '/webtty/attachments', { attach: handoff.attach, ...terminalDimensions(output) });
+                    return { sessionId: attached.session.id, viewId: attached.view.id };
                 });
-            } catch (error) { status = failure(error); continue; }
+            } catch (error) {
+                await showCodingInterfaceConflict(menu, error);
+                status = failure(error); continue;
+            }
             menu.close();
             errorOutput.write(`\r\n${codingAgent} for robot ${robot.name} in ${folder}. ${keyHelp}; `
                 + 'it is also in Explorer > Live Sessions.\r\n');

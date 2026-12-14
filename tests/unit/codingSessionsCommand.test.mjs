@@ -11,6 +11,7 @@ import { codingSessionDeclaration, listCodingSessionProviders } from '../../cli/
 import { fit, ListMenu, moveSelection, parseKeys, renderMenu, TERMINAL_INPUT_RESET } from '../../cli/utils/codingSessionsMenu.mjs';
 import {
     attachSessionTerminal,
+    describeFailure,
     listLiveSessions,
     openSessionTerminal,
     parseSessionProfile,
@@ -18,11 +19,20 @@ import {
     sessionItems,
     workspaceRelativeDirectory,
 } from '../../cli/commands/codingSessionsCommand.js';
-import { createSseParser, LocalRouterClient, TerminalRelay } from '../../cli/utils/webttyCliClient.mjs';
+import { createSseParser, LocalRouterClient, RouterRequestError, TerminalRelay } from '../../cli/utils/webttyCliClient.mjs';
 
 const API = '/base-agent-additional-server/robots/3001/api/coding-sessions';
 const DECLARATION = { version: 1, api: API };
 const MANIFEST = { webtty: { homeProfiles: { version: 2, resolve: '/x' }, codingSessions: DECLARATION } };
+
+test('coding-session failures display the explanation instead of the internal error code', () => {
+    for (const [error, message] of [
+        ['CODING_SESSIONS_INVALID', 'This coding session is no longer running. Refresh the list.'],
+        ['CODING_SESSIONS_STOP_UNCONFIRMED', 'The session has not been confirmed stopped. It cannot be reopened yet.'],
+    ]) assert.equal(describeFailure(new RouterRequestError(409, { error, message }), { agent: 'provider' }), message);
+    assert.equal(describeFailure(new RouterRequestError(409, { error: 'CODING_SESSIONS_INVALID' }), { agent: 'provider' }), 'CODING_SESSIONS_INVALID');
+    assert.match(describeFailure(new RouterRequestError(409, { error: 'terminal_profile_unavailable' }), { agent: 'provider' }), /terminal profile from provider is unavailable/);
+});
 const PROVIDER = { routeKey: 'robots', agent: 'robots', repo: 'Repo', version: 1, api: API };
 
 function workspace(t, routes, manifests) {
@@ -103,7 +113,8 @@ function fakeClient(answers) {
         calls,
         async json(method, pathname, body) {
             calls.push([method, pathname, body]);
-            const answer = answers[`${method} ${pathname}`];
+            const answer = answers[`${method} ${pathname}`]
+                ?? (pathname === '/webtty/coding-sessions/readiness' ? { ok: true, ready: true } : undefined);
             if (answer instanceof Error) throw answer;
             return typeof answer === 'function' ? answer(body) : answer;
         },
@@ -232,11 +243,11 @@ test('the command lists folder sessions first, resumes directly and selects robo
         [`POST ${API}/robots`]: { ok: true, robots: [{ id: 'bob-1', name: 'Bob', default: false }, { id: 'def-1', name: 'default', default: true }] },
         [`POST ${API}/agents`]: { ok: true, robot: { id: 'def-1', name: 'default' }, active: 'claude', codingAgents: ['codex', 'claude'] },
         [`POST ${API}/history`]: { ok: true, sessions: [{ id: 'old', title: 'Old chat', updatedAt: 0 }] },
-        'POST /webtty/coding-sessions': { ok: true, running: [], sessions: [{ id: 'old', title: 'Old chat', updatedAt: 0, robotId: 'def-1', robotName: 'default', codingAgent: 'claude' }] },
+        'POST /webtty/coding-sessions': { ok: true, attach: 't'.repeat(32), running: [], sessions: [{ id: 'old', title: 'Old chat', updatedAt: 0, robotId: 'def-1', robotName: 'default', codingAgent: 'claude' }] },
         [`POST ${API}/launch`]: body => ({ ok: true, profile: `def-1.default.claude${body.resume ? `.r-${body.resume}` : ''}`, nativeSessionId: body.resume }),
         'GET /webtty/live-sessions': { ok: true, sessions: [] },
         'POST /webtty/target-discoveries': { ok: true, discovery: { id: 'd'.repeat(32), targets: [{ launch: 'l'.repeat(32), kind: 'agent', detail: 'Repo/robots', access: 'rw' }] } },
-        'POST /webtty/sessions': { ok: true, session: { id: 's'.repeat(32) }, view: { id: 'v'.repeat(32) } },
+        'POST /webtty/attachments': { ok: true, session: { id: 's'.repeat(32) }, view: { id: 'v'.repeat(32) } },
     });
     const menu = scriptedMenu([
         { action: 'enter', index: 1 }, // resume directly from the folder list
@@ -265,9 +276,9 @@ test('the command lists folder sessions first, resumes directly and selects robo
     assert.equal(selects[3][2].selected, 1, 'the active coding agent is preselected');
     assert.equal(selects[5][1].title[1], 'Choose a session');
     assert.equal(client.calls.some(call => call[1] === `${API}/history`), false);
-    assert.deepEqual(client.calls.filter(call => call[1] === `${API}/launch`).map(call => call[2]), [
-        { robot: 'def-1', codingAgent: 'claude', directory: 'project', resume: 'old' },
-        { robot: 'def-1', codingAgent: 'claude', directory: 'project', resume: null },
+    assert.deepEqual(client.calls.filter(call => call[1] === '/webtty/coding-sessions' && call[2].action === 'launch').map(call => call[2]), [
+        { action: 'launch', surface: 'terminal', robot: 'def-1', codingAgent: 'claude', dir: 'project', resume: 'old' },
+        { action: 'launch', surface: 'terminal', robot: 'def-1', codingAgent: 'claude', dir: 'project', resume: null },
     ]);
     assert.equal(relays.length, 2);
     assert.match(selects[1][1].status, /Detached: the session keeps running/);
@@ -407,7 +418,10 @@ test('the relay writes output, forwards keystrokes, takes the size with a redraw
     input.emit('data', Buffer.from('ls\r'));
     const result = await running;
     assert.deepEqual(result, { reason: 'exited', detail: 'terminal_exit' });
-    assert.deepEqual(written.slice(0, 2), ['hello', ' world']);
+    assert.ok(written[0].startsWith(TERMINAL_INPUT_RESET));
+    assert.ok(written[0].endsWith('\x1b[?1049l\x1b[0m\x1b[r\x1b[?6l\x1b[2J\x1b[H'));
+    assert.deepEqual(written.slice(1, 3), ['hello', ' world']);
+    assert.equal(written.filter(text => text.includes('\x1b[2J')).length, 1, 'reconnecting must not erase output already displayed');
     assert.ok(written.at(-1).startsWith(TERMINAL_INPUT_RESET));
     assert.deepEqual(input.raw, [true, false]);
     assert.deepEqual(client.posts.filter(entry => entry[0] === 'STREAM').map(entry => entry[2]), ['', '1']);
@@ -508,6 +522,7 @@ test('o opens session options and Archived restores through the shared Router', 
     let archived = false;
     const entry = { id: 'native', robotId: 'default', codingAgent: 'claude', title: 'My task', archiveId: 'a'.repeat(64) };
     const client = { close() {}, json: async (method, url, body) => {
+        if (url === '/webtty/coding-sessions/readiness') return { ok: true, ready: true };
         calls.push(body);
         if (body.action === 'archive') archived = true;
         if (body.action === 'restore') archived = false;

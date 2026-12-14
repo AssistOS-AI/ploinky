@@ -9,7 +9,7 @@ const prompt = { type: 'prompt', sessionId: 'native', turnId: 'turn1', text: 'He
 const answer = { ...prompt, type: 'answer', text: 'Done' };
 function fixture() {
     const calls = [];
-    const session = { id, cwdRelative: 'project', codingInterruptInput: '\x1b',
+    const session = { id, codingPresentation: { surface: 'webchat', simultaneousViews: false }, cwdRelative: 'project', codingInterruptInput: '\x1b',
         profile: { provider: 'provider', id: 'robot.default.agent.p-00000000-0000-0000-0000-000000000000' } };
     const manager = { auth: { createLease: () => ({ mode: 'local', userId: 'owner' }) }, controls: () => true, authorize: async (...args) => { calls.push(['authorize', args[3]]); return session; },
         input: async (...args) => { calls.push(['input', ...args]); },
@@ -464,4 +464,13 @@ test('login opens an unobserved, temporary profile for the same robot and never 
     f.manager.discoverTargets = async () => { throw Object.assign(new Error('private provider error'), { code: 'WEBTTY_PROFILE_UNAVAILABLE' }); };
     await assert.rejects(f.call('chat-login'), { code: 'CODING_SESSIONS_LOGIN', message: 'Could not open the sign-in terminal. Try Sign in required again.' });
     assert.equal((await f.manager.authorize()).id, id, 'login failure does not invalidate the coding session');
+});
+
+test('a native-only terminal rejects every WebChat read and control before reaching its adapter', async () => {
+    const f = fixture();
+    f.session.codingPresentation = { surface: 'terminal', simultaneousViews: false };
+    for (const action of ['chat-state', 'chat-send', 'chat-interrupt', 'chat-model-state', 'chat-model-set', 'chat-usage', 'chat-login']) {
+        await assert.rejects(f.call(action, { text: 'do not send', model: 'do not change' }), { code: 'CODING_SESSIONS_INTERFACE_CONFLICT' });
+    }
+    assert.ok(f.calls.every(([operation]) => operation === 'authorize'));
 });

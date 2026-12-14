@@ -14,14 +14,14 @@ const nativeLink = { conversation: 'saved-native-id', robot: 'robot', agent: 'ag
 test('saved links resume the exact conversation without putting terminal IDs or credentials in the URL', () => {
     assert.deepEqual(codingChatLink({ ...nativeLink, session: 'temporary', attach: 'credential' }), nativeLink);
     assert.deepEqual(codingChatOpenRequest(nativeLink), {
-        action: 'launch', dir: 'project', robot: 'robot', codingAgent: 'agent', resume: 'saved-native-id',
+        action: 'launch', surface: 'webchat', dir: 'project', robot: 'robot', codingAgent: 'agent', resume: 'saved-native-id',
     });
     for (const change of [{ conversation: '' }, { robot: '' }, { agent: '../agent' }, { dir: '../other' }, { pair: 'pair-id' }]) {
         assert.equal(codingChatLink({ ...nativeLink, ...change }), null);
     }
     const pair = { pair: 'saved-pair', role: 'worker', dir: 'project' };
     assert.deepEqual(codingChatLink(pair), pair);
-    assert.deepEqual(codingChatOpenRequest(pair), { action: 'open-role', dir: 'project', id: 'saved-pair', role: 'worker' });
+    assert.deepEqual(codingChatOpenRequest(pair), { action: 'open-role', surface: 'webchat', dir: 'project', id: 'saved-pair', role: 'worker' });
     assert.equal(codingChatLink({ ...pair, role: 'other' }), null);
     for (const link of [nativeLink, pair, { ...nativeLink, dir: 'folder with spaces/#&?' }]) {
         const url = new URL(codingChatUrl(link), 'http://localhost:8080');

@@ -327,3 +327,11 @@ body[data-runtime="native-coding"] .wa-attachment-container { align-self: center
     body[data-runtime="native-coding"] .wa-send-btn,
     body[data-runtime="native-coding"] .wa-cancel-btn { grid-column: 3; grid-row: 2; }
 }
+
+.coding-session-kill-link { color: inherit; background: none; border: 0; padding: 0; text-decoration: underline; cursor: pointer; font: inherit; }
+.coding-session-confirm { max-width: min(390px, calc(100vw - 48px)); padding: 24px; border: 1px solid var(--wa-border, #666); border-radius: 12px; background: var(--wa-bg-panel, #202124); color: var(--wa-text-primary, #eee); }
+.coding-session-confirm::backdrop { background: #0008; }
+.coding-session-confirm h2 { font-size: 18px; margin: 0 0 12px; }
+.coding-session-confirm p { line-height: 1.5; }
+.coding-session-confirm > div { display: flex; justify-content: flex-end; gap: 12px; margin-top: 20px; }
+.coding-session-confirm button { padding: 8px 12px; border: 1px solid var(--wa-border); border-radius: 6px; background: var(--wa-bg-secondary); color: var(--wa-text-primary); cursor: pointer; }
