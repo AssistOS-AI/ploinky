@@ -124,3 +124,27 @@ test('contained preparation is inside the outer lease and before authorization, 
         assert.equal(fixture.calls.at(-1), 'released');
     }
 });
+
+test('Sync Code uses only the authorized contained unit and keeps the workspace lease through settlement', async () => {
+    for (const contained of [true, false]) {
+        const fixture = transactionFixture();
+        fixture.data.contained = contained;
+        fixture.data.operation = { action: 'sync_code', name: 'fixture', sourceId: 'a'.repeat(64) };
+        if (contained) {
+            fixture.dependencies.prepareInstall = () => fixture.calls.push('prepared');
+            fixture.dependencies.runContained = () => {
+                fixture.calls.push('sync');
+                return { status: 'updated' };
+            };
+        }
+        const pending = executeRepositoryTransaction(fixture.data, fixture.dependencies);
+        await fixture.barrier;
+        assert.deepEqual(fixture.calls, ['acquired', 'lease', ...(contained ? ['prepared'] : []),
+            'authorized', 'assert', ...(contained ? ['sync'] : []), 'barrier']);
+        fixture.grantRelease();
+        const result = await pending;
+        assert.equal(result.ok, contained);
+        if (contained) assert.equal(result.result.status, 'updated');
+        assert.equal(fixture.calls.at(-1), 'released');
+    }
+});

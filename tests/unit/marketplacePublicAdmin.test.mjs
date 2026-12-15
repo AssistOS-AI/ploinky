@@ -257,3 +257,68 @@ test('R.hardware-limits-production-admin-wiring', async () => {
         authService.validateSession = validate;
     }
 });
+
+test('public Sync Code binds stash consent to one administrator and asks for fresh authorization on both calls', async () => {
+    const body = { action: 'sync_code', name: 'shared', sourceId: 'b'.repeat(64) };
+    const fingerprint = 'c'.repeat(64);
+    const calls = [];
+    const repositoryWorker = async ({ operation, authorize }) => {
+        assert.equal(await authorize(), true);
+        calls.push(operation);
+        return operation.expectedFingerprint
+            ? { status: 'updated', restored: true, stashKept: true }
+            : { status: 'stash_required', incoming: 1, branch: 'main', fingerprint };
+    };
+    const options = { resource: 'repos', body, repositoryWorker };
+    for (const extra of [{ who: user }, { csrf: 'missing' }, { origin: 'https://other.example.test' },
+        { mutate: req => { req.headers.authorization = 'Bearer machine'; } }]) {
+        assert.equal((await request({ ...options, ...extra })).status, 403);
+    }
+    assert.equal(calls.length, 0);
+    const first = await request(options);
+    assert.equal(first.status, 200);
+    assert.deepEqual(calls, [body]);
+    assert.equal(first.body.result.status, 'stash_required');
+    assert.doesNotMatch(JSON.stringify(first.body), /fingerprint|provider-session/);
+    const confirm = { ...options, body: { ...body, confirmation: first.body.result.confirmation } };
+    assert.equal((await request({ ...confirm, csrf: 'missing' })).status, 403);
+    const other = { sessionId: 'other-admin-session', user: admin.user };
+    const validate = authService.validateSession;
+    try {
+        authService.validateSession = async id => id === other.sessionId ? other : validate(id);
+        assert.equal((await request({ ...confirm, who: other })).body.error, 'sync_stale_confirmation');
+    } finally { authService.validateSession = validate; }
+    assert.equal((await request(confirm)).body.result.restored, true);
+    assert.equal(calls[1].expectedFingerprint, fingerprint);
+    assert.equal((await request(confirm)).body.error, 'sync_stale_confirmation');
+    assert.equal(calls.length, 2);
+});
+
+test('a queued sync rechecks administrator access and refuses another simultaneous request for the same repository', async () => {
+    const body = { action: 'sync_code', name: 'shared', sourceId: 'b'.repeat(64) };
+    let release, admitted;
+    const holding = new Promise(resolve => { release = resolve; });
+    const entered = new Promise(resolve => { admitted = resolve; });
+    const options = { resource: 'repos', body, repositoryWorker: async ({ authorize }) => {
+        admitted();
+        await holding;
+        assert.equal(await authorize(), false);
+        throw new Error('admission refused');
+    } };
+    const current = request(options);
+    await entered;
+    const validate = authService.validateSession;
+    try {
+        const busy = await request(options);
+        assert.equal(busy.status, 409);
+        assert.equal(busy.body.error, 'sync_busy');
+        authService.validateSession = async () => user;
+        release();
+        const denied = await current;
+        assert.equal(denied.status, 403);
+        assert.equal(denied.body.error, 'admin_required');
+    } finally {
+        release();
+        authService.validateSession = validate;
+    }
+});

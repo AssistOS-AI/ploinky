@@ -78,6 +78,10 @@ import {
 } from '../marketplaceEnableWorker.js';
 import { repositoryWorkerEligible, runMarketplaceRepositoryWorker } from '../marketplaceRepositoryWorker.mjs';
 import { diagnosticIdentity } from '../marketplaceRepositoryDiagnostics.mjs';
+import { marketplaceSyncSource } from '../../utils/repositorySync.mjs';
+import { runNativeMarketplaceSync } from '../marketplaceSyncWorker.mjs';
+import { createSyncConsent } from './marketplaceSyncConsent.mjs';
+import { resolveSessionBindingId } from '../sessionBinding.js';
 import { authService, LOCAL_AUTH_COOKIE_NAME, parseCookies, renewPersistentSsoCookie, sendJson, sessionTokenService, SSO_AUTH_COOKIE_NAME } from './shared.js';
 import { localSessionAllowedForRoutePlan } from './authContext.js';
 import { findHardwareOutcome, formatHardwareOutcome } from '../../sandbox/hardwareLimits/errors.mjs';
@@ -96,6 +100,8 @@ export const MARKETPLACE_READ_TOOL = 'marketplace.read';
 export const MARKETPLACE_ENABLE_TOOL = 'marketplace.enable_agent';
 const marketplaceAssertionReplayCache = createTokenReplayCache();
 const marketplaceActivationOperations = createMarketplaceActivationOperations();
+const syncConsent = createSyncConsent();
+const syncingRepositories = new Set();
 const marketplaceLifecycleFlights = createMarketplaceLifecycleFlights();
 // The last Restart or Reinstall of each instance; loaded on first use.
 const marketplaceLifecycleRecords = createMarketplaceLifecycleRecords();
@@ -806,6 +812,7 @@ function buildMarketplaceRepositories({ registry, user = null, machine = false }
             name,
             displayName: workspacePath || name,
             workspacePath,
+            ...(isAdminUser(user) && !machine ? { syncSource: installed.has(name) ? marketplaceSyncSource(name, localPath) : '' } : {}),
             repositorySource: commonRepositories.get(name) || null,
             url,
             description: predefinedEntry.description || '',
@@ -1586,6 +1593,21 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
 
         const prefersAsync = String(req.headers?.prefer || '').split(',').some(value => value.trim().toLowerCase() === 'respond-async');
         let mutationWatch;
+        let admissionRefused = false;
+        const runRepositoryWorker = (operation, authorize) => {
+            const rawBodyBytes = rawBody.byteLength;
+            rawBody = undefined;
+            body = undefined;
+            return repositoryWorker({ operation, rawBodyBytes, cwd: process.cwd(),
+                workspaceRoot: PLOINKY_WORKSPACE_ROOT, response: res,
+                diagnosticContext: {
+                    caller: agentRequest ? 'agent-assertion' : publicMarketplaceAuthContext(routePlan) ? 'browser-public' : 'browser-control',
+                    routeLease: Boolean(routePlan?.lease), receivedAt, routerElapsedMs,
+                    graphReadiness: 'unavailable',
+                    ...(diagnosticIdentity(routePlan?.lease?.id) ? { generation: diagnosticIdentity(routePlan.lease.id) } : {}),
+                },
+                authorize });
+        };
         try {
             let result;
             let dependencies;
@@ -1596,6 +1618,46 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
                 });
             } else if (action === 'remove') {
                 result = await withWorkspaceMutationLease({ operation: 'repositories-remove' }, () => removeRepositoryLinks(body?.paths));
+            } else if (action === 'sync_code') {
+                // Both the initial inspection and any confirmed stash need a
+                // fresh browser-admin proof. No agent assertion may sync.
+                if (req.headers?.authorization || req.headers?.Authorization) {
+                    throw lifecycleRefusal('agent_action_forbidden', 'Sync Code requires an administrator session.', 403);
+                }
+                const currentScope = () => {
+                    const caller = activationScope(req, routePlan);
+                    return caller && req.sessionId ? diagnosticIdentity(JSON.stringify([
+                        caller, resolveSessionBindingId(req, req.sessionId), routePlan?.lease?.id, snapshot?.generation, PLOINKY_WORKSPACE_ROOT,
+                    ])) : null;
+                };
+                const scope = currentScope();
+                const operation = syncConsent.prepare(body, scope);
+                if (syncingRepositories.has(operation.name)) throw lifecycleRefusal('sync_busy', 'This repository is already syncing.');
+                syncingRepositories.add(operation.name);
+                mutationWatch = watchResponseClose(res);
+                const authorize = async () => {
+                    if (mutationWatch.isClosed() || readProd() === true) return false;
+                    if (!(await ensureAdmin(req, res, parsedUrl, { routePlan }))) {
+                        admissionRefused = true;
+                        return false;
+                    }
+                    return !mutationWatch.isClosed() && currentScope() === scope &&
+                        (!operation.expiresAt || operation.expiresAt > Date.now()) &&
+                        (!routePlan?.lease?.commit || routePlan.lease.commit() === true);
+                };
+                try {
+                    const outcome = repositoryWorkerEligibility()
+                        ? await runRepositoryWorker(operation, authorize)
+                        : await runNativeMarketplaceSync(operation, authorize);
+                    if (admissionRefused || mutationWatch.isClosed()) return true;
+                    result = syncConsent.finish(operation, scope, outcome);
+                    // A catalog read cannot change a completed Git outcome.
+                    res.setHeader('Cache-Control', 'no-store');
+                    sendJson(res, 200, { ok: true, action, result });
+                    return true;
+                } finally {
+                    syncingRepositories.delete(operation.name);
+                }
             } else if (action === 'install_repo' || action === 'uninstall_repo') {
                 const operation = action === 'install_repo'
                     ? { action, url: normalizeMarketplaceUrl(body?.url), name: normalizeOptionalMarketplaceRepoName(body?.name),
@@ -1604,19 +1666,8 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
                 if (repositoryWorkerEligibility()) {
                     mutationWatch = watchResponseClose(res);
                     if (mutationWatch.isClosed()) return true;
-                    const rawBodyBytes = rawBody.byteLength;
-                    rawBody = undefined;
-                    body = undefined;
                     const originalLease = routePlan?.lease;
-                    result = await repositoryWorker({ operation, rawBodyBytes, cwd: process.cwd(),
-                        workspaceRoot: PLOINKY_WORKSPACE_ROOT, response: res,
-                        diagnosticContext: {
-                            caller: agentRequest ? 'agent-assertion' : publicMarketplaceAuthContext(routePlan) ? 'browser-public' : 'browser-control',
-                            routeLease: Boolean(originalLease), receivedAt, routerElapsedMs,
-                            graphReadiness: 'unavailable',
-                            ...(diagnosticIdentity(originalLease?.id) ? { generation: diagnosticIdentity(originalLease.id) } : {}),
-                        },
-                        authorize: () => !originalLease?.commit || originalLease.commit() === true });
+                    result = await runRepositoryWorker(operation, () => !originalLease?.commit || originalLease.commit() === true);
                 } else if (action === 'install_repo') {
                     result = await withWorkspaceMutationLease({ operation: 'repositories-prepare' }, () => (
                         reposSvc.installRepo(operation.url, operation.name, operation.branch, { stdio: 'pipe' })
@@ -1780,7 +1831,7 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
             sendJson(res, 200, { ok: true, action, result, ...(Array.isArray(dependencies) ? { dependencies } : {}), marketplace });
             return true;
         } catch (error) {
-            if (mutationWatch?.isClosed()) return true;
+            if (admissionRefused || mutationWatch?.isClosed()) return true;
             if (error?.marketplaceRefusal === true) {
                 sendMarketplaceError(res, error.status, error.code, error.message);
                 return true;
@@ -1790,6 +1841,10 @@ export async function handleMarketplaceRoutes(req, res, parsedUrl, {
                 return true;
             }
             if (sendLifecycleError(res, error)) return true;
+            if (action === 'sync_code') {
+                sendMarketplaceError(res, 503, 'sync_failed', 'Could not confirm the repository sync. Check its state before retrying.');
+                return true;
+            }
             sendMarketplaceError(res, 400, 'marketplace_action_failed', error?.message || 'Marketplace action failed.', dependencyDetail(error));
             return true;
         } finally {

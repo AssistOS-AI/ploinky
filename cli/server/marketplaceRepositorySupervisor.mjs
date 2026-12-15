@@ -217,7 +217,7 @@ export function startRepositorySupervisor({
             state = 'ownership';
             data = message;
             contained = data.contained === true;
-            if (contained && data.operation && data.operation.action !== 'install_repo') { await cancel(); return; }
+            if (contained && data.operation && !['install_repo', 'sync_code'].includes(data.operation.action)) { await cancel(); return; }
             installOperation = contained ? data.operation : null;
             if (!Number.isSafeInteger(data.deadline)) { await cancel(); return; }
             const own = await observer.read(process.pid, { executable: true });

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 
-import { marketplaceLifecycleRows, routerInventoryBaseline } from './router-inventory.mjs';
+import { marketplaceLifecycleRows, marketplaceSyncRow, routerInventoryBaseline } from './router-inventory.mjs';
 import { assertRouterReferenceMaps, routerSourceReferenceErrors } from './router-source-references.mjs';
 
 // The reviewed registry entries of the Marketplace handler, checked against the
@@ -36,4 +36,15 @@ test('every registered row of the Marketplace handler matches the reviewed blob 
 
 test('the reviewed registry keeps every prior obligation and anchor', () => {
     assert.equal(assertRouterReferenceMaps(), true);
+});
+
+test('Sync Code is a browser administrator repository action bound to the reviewed dispatch', () => {
+    const row = marketplaceSyncRow(readSource);
+    assert.deepEqual([row.id, row.method, row.path, row.body], ['marketplace-sync_code.post', 'POST', '/api/marketplace/repos', { action: 'sync_code' }]);
+    assert.deepEqual(row.expected, { anonymous: 'deny', selfRegistered: 'deny', user: 'deny', admin: 'allow' });
+    assert.equal(row.sourceBlobSha256, sha256);
+    const [file, line] = row.source.split(':');
+    assert.equal(file, FILE);
+    assert.equal(bytes.toString().split('\n')[Number(line) - 1].trim(), row.anchor);
+    assert.throws(() => marketplaceSyncRow(() => Buffer.concat([bytes, Buffer.from('\n')])), /UNREVIEWED_MARKETPLACE_SYNC_SOURCE/);
 });

@@ -141,3 +141,31 @@ test('bootstrap excludes Node and dynamic loader canaries before the child proce
         for (const [key, value] of Object.entries(previous)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
     }
 });
+
+test('the contained helper dispatches a sync to the repository updater without installing or passing credentials in the operation', async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const frames = [];
+    const operation = { action: 'sync_code', name: 'fixture', sourceId: 'a'.repeat(64) };
+    const environment = {};
+    let ran;
+    const result = new Promise((resolve, reject) => {
+        readInstallFrames(output, frame => {
+            frames.push(frame.type);
+            if (frame.type === 'barrier') resolve(frame.outcome);
+        }, reject);
+        startRepositoryInstallProcess({ input, output, operationId, environment,
+            load: () => assert.fail('an update cannot install a repository'),
+            loadSync: async () => ({ syncInstalledRepository: async work => {
+                ran = work;
+                return { status: 'current' };
+            } }),
+            finish: code => { if (code) reject(new Error('protocol failure')); },
+        });
+    });
+    input.write(JSON.stringify({ operationId, operation, type: 'run', workspaceRoot: '/workspace', environment: {} }) + '\n');
+    assert.deepEqual(await result, { ok: true, result: { status: 'current' } });
+    assert.deepEqual(ran, operation);
+    assert.deepEqual(frames, ['ready', 'barrier']);
+    input.end(JSON.stringify({ operationId, type: 'release' }) + '\n');
+});

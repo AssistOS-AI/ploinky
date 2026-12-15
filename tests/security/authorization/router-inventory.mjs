@@ -170,18 +170,37 @@ function currentRouterInventory(historical, readSource) {
     notes: 'Requires a loopback control host, an authenticated local CLI administrator and a current routing generation. Browser administrators and configured public control aliases are denied.',
     coverage: 'inventoried; live evidence required',
   });
+  const sync = marketplaceSyncRow(readSource);
   const lifecycle = marketplaceLifecycleRows(readSource);
   const processes = workspaceProcessesRows(readSource);
-  assert.ok(current.every(existing => ![row, ...lifecycle, ...processes].some(added => added.id === existing.id)), 'DUPLICATE_ROUTER_OBLIGATION');
-  return Object.freeze([...current, row, ...lifecycle, ...processes]);
+  assert.ok(current.every(existing => ![sync, row, ...lifecycle, ...processes].some(added => added.id === existing.id)), 'DUPLICATE_ROUTER_OBLIGATION');
+  return Object.freeze([...current, sync, row, ...lifecycle, ...processes]);
+}
+
+const MARKETPLACE_SOURCE = '4b6adad3181118ef52c5a5525bf1b19849fff803c9927a8d54d776b5b0aed548';
+
+export function marketplaceSyncRow(readSource = readRouterSource) {
+  const file = 'cli/server/authHandlers/marketplaceRoutes.js';
+  const bytes = readSource(file);
+  const line = 1621;
+  const anchor = "} else if (action === 'sync_code') {";
+  assert.equal(createHash('sha256').update(bytes).digest('hex'), MARKETPLACE_SOURCE, 'UNREVIEWED_MARKETPLACE_SYNC_SOURCE');
+  assert.equal(bytes.toString().split('\n')[line - 1]?.trim(), anchor, 'MARKETPLACE_SYNC_STATEMENT_MISMATCH');
+  return Object.freeze({
+    id: 'marketplace-sync_code.post', method: 'POST', path: '/api/marketplace/repos', body: { action: 'sync_code' },
+    source: `${file}:${line}`, sourceBlobSha256: MARKETPLACE_SOURCE, anchor, expected: access.admin,
+    notes: 'Outside production, an administrator with exact Origin and CSRF proof may sync an installed agent repository by name and sourceId. Stashing requires a second request with fresh proof and a scoped single-use confirmation. Agent assertions are refused.',
+    coverage: 'inventoried; live evidence required',
+    gap: 'Exercise only with a disposable repository and upstream. Sync can change the files of multiple agents.',
+  });
 }
 
 // Marketplace Restart and Reinstall, added after the reviewed prior inventories.
 export function marketplaceLifecycleRows(readSource = readRouterSource) {
   const file = 'cli/server/authHandlers/marketplaceRoutes.js';
   const bytes = readSource(file);
-  const sourceBlobSha256 = 'c19d4372e80489c6e533220b8875a59e89e1827e63e5bf229b3fdc57fc36d8ca';
-  const line = 1707;
+  const sourceBlobSha256 = MARKETPLACE_SOURCE;
+  const line = 1758;
   const anchor = '} else if (isMarketplaceLifecycleAction(action)) {';
   assert.equal(createHash('sha256').update(bytes).digest('hex'), sourceBlobSha256, 'UNREVIEWED_MARKETPLACE_LIFECYCLE_SOURCE');
   assert.equal(bytes.toString().split('\n')[line - 1]?.trim(), anchor, 'MARKETPLACE_LIFECYCLE_STATEMENT_MISMATCH');
@@ -243,6 +262,7 @@ export function routerSourceDrift({ readSource = readRouterSource } = {}) {
     } catch (error) {
       const reason = String(error?.message ?? error).split('\n')[0];
       const surface = reason.includes('CANARY_STATUS') ? 'CANARY_STATUS'
+        : reason.includes('MARKETPLACE_SYNC') ? 'MARKETPLACE_SYNC'
         : reason.includes('MARKETPLACE_LIFECYCLE') ? 'MARKETPLACE_LIFECYCLE'
           : reason.includes('WORKSPACE_PROCESSES') ? 'WORKSPACE_PROCESSES' : 'LIVE_SESSIONS';
       drift.push(`${surface}_SOURCE_DRIFT: ${reason}`);

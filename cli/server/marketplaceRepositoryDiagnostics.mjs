@@ -6,7 +6,7 @@ const enums = {
     phase: ['receipt', 'baseline', 'launch', 'ownership', 'admission', 'observation', 'settlement', 'release', 'ipc', 'exit', 'closure', 'shutdown', 'cancellation'],
     reason: ['received', 'incomplete', 'unknown', 'mismatch', 'spawn-failed', 'pre-hello-exit', 'abnormal-exit', 'protocol', 'ipc-failed', 'expired', 'closed', 'shutdown', 'recovery', 'release-failed', 'worker-failed', 'writer', 'cohort', 'diagnostic-loss', 'retryable'],
     state: ['pending', 'preparing', 'launched', 'ownership', 'inert', 'acquiring', 'awaiting-admission', 'running', 'settlement-barrier', 'release-granted', 'released', 'cancelling', 'closed'],
-    action: ['install_repo', 'uninstall_repo', 'unknown'],
+    action: ['install_repo', 'uninstall_repo', 'sync_code', 'unknown'],
     caller: ['browser-control', 'browser-public', 'agent-assertion', 'direct-cli', 'unknown'],
     graphReadiness: ['unavailable'],
     category: ['permission', 'io', 'unstable', 'disappearance-unconfirmed', 'malformed', 'truncated', 'deadline', 'reader-saturation', 'entry-overflow', 'lineage', 'overlap', 'unknown'],

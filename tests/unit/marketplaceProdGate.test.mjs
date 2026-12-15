@@ -92,7 +92,7 @@ test('the table lists exactly the four resources, with repository operations, re
     assert.equal(Object.isFrozen(table.MARKETPLACE_MUTATIONS), true);
     assert.equal(Object.isFrozen(table.MARKETPLACE_MUTATIONS.repos), true);
     assert.equal(Object.isFrozen(table.MARKETPLACE_MUTATIONS.agents), true);
-    assert.deepEqual(table.marketplaceActions('repos'), ['install', 'remove', 'install_repo', 'uninstall_repo']);
+    assert.deepEqual(table.marketplaceActions('repos'), ['install', 'remove', 'install_repo', 'uninstall_repo', 'sync_code']);
     assert.deepEqual(table.marketplaceActions('agents'), ['enable_agent', 'disable_agent', 'restart_agent', 'reinstall_agent']);
     assert.deepEqual(table.marketplaceActions('cache'), []);
     for (const resource of ['repos', 'agents', 'cache', 'hardware-limits']) assert.equal(table.isProdAllowedResource(resource), true, resource);
@@ -100,7 +100,7 @@ test('the table lists exactly the four resources, with repository operations, re
         assert.equal(table.isProdAllowedResource(resource), false, String(resource));
     }
     for (const action of ['enable_agent', 'disable_agent']) assert.equal(table.isProdAllowedAction('agents', action), true, action);
-    for (const action of ['install', 'remove', 'install_repo', 'uninstall_repo']) {
+    for (const action of ['install', 'remove', 'install_repo', 'uninstall_repo', 'sync_code']) {
         assert.equal(table.isProdAllowedAction('repos', action), false, action);
         // An action only counts under its own resource.
         assert.equal(table.isProdAllowedAction('agents', action), false, action);
@@ -155,7 +155,7 @@ test('under PROD repos and agents refuse an action the table does not allow, aft
     ]) {
         refused(await send({ resource: 'agents', body, prod: true }), 'agents', String(body.action || ''));
     }
-    for (const action of ['install', 'remove', 'install_repo', 'uninstall_repo']) {
+    for (const action of ['install', 'remove', 'install_repo', 'uninstall_repo', 'sync_code']) {
         refused(await send({ resource: 'repos', body: { action, url: 'https://example.test/r.git', paths: [], target: 'x' }, prod: true }), 'repos', action);
     }
     // Nothing behind the refusal ran.

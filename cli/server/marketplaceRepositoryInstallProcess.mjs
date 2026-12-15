@@ -5,6 +5,7 @@ import { readInstallFrames, writeInstallFrame, installUnitError } from './market
 export function startRepositoryInstallProcess({ input = process.stdin, output = process.stdout,
     operationId = process.env.PLOINKY_MARKETPLACE_REPOSITORY_OPERATION,
     load = () => import('../utils/repos.js'), environment = process.env,
+    loadSync = () => import('../utils/repositorySync.mjs'),
     finish = code => { process.exitCode = code; input.destroy(); } } = {}) {
     let state = 'ready';
     const send = frame => writeInstallFrame(output, { ...frame, operationId });
@@ -16,7 +17,7 @@ export function startRepositoryInstallProcess({ input = process.stdin, output = 
             state = 'closed'; finish(0); return;
         }
         if (frame.type !== 'run' || state !== 'ready' || Object.keys(frame).length !== 5
-            || frame.operation?.action !== 'install_repo' || typeof frame.workspaceRoot !== 'string'
+            || !['install_repo', 'sync_code'].includes(frame.operation?.action) || typeof frame.workspaceRoot !== 'string'
             || !frame.environment || typeof frame.environment !== 'object' || Array.isArray(frame.environment)
             || Object.entries(frame.environment).some(([key, value]) => typeof value !== 'string' || key.includes('\0') || value.includes('\0'))) {
             throw installUnitError();
@@ -34,10 +35,11 @@ export function startRepositoryInstallProcess({ input = process.stdin, output = 
         void (async () => {
             let outcome;
             try {
-                const { installRepo } = await load();
                 const { sanitizeGitDiagnostic } = await import('../utils/gitCommand.js');
                 const { url, name, branch } = frame.operation;
-                const result = await installRepo(url, name, branch, { stdio: 'pipe' });
+                const result = frame.operation.action === 'sync_code'
+                    ? await (await loadSync()).syncInstalledRepository(frame.operation)
+                    : await (await load()).installRepo(url, name, branch, { stdio: 'pipe' });
                 const safe = value => typeof value === 'string' ? sanitizeGitDiagnostic(value)
                     : Array.isArray(value) ? value.map(safe)
                         : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, safe(entry)])) : value;

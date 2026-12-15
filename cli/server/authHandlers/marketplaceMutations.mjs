@@ -7,7 +7,7 @@
 //
 // Dispositions: `allowed` behaves as without PROD; `disabled` answers 403
 // `disabled_in_production`. Repository operations (install, remove,
-// install_repo, uninstall_repo) change which code a production workspace can
+// install_repo, uninstall_repo, sync_code) change which code a production workspace can
 // run, so they are disabled; enabling and disabling an agent stay allowed.
 // Restarting or reinstalling an agent activates the code on disk, so both are
 // disabled; the `canRestart` and `canReinstall` permission fields say so.
@@ -18,6 +18,7 @@ export const MARKETPLACE_MUTATIONS = Object.freeze({
         remove: 'disabled',
         install_repo: 'disabled',
         uninstall_repo: 'disabled',
+        sync_code: 'disabled',
     }),
     agents: Object.freeze({
         enable_agent: 'allowed',

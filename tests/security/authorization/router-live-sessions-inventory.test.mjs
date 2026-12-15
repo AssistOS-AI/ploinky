@@ -8,8 +8,9 @@ const bytes = fs.readFileSync(new URL('../../../cli/server/handlers/webtty.js', 
 
 test('current Live Sessions inventory preserves historical checks and explicitly adds five administrator routes', () => {
     assert.equal(routerInventoryHistorical.length, 128);
-    assert.equal(routerInventory.length, 138);
-    const liveSessions = routerInventory.slice(0, -5);
+    assert.equal(routerInventory.length, 139);
+    assert.equal(routerInventory.at(-6).id, 'marketplace-sync_code.post');
+    const liveSessions = routerInventory.slice(0, -6);
     assert.equal(liveSessions.length, 133);
     assert.equal(assertLiveSessionsRouterInventory(liveSessions, routerInventoryHistorical, bytes), true);
     for (const id of ['webtty-live-sessions.get', 'webtty-attach-token.post', 'webtty-attachment.post',

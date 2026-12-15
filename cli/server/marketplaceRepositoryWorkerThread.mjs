@@ -37,6 +37,7 @@ export async function executeRepositoryTransaction(data, {
     install = installRepo,
     uninstall = uninstallRepositoryUnderLease,
     prepareInstall,
+    runContained,
     disposeInstall,
 } = {}) {
     let outcome;
@@ -59,7 +60,7 @@ export async function executeRepositoryTransaction(data, {
                 // acquireWorkspaceMutationLease tries acquisition before its
                 // elapsed-time check; an expired acquired lease stays unused.
                 checkRepositoryDeadline(data.deadline);
-                if (data.operation.action === 'install_repo' && prepareInstall) {
+                if (['install_repo', 'sync_code'].includes(data.operation.action) && prepareInstall) {
                     await prepareInstall();
                     prepared = true;
                     checkRepositoryDeadline(data.deadline);
@@ -70,7 +71,11 @@ export async function executeRepositoryTransaction(data, {
                 checkRepositoryDeadline(data.deadline);
                 const operation = data.operation;
                 let result;
-                if (operation.action === 'install_repo') {
+                if (operation.action === 'sync_code') {
+                    if (!data.contained || !prepared || !runContained) throw new Error('Repository sync requires containment.');
+                    result = await runContained();
+                    installed = true;
+                } else if (operation.action === 'install_repo') {
                     result = await install(operation.url, operation.name, operation.branch, { stdio: 'pipe' });
                     installed = true;
                 } else if (operation.action === 'uninstall_repo') {
@@ -125,15 +130,17 @@ if (parentPort) {
     });
     try {
         if (!/^[0-9a-f-]{36}$/.test(operationId || '')) throw new Error('Invalid repository operation identity.');
+        const runContained = () => new Promise((resolve, reject) => {
+            unitReply = { resolve, reject }; state = 'installing'; send({ type: 'run-install' });
+        });
         const outcome = await executeRepositoryTransaction(workerData, {
             send,
             ...(workerData.contained ? {
                 prepareInstall: () => new Promise((resolve, reject) => {
                     unitReply = { resolve, reject }; state = 'preparing-install'; send({ type: 'prepare-install' });
                 }),
-                install: () => new Promise((resolve, reject) => {
-                    unitReply = { resolve, reject }; state = 'installing'; send({ type: 'run-install' });
-                }),
+                install: runContained,
+                runContained,
                 disposeInstall: () => new Promise((resolve, reject) => {
                     unitReply = { resolve, reject }; state = 'disposing-install'; send({ type: 'dispose-install' });
                 }),

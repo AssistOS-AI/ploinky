@@ -596,11 +596,11 @@ export function createMarketplaceRepositoryRunner({
             }
             let done;
             const ticket = { operation, bytes, cwd, workspaceRoot, authorize, response, resolve, reject,
-                contained: operation?.action === 'install_repo',
+                contained: ['install_repo', 'sync_code'].includes(operation?.action),
                 started: time.monotonic(),
                 diagnosticContext: { ...(diagnosticPayload(diagnosticContext) || {}),
                     ...(diagnosticIdentity(workspaceRoot) ? { workspace: diagnosticIdentity(workspaceRoot) } : {}),
-                    action: ['install_repo', 'uninstall_repo'].includes(operation?.action) ? operation.action : 'unknown',
+                    action: ['install_repo', 'uninstall_repo', 'sync_code'].includes(operation?.action) ? operation.action : 'unknown',
                     caller: diagnosticPayload(diagnosticContext)?.caller || 'unknown' },
                 deadline: time.now() + REPOSITORY_QUEUE_LIMITS.admissionMs, operationId: randomUUID(),
                 state: 'pending', remembered: [], processingCohortFrames: 0, cohortClaims: new Map(),
