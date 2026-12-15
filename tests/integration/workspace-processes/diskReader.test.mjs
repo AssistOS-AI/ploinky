@@ -1,6 +1,7 @@
 // Provider-free Linux fixture. Run inside a disposable container as namespace root with Python 3 and Node.
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import { createServer } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -25,9 +26,6 @@ test('Linux accounting keeps counters, deduplicates open regular files, counts d
     await reader.start();
     const request = { owner, processes: [identity], io: true, openFiles: true };
     const sample = async () => (await reader.sampleDisk(request))[0];
-    const before = await sample();
-    assert.equal(before.io.status, 'ok');
-    assert.ok(['ok', 'partial'].includes(before.openFiles.status));
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'disk-reader-'));
     const file = path.join(directory, 'private-name-never-published');
     const handles = [];
@@ -35,6 +33,16 @@ test('Linux accounting keeps counters, deduplicates open regular files, counts d
         await Promise.all(handles.map(handle => handle.close()));
         await fs.rm(directory, { recursive: true, force: true });
     });
+    // Node's internal pipes and event descriptors and this socket are not disk files.
+    const server = createServer();
+    await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(path.join(directory, 'fixture.sock'), resolve);
+    });
+    t.after(() => server.close());
+    const before = await sample();
+    assert.equal(before.io.status, 'ok');
+    assert.equal(before.openFiles.status, 'ok');
     const first = await fs.open(file, 'wx+');
     handles.push(first);
     await first.writeFile(Buffer.alloc(2 * 1024 * 1024, 17));
@@ -45,6 +53,7 @@ test('Linux accounting keeps counters, deduplicates open regular files, counts d
     await fs.unlink(file);
     const after = await sample();
     assert.equal(after.io.status, 'ok');
+    assert.equal(after.openFiles.status, 'ok');
     assert.ok(BigInt(after.io.writeBytes) > BigInt(before.io.writeBytes));
     assert.equal(BigInt(after.openFiles.allocatedBytes) - BigInt(before.openFiles.allocatedBytes), BigInt(allocated));
     assert.equal(after.openFiles.uniqueFiles, before.openFiles.uniqueFiles + 1);

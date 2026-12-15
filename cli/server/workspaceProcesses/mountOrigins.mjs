@@ -133,7 +133,7 @@ export async function proveProtectedOrigins(container, entry, record, reader, ru
 // This hint permits only a separate per-open private overlay-root witness; it never grants a bind classification.
 const BOX_OVERLAY_ROOT = '/home/podman/.local/share/containers/storage/overlay';
 
-function managedAgent(entry, record, { workspaceHash, boxVerified = false } = {}) {
+export function managedAgent(entry, record, { workspaceHash, boxVerified = false } = {}) {
     if (!boxVerified || entry?.runtime !== 'podman' || record?.runtime !== 'podman'
         || record?.type !== 'agent' || !/^[a-f0-9]{64}$/.test(String(entry.containerId || ''))
         || !/^ploinky_[A-Za-z0-9._-]+$/.test(String(entry.containerName || ''))

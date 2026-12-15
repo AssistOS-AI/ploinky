@@ -1,3 +1,5 @@
+import { retireWorkspaceProcessLaunchAttestation } from '../sandbox/workspaceProcessLaunchAttestation.mjs';
+import { workspaceNetworkIdentity } from '../sandbox/networkIdentity.js';
 import { acknowledgeMpsRuntimeReady, verifyMpsRuntimeReady } from '../sandbox/hardwareLimits/mpsLifecycle.mjs';
 import { retireRuntimeCandidate } from '../sandbox/runtimeCandidateStore.js';
 // Detached helper that boots a single `no-wait` dependency in the background
@@ -874,6 +876,14 @@ function appendNoWaitCleanupFailure(error, cleanupError) {
     return failure;
 }
 
+function retireMonitorLaunch(result) {
+    const record = result?.registryRecord;
+    if (!record || !result?.containerName || !result?.containerId) return;
+    retireWorkspaceProcessLaunchAttestation({ containerId: result.containerId, containerName: result.containerName,
+        workspaceHash: workspaceNetworkIdentity().hash, repoName: record.repoName, agentName: record.agentName,
+        alias: record.alias || null, instanceId: record.instanceId, enableGeneration: record.enableGeneration, runtime: record.runtime });
+}
+
 function noWaitLifecyclePublishesCandidate(lifecycle, candidate) {
     if (lifecycle?.targetState !== 'ready') return false;
     const activeRecord = lifecycle.record;
@@ -987,6 +997,7 @@ export async function runNoWaitLifecycleTransaction(identity, {
         // remain fail-closed.
         if (noWaitLifecyclePublishesCandidate(currentLifecycle, result)) {
             cleanupRequired = false;
+            retireMonitorLaunch(result);
             return;
         }
 
@@ -1004,6 +1015,7 @@ export async function runNoWaitLifecycleTransaction(identity, {
             await runWithNetworkLock(cleanupWithCapability);
         }
         cleanupRequired = false;
+        retireMonitorLaunch(result);
     };
 
     const cleanupAfterWorkspaceRelease = async () => {
@@ -1049,7 +1061,7 @@ export async function runNoWaitLifecycleTransaction(identity, {
                     });
                     const value = await activate(lifecycle, context, result, {
                         networkLifecycleCapability,
-                        onCommitted() { cleanupRequired = false; },
+                        onCommitted() { cleanupRequired = false; retireMonitorLaunch(result); },
                     });
                     return { completed: true, value };
                 } catch (error) {
@@ -1085,7 +1097,7 @@ export async function runNoWaitLifecycleTransaction(identity, {
                     });
                     return activate(rebasedLifecycle, context, result, {
                         networkLifecycleCapability,
-                        onCommitted() { cleanupRequired = false; },
+                        onCommitted() { cleanupRequired = false; retireMonitorLaunch(result); },
                     });
                 });
             } catch (error) {
@@ -2005,6 +2017,7 @@ async function main() {
                     forceRecreate: args.forceRecreate === '1',
                     forceRecreateReason: 'runtime identity rotated earlier in this start',
                     preservePreparedRegistryRecord: true,
+                    monitorNoWaitLaunch: true,
                     instanceId: lifecycle.record.instanceId,
                     enableGeneration: lifecycle.record.enableGeneration,
                     networkLifecycleCapability,

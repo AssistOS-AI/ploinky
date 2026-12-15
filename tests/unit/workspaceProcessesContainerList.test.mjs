@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { createRig } from './workspaceProcessesKit.test.mjs';
+import { createRig, deferred, settle } from './workspaceProcessesKit.test.mjs';
 
 async function opened(options) {
     const rig = createRig(options);
@@ -214,4 +214,159 @@ test('a registry that still shows the replaced container keeps being asked for a
     const settled = rig.listCalls;
     await rig.run(3000);
     assert.equal(rig.listCalls, settled);
+});
+
+test('blocked discovery shares one operation, preserves polling, and discards results from an older registry', async () => {
+    let gate = null;
+    let calls = 0;
+    let rig;
+    rig = createRig({ deps: { listContainers: async () => {
+        calls += 1;
+        const snapshot = rig.containers.map((container) => ({ ...container }));
+        if (gate) await gate.promise;
+        return snapshot;
+    } } });
+    rig.inventory.setPolicy({ revision: 1, off: [] }, { setBy: 'admin' });
+    const alpha = rig.addAgent('repo/alpha', { firstPid: 100 });
+    alpha.spawn(101, { comm: 'worker', args: ['worker'] });
+    await rig.open();
+    gate = deferred();
+    rig.stamp = 'changed';
+    for (let poll = 0; poll < 4; poll += 1) {
+        rig.clock.advance(1000);
+        const pending = rig.inventory.poll();
+        let completed = false;
+        void pending.then(() => { completed = true; });
+        await settle();
+        await rig.scheduler.advance(750, { wait: false });
+        await settle();
+        assert.equal(completed, true, 'the poll completes within the shared fast deadline');
+        await pending;
+        await settle();
+        if (poll === 0) rig.proc.add(50, { ppid: 1, ns: rig.boxNs, comm: 'job', args: ['job'] });
+    }
+    assert.equal(calls, 2, 'only one collection remains active');
+    assert.ok(rig.inventory.sampler.findProgram(50, 500), 'unrelated programs continue to be sampled');
+    assert.ok(rig.of('gap').some((record) => record.detail === 'container discovery timed out'));
+    rig.stamp = 'changed-again';
+    rig.containers[0] = { ...rig.containers[0], agent: 'repo/new' };
+    gate.resolve();
+    gate = null;
+    await settle();
+    await rig.tick();
+    assert.equal(rig.inventory.sampler.findProgram(101, 1010)?.ownerKey, 'repo/alpha');
+    await rig.tick();
+    assert.equal(rig.inventory.sampler.findProgram(101, 1010)?.ownerKey, 'repo/new');
+    assert.equal(calls, 3);
+});
+
+test('a registry change invalidates an old list but still reports the failed discovery', async () => {
+    let gate;
+    let calls = 0;
+    const rig = createRig({ deps: { listContainers: async () => {
+        calls += 1;
+        if (gate) await gate.promise;
+        return [];
+    } } });
+    rig.inventory.setPolicy({ revision: 1, off: [] }, { setBy: 'admin' });
+    await rig.open();
+    gate = deferred();
+    rig.stamp = 'before';
+    const pending = rig.inventory.poll();
+    await settle();
+    assert.equal(calls, 2);
+    rig.stamp = 'after';
+    gate.reject(new Error('engine unavailable'));
+    gate = null;
+    await pending;
+    await rig.tick();
+    assert.equal(calls, 3);
+    const gaps = rig.of('gap').filter(r => r.reason === 'degraded' && r.scope === 'all');
+    assert.deepEqual(gaps.map(r => r.detail), ['container list failed']);
+});
+
+test('a list arriving at 700 ms is used in the same poll', async () => {
+    let gate = null;
+    let rig;
+    rig = createRig({ deps: { listContainers: async () => {
+        if (gate) await gate.promise;
+        return rig.containers.map((container) => ({ ...container }));
+    } } });
+    rig.inventory.setPolicy({ revision: 1, off: [] }, { setBy: 'admin' });
+    await rig.open();
+    gate = deferred();
+    const beta = rig.addAgent('repo/beta', { firstPid: 300 });
+    beta.spawn(301, { comm: 'worker', args: ['worker'] });
+    rig.clock.advance(1000);
+    const pending = rig.inventory.poll();
+    await settle();
+    await rig.scheduler.advance(700, { wait: false });
+    gate.resolve();
+    await pending;
+    assert.equal(rig.inventory.sampler.findProgram(301, 3010)?.ownerKey, 'repo/beta');
+});
+
+test('a policy change during discovery revokes the callback and discards the old result', async () => {
+    let gate = null;
+    let monitored;
+    let calls = 0;
+    let rig;
+    rig = createRig({ deps: { listContainers: async ({ isMonitored }) => {
+        calls += 1;
+        monitored = isMonitored;
+        const snapshot = rig.containers.map((container) => ({ ...container }));
+        if (gate) await gate.promise;
+        return snapshot;
+    } } });
+    rig.inventory.setPolicy({ revision: 1, off: [] }, { setBy: 'admin' });
+    rig.addAgent('repo/alpha', { firstPid: 100 });
+    await rig.open();
+    rig.stamp = 'changed';
+    gate = deferred();
+    rig.clock.advance(1000);
+    const pending = rig.inventory.poll();
+    await settle();
+    assert.equal(monitored('repo/alpha'), true);
+    rig.inventory.setPolicy({ revision: 2, off: ['repo/alpha'] }, { setBy: 'admin' });
+    assert.equal(monitored('repo/alpha'), false);
+    gate.resolve();
+    gate = null;
+    await pending;
+    await rig.tick();
+    assert.equal(calls, 3, 'a new collection is required under the new policy');
+    assert.equal(rig.inventory.sampler.findProgram(100, 1000), null);
+});
+
+test('a late list cannot attribute a replacement with reused pids and the same container name', async () => {
+    let gate = null;
+    let rig;
+    rig = createRig({ deps: { listContainers: async () => {
+        const snapshot = rig.containers.map((container) => ({ ...container }));
+        if (gate) await gate.promise;
+        return snapshot;
+    } } });
+    rig.inventory.setPolicy({ revision: 1, off: [] }, { setBy: 'admin' });
+    const old = rig.addAgent('repo/alpha', { firstPid: 100 });
+    old.spawn(101, { comm: 'worker', args: ['worker'] });
+    await rig.open();
+    gate = deferred();
+    rig.stamp = 'refresh';
+    rig.clock.advance(1000);
+    const pending = rig.inventory.poll();
+    await settle();
+    await rig.scheduler.advance(750, { wait: false });
+    await pending;
+    for (const pid of [100, 101, old.conmonPid]) rig.proc.remove(pid);
+    rig.containers.length = 0;
+    const fresh = rig.addAgent('repo/beta', { firstPid: 100, container: { name: old.container.name } });
+    rig.proc.update(100, { start: 2001 });
+    rig.proc.update(fresh.conmonPid, { start: 3001 });
+    fresh.spawn(101, { start: 2002, comm: 'worker', args: ['worker'] });
+    gate.resolve();
+    gate = null;
+    await settle();
+    await rig.tick();
+    assert.equal(rig.inventory.sampler.findProgram(101, 2002), null, 'the stale result is discarded');
+    await rig.tick();
+    assert.equal(rig.inventory.sampler.findProgram(101, 2002)?.ownerKey, 'repo/beta');
 });

@@ -23,9 +23,7 @@ import { createTableReader } from './tableReader.mjs';
 //   the reader's helper being ready (first poll of a start) ........... readerStartWaitMs, 5 s, once
 //   the process table ................................................. one turn of the event loop per TABLE_CHUNK (128) processes;
 //                                                                       every read in it is a synchronous status-line read
-//   names of the container monitors (Ploinky's own processes) ......... listDeadlineMs, 2 s, then the kept names are used
-//   the container list ................................................ listDeadlineMs, then the kept list is used
-//   the last Marketplace Reinstall of an agent ........................ listDeadlineMs, then it is left out
+//   monitor names, container list, last Marketplace Reinstall ......... one shared discoveryFastMs deadline (750 ms)
 //   command lines of new and replaced programs ........................ commandLineWaitMs, 500 ms for the whole poll; a slower read is
 //                                                                       reported unreadable and read again at the five-second check;
 //                                                                       owners side by side, one program of an owner at a time
@@ -69,6 +67,7 @@ export const SAMPLER_DEFAULTS = Object.freeze({
     detailsDeadlineMs: 800,
     commandLineWaitMs: 500,
     listDeadlineMs: 2000,
+    discoveryFastMs: 750,
     boxFirstPid: 1,
     clockTicksPerSecond: 100,
     pageSize: 4096,
@@ -163,6 +162,10 @@ export function createSampler(deps) {
     const snapshotDue = { all: true, agents: new Set() };
     let keptContainers = [];
     let keptSignature = null;
+    let keptIdentities = new Map();
+    const containerIdentities = new WeakMap();
+    let collection = null;
+    let fastClock = null;
     // A list built while the helper could not answer (`fileCoverageTransient`) is used, but asked for again from this time on.
     let transientRetryAt = null;
     // The peers that block file coverage, from the last list adopted (see coverageBlockers.mjs).
@@ -182,10 +185,11 @@ export function createSampler(deps) {
     // The last-Reinstall lookups of one poll share one deadline: after it no more are asked, however many containers there are.
     let reinstallClock = null;
     function lastReinstallBounded(agent) {
+        if (now() >= fastClock.until) return undefined;
         if (!reinstallClock) {
             reinstallClock = { done: false, handle: null, promise: null };
             reinstallClock.promise = new Promise((resolve) => {
-                reinstallClock.handle = scheduler.setTimeout(() => { reinstallClock.done = true; resolve(undefined); }, config.listDeadlineMs);
+                reinstallClock.handle = scheduler.setTimeout(() => { reinstallClock.done = true; resolve(undefined); }, Math.max(0, fastClock.until - now()));
                 reinstallClock.handle?.unref?.();
             });
         }
@@ -198,10 +202,11 @@ export function createSampler(deps) {
         onDegraded: ({ reason, owner }) => emitDegraded(reason === 'queue-full' ? 'all' : owner),
     });
 
-    let policyCache = { source: null, state: { known: false, off: new Set() } };
+    let policySerial = 0;
+    let policyCache = { source: null, state: { known: false, off: new Set(), serial: policySerial } };
     function policyState() {
         const policy = deps.getPolicy();
-        if (policyCache.source !== policy) policyCache = { source: policy, state: { known: Boolean(policy), off: new Set(policy ? policy.off : []) } };
+        if (policyCache.source !== policy) policyCache = { source: policy, state: { known: Boolean(policy), off: new Set(policy ? policy.off : []), serial: ++policySerial } };
         return policyCache.state;
     }
 
@@ -374,28 +379,100 @@ export function createSampler(deps) {
         return open;
     }
 
+    function identity(entry) { return entry ? `${entry.pid}:${entry.start}:${entry.ns || ''}` : ''; }
+    function monitorIdentity(table, analysis) {
+        return [...table.values()].filter((entry) => entry.comm === 'conmon' && analysis.info.get(entry.pid)?.trusted)
+            .map(identity).sort().join('\n');
+    }
+    function policyKey(policy) { return `${policy.serial}:${policy.known ? [...policy.off].sort().join('\n') : '?'}`; }
+    function monitorFor(table, first) {
+        const seen = new Set();
+        let entry = first && table.get(first.ppid);
+        while (entry && !seen.has(entry.pid)) {
+            if (entry.comm === 'conmon') return entry;
+            seen.add(entry.pid);
+            entry = table.get(entry.ppid);
+        }
+        return null;
+    }
+    function retained(table, analysis, dirty) {
+        return keptContainers.filter((container) => {
+            const saved = keptIdentities.get(container.name);
+            const first = table.get(container.firstPid);
+            const monitor = monitorFor(table, first);
+            return saved && identity(first) === saved.first && identity(monitor) === saved.monitor
+                && monitor?.comm === 'conmon' && analysis.info.get(monitor.pid)?.trusted;
+        }).map((container) => dirty ? { ...container, privateRoot: undefined,
+            mountProof: { ...container.mountProof, complete: false, privateRootOnly: false },
+            mountRevision: `dirty:${container.mountRevision || ''}` } : container);
+    }
     async function containersFor(table, policy, t) {
         let analysis = analyzeTable({ table, containers: keptContainers, boxFirstPid: config.boxFirstPid });
-        const names = policy.known ? (await bounded(tables.readMonitorNames(table, analysis), config.listDeadlineMs)) ?? [] : [];
-        const signature = `${names.join('\n')}\0${stampOf()}\0${policy.known ? [...policy.off].join('\n') : '?'}`;
-        const changed = keptSignature === null || signature !== keptSignature || hasPendingNamespace(analysis, t)
-            || (transientRetryAt !== null && t >= transientRetryAt);
-        if (!changed) return { containers: keptContainers, analysis };
-        let list = null;
-        try {
-            list = await bounded(deps.listContainers({ isMonitored: ownerMonitored }), config.listDeadlineMs);
-        } catch { list = null; }
-        if (Array.isArray(list)) {
-            keptContainers = list;
-            keptSignature = signature;
-            coverageBlockers.adopt(list, now());
-            transientRetryAt = list.fileCoverageTransient === true ? t + config.transientListRetryMs : null;
-        } else {
-            keptSignature = null;
-            emitDegraded('all');
+        const stamp = stampOf();
+        const policyId = policyKey(policy);
+        const monitors = monitorIdentity(table, analysis);
+        const pending = hasPendingNamespace(analysis, t);
+        if (!collection) {
+            const snapshot = new Map([...table].map(([pid, entry]) => [pid, { ...entry }]));
+            const snapshotAnalysis = analyzeTable({ table: snapshot, containers: keptContainers, boxFirstPid: config.boxFirstPid });
+            const refreshKey = {};
+            const monitored = new Set(policy.off);
+            const isMonitored = (owner) => policy.known && owner !== 'pending' && owner !== 'unknown'
+                && !monitored.has(owner) && ownerMonitored(owner);
+            const job = { stamp, policyId, monitors, snapshot, refreshKey, done: false, started: t };
+            collection = job;
+            job.promise = (async () => {
+                const names = policy.known ? await tables.readMonitorNames(snapshot, snapshotAnalysis) : { names: [], found: new Map() };
+                if (!running || collection !== job) return { stopped: true };
+                const signature = `${names.names.join('\n')}\0${stamp}\0${policyId}`;
+                const changed = keptSignature === null || signature !== keptSignature || pending
+                    || (transientRetryAt !== null && t >= transientRetryAt);
+                if (!changed) return { names, signature, list: null, changed };
+                try { return { names, signature, list: await deps.listContainers({ isMonitored, refreshKey }), changed }; }
+                catch { return { names, signature, failed: true, changed }; }
+            })().then((result) => { job.result = result; job.done = true; }, () => { job.result = { failed: true }; job.done = true; });
         }
-        analysis = analyzeTable({ table, containers: keptContainers, boxFirstPid: config.boxFirstPid });
-        return { containers: keptContainers, analysis };
+        const job = collection;
+        if (!job.done) await Promise.race([job.promise, fastClock.promise]);
+        if (!running || collection !== job) return { containers: [], analysis };
+        if (job.done) {
+            collection = null;
+            const result = job.result;
+            const current = job.stamp === stampOf() && job.policyId === policyKey(policyState())
+                && job.monitors === monitorIdentity(table, analysis);
+            const list = result.list;
+            const identitiesMatch = !Array.isArray(list) || list.every((container) => {
+                const before = job.snapshot.get(container.firstPid);
+                const after = table.get(container.firstPid);
+                return identity(before) && identity(before) === identity(after)
+                    && identity(monitorFor(job.snapshot, before)) === identity(monitorFor(table, after));
+            });
+            // Stale identities prevent adoption. A discovery error still needs to reach the monitor.
+            if (result.failed || (result.changed && !Array.isArray(list))) {
+                keptSignature = null;
+                emitDegraded('all', 'container list failed');
+            } else if (current && identitiesMatch && (!Array.isArray(list) || !Object.hasOwn(list, 'refreshKey') || list.refreshKey === job.refreshKey)) {
+                if (result.names) tables.adoptMonitorNames(result.names.found);
+                if (Array.isArray(list)) {
+                    keptContainers = list;
+                    keptIdentities = new Map(list.map((container) => {
+                        const first = table.get(container.firstPid);
+                        const saved = { first: identity(first), monitor: identity(monitorFor(table, first)) };
+                        containerIdentities.set(container, saved);
+                        return [container.name, saved];
+                    }));
+                    keptSignature = result.signature;
+                    coverageBlockers.adopt(list, now());
+                    transientRetryAt = list.fileCoverageTransient === true ? t + config.transientListRetryMs : null;
+                }
+            } else keptSignature = null;
+        } else if (t - job.started >= config.listDeadlineMs) {
+            emitDegraded('all', 'container discovery timed out');
+        }
+        const dirty = !job.done || keptSignature === null || job.stamp !== stamp || job.policyId !== policyId || job.monitors !== monitors;
+        const containers = retained(table, analysis, dirty);
+        analysis = analyzeTable({ table, containers, boxFirstPid: config.boxFirstPid });
+        return { containers, analysis };
     }
 
     // A promise that is waited for at most `ms`: after that the answer is `undefined` and the late result is left alone.
@@ -623,6 +700,8 @@ export function createSampler(deps) {
         }
         if (!running) return false;
         const t = now();
+        fastClock = { until: t + config.discoveryFastMs };
+        fastClock.promise = new Promise((resolve) => { fastClock.handle = scheduler.setTimeout(resolve, config.discoveryFastMs); fastClock.handle?.unref?.(); });
         // The command lines of this poll's new and replaced programs are waited for until a deadline that starts when the reads are
         // issued. A read that misses it leaves its program published with an unreadable command line and a degraded gap for its
         // owner; the late answer is applied when it arrives (`applyLate`).
@@ -663,9 +742,24 @@ export function createSampler(deps) {
             analysisBudgets.clear();
             const { containers, analysis } = await containersFor(table, policy, t);
             if (!running) return false;
+            const currentByName = new Map(containers.map((container) => [container.name, container]));
+            const cleanContainers = new Set(keptContainers);
+            const previousOwners = new Map();
+            for (const [key, owner] of lastOwners) {
+                if (owner.kind !== 'agent') { previousOwners.set(key, owner); continue; }
+                const current = currentByName.get(owner.container.name);
+                const before = containerIdentities.get(owner.container);
+                const after = current && containerIdentities.get(current);
+                if (current && cleanContainers.has(current) && before && after
+                    && before.first === after.first && before.monitor === after.monitor
+                    && current.firstPid === owner.container.firstPid && current.agent === owner.container.agent
+                    && current.instance === owner.container.instance && current.enableGeneration === owner.container.enableGeneration) {
+                    previousOwners.set(key, { ...owner, container: current });
+                }
+            }
             const owners = resolveOwners({
                 table, containers, conmonNames: tables.conmonNameMap(), pendingSince, now: t, boxFirstPid: config.boxFirstPid,
-                previousOwners: lastOwners, analysis,
+                previousOwners, analysis, allowNameFallback: false,
             });
             const foundOwners = spareOwners;
             foundOwners.clear();
@@ -825,6 +919,7 @@ export function createSampler(deps) {
             return true;
         } finally {
             scheduler.clearTimeout(deadlineTimer);
+            scheduler.clearTimeout(fastClock?.handle);
             scheduler.clearTimeout(reinstallClock?.handle);
             lastPollEnded = now();
         }
@@ -890,9 +985,11 @@ export function createSampler(deps) {
             snapshotDue.agents.clear();
             keptContainers = [];
             keptSignature = null;
+            keptIdentities.clear();
+            collection = null;
             transientRetryAt = null;
             coverageBlockers.reset();
-            policyCache = { source: null, state: { known: false, off: new Set() } };
+            policyCache = { source: null, state: { known: false, off: new Set(), serial: ++policySerial } };
             Object.assign(deps.commandLineHooks, { ownerOf: () => null, stalled: () => {}, blocked: () => {}, unavailable: () => {} });
             tables.close();
             rawProcfs.clearCache?.();

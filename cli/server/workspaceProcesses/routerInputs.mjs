@@ -1,9 +1,11 @@
 import nodeFs from 'node:fs';
 import { createHash } from 'node:crypto';
+import path from 'node:path';
 
 import { AGENTLIB_STABLE_MOUNT_PATH } from '../../../agentlib/contract.mjs';
 import { isInsideBox } from '../../../ploinky-box/lib/boxMarker.mjs';
 import { isCanaryRecord } from '../../sandbox/canaryRecord.mjs';
+import { MONITOR_LAUNCH_ROOT, readWorkspaceProcessLaunchAttestation } from '../../sandbox/workspaceProcessLaunchAttestation.mjs';
 import { collectLiveAgentContainersStrictAsync, getAgentsRegistry } from '../../sandbox/docker/containerRegistry.js';
 import { EDGE_TOPOLOGY_CONTAINER_DIR, workspaceProcessConsumersOf } from '../../sandbox/edgeGeneration.js';
 import { AGENTS_FILE, PLOINKY_WORKSPACE_ROOT } from '../../utils/config.js';
@@ -12,7 +14,7 @@ import { GENERATED_ROUTER_DESCRIPTOR_CONTAINER_FILE } from '../../utils/security
 import { MARKETPLACE_LIFECYCLE_RECORDS_FILE, sanitizeLifecycleRecord } from '../authHandlers/marketplaceLifecycleRecords.mjs';
 import { createProcessInventory } from './inventory.mjs';
 import { createReader } from './readerClient.mjs';
-import { legacyBlockReason, privateRootFor, proveMountOrigins, proveProtectedOrigins } from './mountOrigins.mjs';
+import { legacyBlockReason, managedAgent, privateRootFor, proveMountOrigins, proveProtectedOrigins } from './mountOrigins.mjs';
 import { normalizeBlockers } from './coverageBlockers.mjs';
 import { LOCATION_RULES, prepareProtectedOrigins } from './locations.mjs';
 import { workspaceNetworkIdentity } from '../../sandbox/networkIdentity.js';
@@ -133,18 +135,49 @@ export function mergeMountCatalog(containers, catalogs, { roots = [], stamp = nu
     return containers;
 }
 
+// Inspect the whole fleet, including agents with monitoring turned off. A mount of the store, a parent, or even
+// one of its files disqualifies all provisional evidence. Engine paths are never followed by the Router.
+function launchStoreIsPrivate(live) {
+    return live.every(entry => entry.mountsProven === true && entry.mounts?.length && entry.mounts.every(({ source }) => {
+        if (typeof source !== 'string' || !path.posix.isAbsolute(source) || path.posix.resolve(source) !== source) return false;
+        return source !== '/' && source !== MONITOR_LAUNCH_ROOT
+            && !source.startsWith(`${MONITOR_LAUNCH_ROOT}/`) && !MONITOR_LAUNCH_ROOT.startsWith(`${source}/`);
+    }));
+}
+
+// A prepared no-wait identity exists before its container ID can be published. Only the monitor's mount checks
+// may use this launch's evidence in the meantime. No route, registry entry or ownership decision is changed.
+function recordForProof(entry, record, workspaceHash, readLaunch) {
+    if (!workspaceHash || record?.type !== 'agent' || record.containerId != null || record.launchId != null
+        || (record.runtime != null && record.runtime !== 'podman') || entry.runtime !== 'podman'
+        || !record.config || !Array.isArray(record.config.binds)
+        || Object.hasOwn(record.config, 'workspaceProcessOrigins') || Object.hasOwn(record.config, 'workspaceProcessCredentialMount')) return record;
+    const { repoName, agentName, instanceId, enableGeneration } = record;
+    const expected = { containerName: entry.containerName, containerId: entry.containerId, workspaceHash,
+        runtime: entry.runtime, repoName, agentName, alias: record.alias || null, instanceId, enableGeneration };
+    try {
+        const proof = readLaunch(expected);
+        if (proof?.repoName === repoName && proof.agentName === agentName && (proof.alias || null) === expected.alias
+            && proof.instanceId === instanceId && proof.enableGeneration === enableGeneration
+            && proof.config?.workspaceProcessOrigins?.version === 1 && Object.hasOwn(proof.config, 'workspaceProcessCredentialMount')
+            && managedAgent(entry, proof, { workspaceHash, boxVerified: true })) return proof;
+    } catch { /* Missing or changing launch data cannot authorize a file. */ }
+    return record;
+}
+
 // The container list for the sampler. Every call reads the engine and the registry for that call; callers that arrive
 // while a read is running share that read, never an earlier result. A failed read rejects.
 export function createContainerLister({
     collect = () => collectLiveAgentContainersStrictAsync({ omitMountLookup: true }),
     readRegistry = getAgentsRegistry,
+    readLaunch = readWorkspaceProcessLaunchAttestation,
     reader = null,
     readStart,
     boxVerified = () => isInsideBox(),
     workspaceIdentity = () => workspaceNetworkIdentity(PLOINKY_WORKSPACE_ROOT),
 } = {}) {
     let inFlight = null;
-    return function listContainers({ isMonitored = () => true } = {}) {
+    return function listContainers({ isMonitored = () => true, refreshKey } = {}) {
         inFlight ||= (async () => {
             try {
                 const live = await collect();
@@ -158,9 +191,12 @@ export function createContainerLister({
                 let transient = false;
                 let identity = null, insideBox = false;
                 try { identity = workspaceIdentity(); insideBox = boxVerified() === true; } catch (_) { /* no fallback */ }
+                const launchHash = insideBox && identity?.hash && launchStoreIsPrivate(live) ? identity.hash : null;
                 for (const container of containers) {
                     const entry = live.find((item) => item.containerName === container.name);
-                    const record = registry[container.name];
+                    const published = Object.hasOwn(registry, container.name) ? registry[container.name] : null;
+                    if (!published?.containerId || published.containerId !== entry.containerId) transient = true;
+                    const record = recordForProof(entry, published, launchHash, readLaunch);
                     const config = record?.config;
                     const legacy = config && typeof config === 'object' && !Array.isArray(config)
                         && !Object.hasOwn(config, 'workspaceProcessOrigins') && !Object.hasOwn(config, 'workspaceProcessCredentialMount');
@@ -185,7 +221,7 @@ export function createContainerLister({
                         if (cause === 'workspace' || (legacy && cause === 'unverified-container' && (!insideBox || !identity))) blockers.push({ scope: 'all', cause: 'workspace' });
                         else if (cause) blockers.push({ scope: container.agent, cause });
                     }
-                    if (isMonitored(container.agent)) await proveMountOrigins(container, entry, registry[container.name], reader,
+                    if (isMonitored(container.agent)) await proveMountOrigins(container, entry, record, reader,
                         readStart, () => isMonitored(container.agent));
                     else container.mountProof = { generation: null, ownTableHash: null, complete: false, root: null, protectedOrigins: [] };
                 }
@@ -212,6 +248,7 @@ export function createContainerLister({
                     }
                 }
                 const merged = mergeMountCatalog(containers, catalogs, { roots, stamp, isMonitored });
+                Object.defineProperty(merged, 'refreshKey', { value: refreshKey, enumerable: false });
                 Object.defineProperty(merged, 'fileCoverageBlockers', { value: normalizeBlockers(blockers), enumerable: false });
                 Object.defineProperty(merged, 'fileCoverageTransient', { value: transient, enumerable: false });
                 return merged;

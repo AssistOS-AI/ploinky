@@ -112,6 +112,7 @@ export function createTableReader({ procfs, lastReinstall }) {
         // process, not a name: a container replaced under the same name has a new monitor. Nothing else of any process is read.
         async readMonitorNames(table, analysis) {
             const names = new Set();
+            const found = new Map();
             for (const entry of table.values()) {
                 if (closed) break;
                 if (entry.comm !== 'conmon' || !analysis.info.get(entry.pid)?.trusted) continue;
@@ -126,11 +127,14 @@ export function createTableReader({ procfs, lastReinstall }) {
                     if (closed) break;
                     if (!name) continue;
                     cached = { start: entry.start, name, identity: `${name}@${entry.key}` };
-                    conmonNames.set(entry.pid, cached);
                 }
+                found.set(entry.pid, cached);
                 names.add(cached.identity);
             }
-            return [...names].sort();
+            return { names: [...names].sort(), found };
+        },
+        adoptMonitorNames(found) {
+            for (const [pid, cached] of found) conmonNames.set(pid, cached);
         },
         // The name a monitor carries, when it has been read.
         nameOf(entry) {

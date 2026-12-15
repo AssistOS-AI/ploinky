@@ -859,8 +859,10 @@ resolved = m.resolve_mount_sources([b'/workspace/dir', b'/private/a'], raw)
 stacked = raw + b'4 1 0:10 /hidden /workspace rw - ext4 x rw\n'
 ambiguous = m.resolve_mount_sources([b'/workspace/dir'], stacked)
 entry = m.select_mount(table, b'/private', exact=True)[1]
-real_open = m.openat2; real_id = m.mount_id_of
-m.openat2 = lambda path, flags: os.open('/dev/null', os.O_RDONLY)
+# A directory bind on the test filesystem. macOS can return a negative device ID for /dev/null.
+directory = os.path.dirname(sys.argv[1])
+expected = os.stat(directory)
+m.openat2 = lambda path, flags: os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
 m.mount_id_of = lambda fdinfo, fd: 3
 found = m.mount_bind_identity(3, table, 0)
 m.mount_id_of = lambda fdinfo, fd: 4
@@ -870,6 +872,7 @@ try: m.mount_bind_identity(3, table, 0, required=True); temporary = 'allowed'
 except m.Refusal as error: temporary = error.code
 optional = m.mount_bind_identity(3, table, 0)
 print(json.dumps({'resolved': resolved, 'ambiguous': ambiguous, 'entry': entry,
+                  'device': str(expected.st_dev), 'inode': str(expected.st_ino),
                   'found': found, 'missing': missing, 'temporary': temporary, 'optional': optional}))
 `;
     const output = await new Promise((resolve, reject) => {
@@ -886,6 +889,8 @@ print(json.dumps({'resolved': resolved, 'ambiguous': ambiguous, 'entry': entry,
     assert.deepEqual(output.ambiguous, [null]);
     assert.equal(decode(output.entry.pointB64), '/private');
     assert.equal(output.found.mountId, 3);
+    assert.equal(output.found.dev, output.device);
+    assert.equal(output.found.ino, output.inode);
     assert.match(output.found.dev, /^\d+$/);
     assert.match(output.found.ino, /^\d+$/);
     assert.equal(output.missing, null);

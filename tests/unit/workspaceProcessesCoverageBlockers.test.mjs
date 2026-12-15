@@ -68,6 +68,94 @@ function listerFor(items, { live = items.map((item) => item.entry), reader, boxV
 
 const blockersOf = async (lister) => (await lister({ isMonitored: () => false })).fileCoverageBlockers;
 
+function stagedLaunch() {
+    const { entry, name, record: launched } = peer('alpha', 'a', { attested: true });
+    const staged = { ...launched };
+    delete staged.runtime;
+    delete staged.containerId;
+    staged.config = { binds: [] };
+    const [code] = entry.mounts;
+    launched.config.workspaceProcessOrigins.binds = [{
+        ...code, physicalSource: code.source, bindIdentity: { dev: '1', ino: '2' }, origin: tuple,
+    }];
+    const calls = [];
+    const options = {
+        collect: async () => [entry],
+        readRegistry: () => ({ [name]: staged }),
+        boxVerified: () => true,
+        workspaceIdentity: () => ({ hash: 'hash', canonical: '/ws' }),
+        readLaunch: (key) => { calls.push(key); return launched; },
+        readStart: async () => '55',
+        reader: {
+            resolveMountSources: async paths => ({ generation: 1, ownTableHash: 'hash', entries: paths.map(() => tuple) }),
+            describeProcessMounts: async ({ pid, start, targets }) => ({
+                generation: 1, ownTableHash: 'hash', identity: { pid, start }, root: tuple, entries: targets.map(() => tuple),
+            }),
+        },
+    };
+    return { entry, name, launched, staged, options, calls };
+}
+
+test('a staged launch uses matching private evidence for file verification until the registry catches up', async () => {
+    const { name, entry, staged, launched, options, calls } = stagedLaunch();
+    const expected = structuredClone(staged);
+    const list = inputs.createContainerLister(options);
+    const result = await list();
+    assert.deepEqual(result.fileCoverageBlockers, []);
+    assert.equal(result[0].mountProof.complete, true);
+    assert.equal(result[0].mountProof.root, null, 'the root needs a separate live witness');
+    assert.equal(result.fileCoverageTransient, true);
+    assert.deepEqual(calls, [{ containerName: name, containerId: entry.containerId, workspaceHash: 'hash',
+        runtime: 'podman', repoName: 'gx', agentName: 'alpha', alias: null, instanceId: staged.instanceId, enableGeneration: staged.enableGeneration }]);
+    assert.deepEqual(staged, expected, 'no registration or routing changes');
+    Object.assign(staged, launched);
+    const active = await list();
+    assert.equal(active.fileCoverageTransient, false);
+    assert.equal(active[0].mountProof.complete, true);
+    assert.equal(calls.length, 1, 'published records never use temporary evidence');
+});
+
+test('a stranger, a conflicting record or an exposed launch directory cannot supply staged proof', async () => {
+    for (const change of [
+        ({ options }) => { options.readLaunch = () => null; },
+        ({ options }) => { options.readLaunch = () => { throw new Error('unreadable'); }; },
+        ({ options }) => { options.readRegistry = () => ({}); },
+        ({ options }) => { options.boxVerified = () => false; },
+        ({ entry }) => { entry.ownership.labels[NETWORK_LABELS.workspace] = 'other'; },
+        ({ entry }) => { entry.config.env.push({ name: 'PLOINKY_AGENT_INSTANCE_ID', value: 'extra' }); },
+        ({ staged }) => { staged.instanceId = 'different'; },
+        ({ staged }) => { staged.containerId = 'd'.repeat(64); },
+        ({ staged }) => { staged.config.workspaceProcessOrigins = null; },
+        ({ staged }) => { staged.runtime = 'docker'; },
+        ({ launched }) => { launched.enableGeneration = 'another'; },
+        ({ launched }) => { launched.alias = 'another'; },
+        ({ launched }) => { launched.containerId = 'b'.repeat(64); },
+        ({ launched }) => { launched.config.workspaceProcessOrigins.protectedOrigin = { ...tuple, deviceId: '5:1' }; },
+        ({ entry }) => { entry.mountsProven = false; },
+        ({ entry }) => { entry.mounts.push({ source: '/tmp', target: '/shared', readOnly: false }); },
+        ({ entry }) => { entry.mounts.push({ source: '/tmp/ploinky-monitor-launches/private', target: '/file', readOnly: true }); },
+        ({ entry, options }) => { options.collect = async () => [entry, liveEntry('other', { mountsProven: true, mounts: [{ source: '/', target: '/box' }] })]; },
+    ]) {
+        const fixture = stagedLaunch();
+        change(fixture);
+        const result = await inputs.createContainerLister(fixture.options)();
+        assert.equal(result[0].mountProof.complete, false, String(change));
+        assert.ok(result.fileCoverageBlockers.length, String(change));
+    }
+});
+
+test('the original discovery key follows an in-flight collection across sampler lifetimes', async () => {
+    const { options } = stagedLaunch();
+    const list = inputs.createContainerLister(options);
+    const first = {}, next = {};
+    const pending = list({ refreshKey: first });
+    const shared = list({ refreshKey: next });
+    assert.equal((await pending).refreshKey, first);
+    assert.equal((await shared).refreshKey, first);
+    assert.equal((await list({ refreshKey: next })).refreshKey, next);
+    assert.equal(Object.keys(await shared).includes('refreshKey'), false);
+});
+
 test('a fleet of bounded legacy peers and a fleet of attested peers name no blocker', async () => {
     const alpha = peer('alpha', 'a');
     const beta = peer('beta', 'b');
@@ -315,7 +403,8 @@ test('a list that could not be read keeps the state: the failure is not coverage
     state.fail = true;
     rig.stamp = 'registry-2';
     await rig.tick(1000);
-    assert.equal(rig.of('gap').some((gap) => gap.reason === 'degraded' && gap.scope === 'all' && !gap.detail), true, 'the failed read is reported as before');
+    assert.equal(rig.of('gap').some((gap) => gap.reason === 'degraded' && gap.scope === 'all' && gap.detail === 'container list failed'),
+        true, 'the failed read identifies the failing operation');
     state.fail = false;
     rig.stamp = 'registry-3';
     await rig.run(15_000);

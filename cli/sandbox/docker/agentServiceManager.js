@@ -1,3 +1,5 @@
+import { publishWorkspaceProcessLaunchAttestation, retireWorkspaceProcessLaunchAttestation } from '../workspaceProcessLaunchAttestation.mjs';
+import { workspaceNetworkIdentity } from '../networkIdentity.js';
 import { ensureRepositoryLink } from '../../utils/repositoryInstall.mjs';
 import { isCanaryRecord } from '../canaryRecord.mjs';
 import { prepareLinkedRepositories } from '../../utils/linkInstall.mjs';
@@ -2824,6 +2826,11 @@ function startAgentContainer(agentName, manifest, agentPath, options = {}) {
                 }] : [],
             },
         };
+        if (options.monitorNoWaitLaunch === true && preservePreparedRegistryRecord && !adoptManagedRuntimeOnly) {
+            try { publishWorkspaceProcessLaunchAttestation({ containerId, containerName, workspaceHash: workspaceNetworkIdentity().hash,
+                repoName, agentName, alias: options.alias || null, instanceId: runtimeIdentity.instanceId,
+                enableGeneration: runtimeIdentity.enableGeneration, runtime }, createdRegistryRecord); } catch (_) { /* Optional monitor evidence cannot affect launch. */ }
+        }
         // Persist before start/install can fail. Prepared launches retain their
         // signed registry source and use this separate immutable recovery record.
         durableCandidate = {
@@ -2973,6 +2980,11 @@ function startAgentContainer(agentName, manifest, agentPath, options = {}) {
                 });
                 exactCleanupPerformed = cleanup.removed === true || cleanup.state === 'absent';
             } catch (cleanupError) { appendExactCleanupFailure(error, cleanupError.message); }
+        }
+        if (exactCleanupPerformed && launchedContainerId && options.monitorNoWaitLaunch === true) {
+            retireWorkspaceProcessLaunchAttestation({ containerId: launchedContainerId, containerName,
+                workspaceHash: workspaceNetworkIdentity().hash, repoName, agentName, alias: options.alias || null,
+                instanceId: runtimeIdentity.instanceId, enableGeneration: runtimeIdentity.enableGeneration, runtime });
         }
         if (exactCleanupPerformed && durableCandidate) {
             try { retireRuntimeCandidate(durableCandidate); } catch (cleanupError) {
@@ -5013,6 +5025,7 @@ function ensureAgentService(agentName, manifest, agentPath, options = {}) {
             enableGeneration: runtimeIdentity.enableGeneration,
             preparedHostModeCapability,
             preserveRegistryRecord: preserveRuntimeRegistryRecord,
+            monitorNoWaitLaunch: options.monitorNoWaitLaunch === true,
             reuseStagedMounts: existingRuntimeAtEntry && !recreateReason,
             networkLifecycleCapability: options.networkLifecycleCapability,
             runtimeAdmission: options.runtimeAdmission || serviceAdmission,

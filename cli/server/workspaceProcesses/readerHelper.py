@@ -1199,10 +1199,23 @@ def disk_work(proc_fd, spec):
     results, remaining = [], 2048
     deadline = time.monotonic() + 2.0
     own, fdinfo = None, None
+    special_ids, special_handles = set(), []
     if spec['openFiles']:
         try:
             own = devices_of(read_small(proc_fd, 'self/mountinfo', MAX_PROC_FILE))
             fdinfo = os.open('self/fdinfo', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=proc_fd)
+            # Pin kernel pseudo-filesystem mounts for the duration of the scan. These
+            # mounts need not appear in the target's mountinfo.
+            for make in (os.pipe, socket.socketpair, select.epoll):
+                try:
+                    handles = make()
+                    if not isinstance(handles, tuple):
+                        handles = (handles,)
+                    special_handles.extend(handles)
+                    fd = handles[0] if isinstance(handles[0], int) else handles[0].fileno()
+                    special_ids.add(mount_id_of(fdinfo, fd))
+                except (OSError, Refusal, ValueError):
+                    pass
         except (OSError, Refusal, ValueError):
             pass
     try:
@@ -1241,6 +1254,8 @@ def disk_work(proc_fd, spec):
                                     try:
                                         pinned = os.open(entry.name, O_PATH | os.O_CLOEXEC, dir_fd=directory)
                                         mid = mount_id_of(fdinfo, pinned)
+                                        if mid in special_ids:
+                                            continue
                                         mount = table.get(mid)
                                         if mount is None:
                                             partial = True
@@ -1273,6 +1288,11 @@ def disk_work(proc_fd, spec):
                 close_quietly(pid_fd)
             results.append(result)
     finally:
+        for handle in special_handles:
+            if isinstance(handle, int):
+                close_quietly(handle)
+            else:
+                handle.close()
         close_quietly(fdinfo)
     return {'ok': True, 'results': results}
 

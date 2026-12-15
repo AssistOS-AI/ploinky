@@ -301,7 +301,7 @@ test('cost 1: the table is read in chunks with a turn of the event loop between 
 test('cost 4: unchanged programs use one table read plus bounded identity checks for due work, and one command-line batch', async () => {
     const rig = createRig({ batch: true });
     rig.inventory.setPolicy({ revision: 1, off: [] }, { setBy: 'admin' });
-    const alpha = rig.addAgent('repo/alpha', { firstPid: 100 });
+    const alpha = rig.addAgent('repo/alpha', { firstPid: 100, conmonPid: 9000 });
     for (let index = 0; index < 100; index += 1) alpha.spawn(1100 + index, { comm: 'steady', exe: '/usr/bin/steady', args: ['steady', String(index)] });
     await rig.open();
     await rig.run(7000);

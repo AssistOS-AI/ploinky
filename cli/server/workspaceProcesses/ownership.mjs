@@ -98,12 +98,12 @@ export function pendingCandidates(table, containers, boxFirstPid = 1) {
 // found by the last poll: it answers for a process whose ancestry cannot be followed to a root this time.
 export function resolveOwners({
     table, containers, conmonNames = new Map(), pendingSince, now, pendingMs = PENDING_MS, boxFirstPid = 1,
-    previousOwners = new Map(), analysis = null,
+    previousOwners = new Map(), analysis = null, allowNameFallback = true,
 }) {
     const { byNamespace, byName, info, candidates } = analysis || analyzeTable({ table, containers, boxFirstPid });
     const namespaceOwner = new Map();
     for (const [ns, { first, conmon }] of candidates) {
-        const named = byName.get(conmonNames.get(conmon.pid) || '');
+        const named = allowNameFallback ? byName.get(conmonNames.get(conmon.pid) || '') : null;
         if (named) {
             namespaceOwner.set(ns, { kind: 'agent', container: named });
             pendingSince.delete(ns);
