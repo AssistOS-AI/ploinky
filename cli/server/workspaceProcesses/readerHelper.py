@@ -158,6 +158,7 @@ REQUEST_KEYS = {
     'releaseMany': {'id', 'op', 'handles'},
     'retireOwner': {'id', 'op', 'owner'},
     'stats': {'id', 'op'},
+    'sampleDisk': {'id', 'op', 'owner', 'processes', 'io', 'openFiles'},
 }
 
 
@@ -1184,12 +1185,96 @@ def worker_main(sock, root_fd, uid, gid, groups, parent_pid):
 
 
 def child_work(pid_fd, root_fd, spec):
+    if spec['action'] == 'disk':
+        return disk_work(pid_fd, spec), None
     roots = trusted_box_roots() if spec.get('trustedBoxScript') else None
     try:
         return child_work_with_roots(pid_fd, root_fd, spec, roots)
     finally:
         for _, fd in roots or ():
             close_quietly(fd)
+
+
+def disk_work(proc_fd, spec):
+    results, remaining = [], 2048
+    deadline = time.monotonic() + 2.0
+    own, fdinfo = None, None
+    if spec['openFiles']:
+        try:
+            own = devices_of(read_small(proc_fd, 'self/mountinfo', MAX_PROC_FILE))
+            fdinfo = os.open('self/fdinfo', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=proc_fd)
+        except (OSError, Refusal, ValueError):
+            pass
+    try:
+        for process in spec['processes']:
+            result = {}
+            if spec['io']:
+                result['io'] = {'status': 'unavailable'}
+            if spec['openFiles']:
+                result['openFiles'] = {'status': 'unavailable'}
+            pid_fd = None
+            try:
+                pid_fd = os.open(str(process['pid']), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=proc_fd)
+                require_identity(pid_fd, process['start'], process['mark'])
+                if spec['io']:
+                    try:
+                        fields = dict(line.split(b':', 1) for line in read_small(pid_fd, 'io').splitlines())
+                        values = [fields[key].strip() for key in (b'read_bytes', b'write_bytes')]
+                        if all(value.isdigit() for value in values):
+                            result['io'] = {'status': 'ok', 'readBytes': values[0].decode(), 'writeBytes': values[1].decode()}
+                    except (OSError, ValueError, KeyError, Refusal):
+                        pass
+                if spec['openFiles'] and fdinfo is not None:
+                    try:
+                        table = parse_mountinfo(read_small(pid_fd, 'mountinfo', MAX_PROC_FILE))
+                        directory = os.open('fd', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=pid_fd)
+                        seen, total, examined, partial = set(), 0, 0, False
+                        try:
+                            with os.scandir(directory) as entries:
+                                for entry in entries:
+                                    if examined >= 256 or remaining <= 0 or time.monotonic() >= deadline:
+                                        partial = True
+                                        break
+                                    examined += 1
+                                    remaining -= 1
+                                    pinned = None
+                                    try:
+                                        pinned = os.open(entry.name, O_PATH | os.O_CLOEXEC, dir_fd=directory)
+                                        mid = mount_id_of(fdinfo, pinned)
+                                        mount = table.get(mid)
+                                        if mount is None:
+                                            partial = True
+                                            continue
+                                        if mount[3][0] in MEMORY_FS or mount[3][0] in PSEUDO_FS:
+                                            continue
+                                        classify(mid, table, own)
+                                        info = os.fstat(pinned)
+                                        if stat.S_ISREG(info.st_mode) and (info.st_dev, info.st_ino) not in seen:
+                                            seen.add((info.st_dev, info.st_ino))
+                                            total += info.st_blocks * 512
+                                    except (OSError, Refusal):
+                                        partial = True
+                                    finally:
+                                        close_quietly(pinned)
+                        finally:
+                            close_quietly(directory)
+                        if examined or not partial:
+                            result['openFiles'] = {'status': 'partial' if partial else 'ok', 'allocatedBytes': str(total),
+                                                   'examinedFds': examined, 'uniqueFiles': len(seen)}
+                    except (OSError, Refusal, ValueError, IndexError):
+                        pass
+                require_identity(pid_fd, process['start'], process['mark'])
+            except (OSError, Refusal, ValueError, IndexError):
+                if spec['io']:
+                    result['io'] = {'status': 'unavailable'}
+                if spec['openFiles']:
+                    result['openFiles'] = {'status': 'unavailable'}
+            finally:
+                close_quietly(pid_fd)
+            results.append(result)
+    finally:
+        close_quietly(fdinfo)
+    return {'ok': True, 'results': results}
 
 
 def child_work_with_roots(pid_fd, root_fd, spec, roots):
@@ -1722,6 +1807,13 @@ class ChildJob:
         self.pid_fd = self.root_fd = None
 
 
+class DiskJob(ChildJob):
+    action = 'disk'
+
+    def complete(self, result, fd):
+        answer(self.rid, results=result['results'])
+
+
 def attach_private_root(mount, result, request):
     proof, bind = result.get('privateRootProof'), mount.get('bindIdentity')
     if not request or not isinstance(proof, dict) or not isinstance(bind, dict):
@@ -2104,6 +2196,27 @@ def dispatch(request, rid):
         return answer(rid, retired=retire_owner(need_owner(request)))
     if op == 'stats':
         return answer(rid, **WORKER_STATS, pooledWorkers=len(POOLED_WORKERS), runningJobs=len(RUNNING), unreapedChildren=len(CHILDREN))
+    if op == 'sampleDisk':
+        if len(PENDING) >= MAX_PENDING:
+            raise Refusal('reader-unavailable', 'busy')
+        owner = need_owner(request)
+        processes = request.get('processes')
+        if not isinstance(processes, list) or not 1 <= len(processes) <= 16 \
+                or type(request.get('io')) is not bool or type(request.get('openFiles')) is not bool \
+                or not (request['io'] or request['openFiles']):
+            raise Refusal('invalid-request', 'disk-shape')
+        checked = []
+        for item in processes:
+            if not isinstance(item, dict) or set(item) != {'pid', 'start', 'mark'}:
+                raise Refusal('invalid-request', 'disk-identity')
+            checked.append({'pid': need_int(item, 'pid', 1, MAX_PID),
+                            'start': need_digits(item, 'start'), 'mark': need_digits(item, 'mark')})
+        require_platform()
+        require_not_stalled(owner)
+        proc_fd = os.dup(State.proc_fd)
+        job = DiskJob(rid, proc_fd, None, (0, '0', '0', owner), None,
+                      {'processes': checked, 'io': request['io'], 'openFiles': request['openFiles']})
+        return enqueue(job)
     if len(PENDING) >= MAX_PENDING:
         raise Refusal('reader-unavailable', 'busy')
     if op == 'echo':

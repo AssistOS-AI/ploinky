@@ -8,6 +8,7 @@ import { analyzeTable, PENDING_MS, resolveOwners } from './ownership.mjs';
 import {
     newProgram, nameOf, programId, programKey, publicProgram, readDirectDetails, readerLabel, sameProcess, scriptShape, setExeMemory, setExePath,
 } from './programState.mjs';
+import { createResourceSampler } from './resourceSampler.mjs';
 import { createReaderGate } from './readerGate.mjs';
 import { createRecordLog, createTimeIndex } from './records.mjs';
 import { createTableReader } from './tableReader.mjs';
@@ -552,7 +553,17 @@ export function createSampler(deps) {
         if (ownerMonitored(prog.ownerKey)) emit('exited', prog.announced ? { id: programId(prog) } : { id: programId(prog), partial: true }, prog.ownerKey);
     }
 
+    const resources = createResourceSampler({
+        reader, procfs, getPolicy: deps.getPolicy,
+        isCurrent: (prog) => running && programs.get(prog.key) === prog && ownerMonitored(prog.ownerKey)
+            && sameProcess(procfs, { pid: prog.pid, start: prog.start, startStack: prog.startStack }),
+    });
+
     function emitUsage(t) {
+        const policy = deps.getPolicy();
+        if (!policy) return;
+        const boot = procfs.readBootInfo?.();
+        if (boot) resources.schedule(programs.values(), boot.sampledBootMs);
         const groups = new Map();
         for (const prog of programs.values()) {
             if (!prog.ready || !ownerMonitored(prog.ownerKey)) continue;
@@ -561,6 +572,10 @@ export function createSampler(deps) {
                 prog.pid, prog.start, prog.gen,
                 Math.round((prog.cpuTicks / config.clockTicksPerSecond) * 1000) / 1000,
                 prog.rssPages * config.pageSize,
+                ...(boot ? [{ v: 1, bootId: boot.bootId, ageSeconds: Math.max(0, boot.sampledBootMs / 1000 - prog.start / config.clockTicksPerSecond),
+                    sampledBootMs: boot.sampledBootMs,
+                    ...Object.fromEntries((policy?.diskMetrics || []).map((metric) => [metric, resources.result(prog, metric, policy, boot.sampledBootMs)])),
+                }] : []),
             ]);
         }
         for (const [ownerKey, samples] of groups) emit('usage', { samples, sampledAt: t }, ownerKey);
@@ -860,6 +875,7 @@ export function createSampler(deps) {
         },
         stop() {
             running = false;
+            resources.close();
             readerStart = null;
             for (const prog of programs.values()) prog.dropped = true;
             programs.clear();

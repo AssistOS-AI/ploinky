@@ -22,6 +22,7 @@ export function createReaderGate({
 } = {}) {
     let active = 0;
     let activeScripts = 0;
+    let activeDisk = 0;
     let peak = 0;
     let turn = 0;
     const queues = new Map();
@@ -31,7 +32,9 @@ export function createReaderGate({
 
     const scripts = (owner) => { let count = 0; for (const item of running.get(owner) || []) if (item.script) count += 1; return count; };
     // The first request of the owner that may be dispatched now: a script waits while the owner has its script open out.
-    const eligible = (owner, queue) => queue.findIndex((item) => !item.script || (scripts(owner) < scriptPerOwner && activeScripts < scriptLimit));
+    const eligible = (owner, queue) => queue.findIndex((item) =>
+        (!item.script || (scripts(owner) < scriptPerOwner && activeScripts < scriptLimit))
+        && (!item.disk || (activeDisk < 2 && ![...(running.get(owner) || [])].some((entry) => entry.disk))));
 
     function saturated(owner) {
         const set = running.get(owner);
@@ -70,9 +73,11 @@ export function createReaderGate({
             if (!running.has(owner)) running.set(owner, new Set());
             running.get(owner).add(item);
             if (item.script) activeScripts += 1;
+            if (item.disk) activeDisk += 1;
             const finish = () => {
                 active -= 1;
                 if (item.script) activeScripts -= 1;
+                if (item.disk) activeDisk -= 1;
                 const set = running.get(owner);
                 set.delete(item);
                 if (!set.size) running.delete(owner);
@@ -89,7 +94,7 @@ export function createReaderGate({
         }
     }
 
-    function run(owner, action, { guard = null, priority = false, script = false, onDispatch = null } = {}) {
+    function run(owner, action, { guard = null, priority = false, script = false, disk = false, onDispatch = null } = {}) {
         return new Promise((resolve, reject) => {
             if (!queues.has(owner)) queues.set(owner, []);
             const queue = queues.get(owner);
@@ -97,7 +102,7 @@ export function createReaderGate({
                 reject(Object.assign(new Error('too many script opens wait for this owner'), { code: 'slot-full' }));
                 return;
             }
-            const item = { action, guard, resolve, reject, startedAt: 0, script, onDispatch };
+            const item = { action, guard, resolve, reject, startedAt: 0, script, disk, onDispatch };
             if (priority) queue.unshift(item); else queue.push(item);
             pump();
             if (queues.has(owner)) saturated(owner);
@@ -110,6 +115,8 @@ export function createReaderGate({
         getProofStamp: reader.getProofStamp?.bind(reader),
         start: () => reader.start?.(),
         stop: () => reader.stop?.(),
+        sampleDisk: (request, guard, { onDispatch = null } = {}) =>
+            run(request.owner || '', () => reader.sampleDisk(request), { guard, disk: true, onDispatch }),
         async openExecutable(request, guard, { priority = false } = {}) {
             const info = await run(request.owner || '', () => reader.openExecutable(request), { guard, priority });
             if (info?.handle && !info.reusedHandle) handleOwner.set(info.handle, request.owner || '');

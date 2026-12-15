@@ -568,6 +568,34 @@ export function createReader({
         if (closed) gone(record, 'stopped'); else abandon(record, 'stopped');
         await record.ending;
     }
+    async function sampleDisk({ owner, processes, io, openFiles } = {}) {
+        if (!Array.isArray(processes) || !processes.length || processes.length > 16
+            || typeof io !== 'boolean' || typeof openFiles !== 'boolean' || !(io || openFiles)) throw invalidArgument('invalid disk batch');
+        const checked = processes.map(({ pid, start, startStack }) => {
+            const identity = checkIdentity(pid, start, startStack, owner);
+            return { pid: identity.pid, start: identity.start, mark: identity.mark };
+        });
+        refuseStalled(owner);
+        return noteStalled(owner, submit({ op: 'sampleDisk', owner, processes: checked, io, openFiles }, { parse: (message) => {
+            if (!Array.isArray(message.results) || message.results.length !== checked.length) throw protocolError('invalid-disk-results');
+            return message.results.map((entry) => {
+                if (!isPlainObject(entry) || Object.keys(entry).length !== Number(io) + Number(openFiles)) throw protocolError('invalid-disk-result');
+                for (const [key, enabled] of [['io', io], ['openFiles', openFiles]]) {
+                    if (!enabled) continue;
+                    const value = entry[key];
+                    if (!isPlainObject(value) || !['ok', 'unavailable', ...(key === 'openFiles' ? ['partial'] : [])].includes(value.status)) throw protocolError('invalid-disk-status');
+                    if (value.status === 'unavailable') {
+                        if (Object.keys(value).length !== 1) throw protocolError('invalid-disk-value');
+                    } else if (key === 'io') {
+                        if (Object.keys(value).length !== 3 || ![value.readBytes, value.writeBytes].every((v) => typeof v === 'string' && DIGITS.test(v))) throw protocolError('invalid-disk-value');
+                    } else if (Object.keys(value).length !== 4 || typeof value.allocatedBytes !== 'string' || !DIGITS.test(value.allocatedBytes)
+                        || !Number.isSafeInteger(value.examinedFds) || value.examinedFds < 0 || value.examinedFds > 256
+                        || !Number.isSafeInteger(value.uniqueFiles) || value.uniqueFiles < 0 || value.uniqueFiles > value.examinedFds) throw protocolError('invalid-disk-value');
+                }
+                return entry;
+            });
+        } }).promise);
+    }
     async function openExecutable({ pid, start: startTime, mark, owner, privateRoot, reuseHeld = false } = {}) {
         const program = checkIdentity(pid, startTime, mark, owner);
         const requested = privateRootRequest(privateRoot);
@@ -806,7 +834,7 @@ export function createReader({
     }
 
     return Object.freeze({
-        start, stop, openExecutable, openScript, confirmDeleted, fingerprint, read, release, releaseMany, stalledOwners,
+        start, stop, sampleDisk, openExecutable, openScript, confirmDeleted, fingerprint, read, release, releaseMany, stalledOwners,
         resolveMountSources, describeProcessMounts, getProofStamp, retireOwner, stats,
     });
 }

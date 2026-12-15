@@ -421,6 +421,21 @@ test('a process whose identity does not match is never signalled', async (t) => 
     assert.ok(alive(pid), 'left for the test cleanup');
 });
 
+test('disk and script work share the owner stall limit across helper restarts', async (t) => {
+    const { reader, requests } = fakeReader(t, 'normal');
+    await reader.start();
+    const processes = [{ pid: identity.pid, start: identity.start, startStack: identity.mark }];
+    const sample = owner => reader.sampleDisk({ owner, processes, io: true, openFiles: false });
+    await assert.rejects(sample(STALLED_OWNER), { code: 'agent-stalled' });
+    assert.deepEqual(reader.stalledOwners(), [STALLED_OWNER]);
+    await reader.stop();
+    await reader.start();
+    await assert.rejects(sample(STALLED_OWNER), { code: 'agent-stalled' });
+    await assert.rejects(reader.openScript({ ...identity, owner: STALLED_OWNER, path: '/x.js' }), { code: 'agent-stalled' });
+    assert.deepEqual(await sample(FAKE_OWNER), [{ io: { status: 'ok', readBytes: '1', writeBytes: '2' } }]);
+    assert.equal(requests().filter(req => req.owner === STALLED_OWNER).length, 1);
+});
+
 test('an owner reported as agent-stalled is refused by the client for its whole lifetime', async (t) => {
     const { reader, requests, spawns } = fakeReader(t, 'die-on-fingerprint');
     await reader.start();

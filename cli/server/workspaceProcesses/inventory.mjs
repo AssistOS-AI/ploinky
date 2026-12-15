@@ -44,7 +44,7 @@ export const MAX_POLICY_ENTRIES = 512;
 const QUALIFIED_AGENT = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
 function publicPolicy(policy) {
-    return policy ? { revision: policy.revision, off: [...policy.off], scanPrivateHome: [...policy.scanPrivateHome], setBy: policy.setBy, at: policy.at } : null;
+    return policy ? { revision: policy.revision, off: [...policy.off], scanPrivateHome: [...policy.scanPrivateHome], ...(policy.diskMetrics.length ? { diskMetrics: [...policy.diskMetrics] } : {}), setBy: policy.setBy, at: policy.at } : null;
 }
 
 function validAgentList(list) {
@@ -59,7 +59,9 @@ export function validatePolicyRequest(request) {
     if (!validAgentList(request.off)) return null;
     const scan = request.scanPrivateHome === undefined ? [] : request.scanPrivateHome;
     if (!validAgentList(scan)) return null;
-    return { revision: request.revision, off: [...new Set(request.off)].sort(), scanPrivateHome: [...new Set(scan)].sort() };
+    const disk = request.diskMetrics === undefined ? [] : request.diskMetrics;
+    if (!Array.isArray(disk) || !disk.every((metric) => metric === 'io' || metric === 'openFiles')) return null;
+    return { revision: request.revision, off: [...new Set(request.off)].sort(), scanPrivateHome: [...new Set(scan)].sort(), ...(disk.length ? { diskMetrics: [...new Set(disk)].sort() } : {}) };
 }
 
 export function createProcessInventory(deps = {}) {
@@ -113,7 +115,7 @@ export function createProcessInventory(deps = {}) {
             supported,
             ...(supported ? {} : { reason: deps.unsupportedReason || 'unsupported deployment' }),
             holders: [...(deps.grantHolders?.() || [])],
-            policy: policy ? { revision: policy.revision, off: [...policy.off], scanPrivateHome: [...policy.scanPrivateHome] } : null,
+            policy: policy ? { revision: policy.revision, off: [...policy.off], scanPrivateHome: [...policy.scanPrivateHome], ...(policy.diskMetrics.length ? { diskMetrics: [...policy.diskMetrics] } : {}) } : null,
             intervalMs: deps.options?.intervalMs ?? 1000,
         };
     }
@@ -239,7 +241,7 @@ export function createProcessInventory(deps = {}) {
             if (policy && valid.revision <= policy.revision) {
                 return { ok: false, status: 409, code: 'stale_policy_revision', policy: publicPolicy(policy) };
             }
-            policy = { revision: valid.revision, off: valid.off, scanPrivateHome: valid.scanPrivateHome, setBy: String(setBy), at: now() };
+            policy = { revision: valid.revision, off: valid.off, scanPrivateHome: valid.scanPrivateHome, diskMetrics: valid.diskMetrics || [], setBy: String(setBy), at: now() };
             fileAccess.revalidate();
             if (sampler?.running) sampler.log.append('hello', helloFields());
             return { ok: true, status: 200, policy: publicPolicy(policy) };

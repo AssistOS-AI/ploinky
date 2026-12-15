@@ -227,6 +227,15 @@ export function createProcfs({ root = '/proc', fs = defaultProcFs, onRead = () =
     }
     return {
         root,
+        readBootInfo() {
+            try {
+                onRead('boot', 0);
+                const bootId = String(fs.readFileSync(`${root}/sys/kernel/random/boot_id`)).trim();
+                const uptime = Number(String(fs.readFileSync(`${root}/uptime`)).trim().split(/\s+/)[0]);
+                if (!bootId || !Number.isFinite(uptime) || uptime < 0) return null;
+                return { bootId: createHash('sha256').update(bootId).digest('hex'), sampledBootMs: Math.floor(uptime * 1000) };
+            } catch { return null; }
+        },
         clearCache() {
             statMemo.clear();
             for (const pid of statFiles.keys()) dropStatFile(pid);

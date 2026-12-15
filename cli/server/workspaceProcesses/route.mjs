@@ -32,7 +32,7 @@ const openFiles = new Map();
 export const MAX_FILES_PER_CALLER = 4;
 
 // `scanPrivateHome` is optional; the inventory validates every field it receives.
-const POLICY_KEYS = new Set(['action', 'revision', 'off', 'scanPrivateHome']);
+const POLICY_KEYS = new Set(['action', 'revision', 'off', 'scanPrivateHome', 'diskMetrics']);
 const FILE_KEYS = new Set(['action', 'id', 'which', 'sha256']);
 
 let shared = null;

@@ -86,6 +86,11 @@ function runFake(scenarioText, logPath) {
         if (silent) return;
         if (op === 'ping' || op === 'cancel') { ok(id); return; }
         if (op === 'retireOwner') { ok(id, { retired: 1 }); return; }
+        if (op === 'sampleDisk') {
+            if (request.owner === STALLED_OWNER) { refuse(id, 'agent-stalled', 'owner-stalled'); return; }
+            ok(id, { results: request.processes.map(() => ({ io: { status: 'ok', readBytes: '1', writeBytes: '2' } })) });
+            return;
+        }
         if (op === 'stats') {
             ok(id, {
                 workerSpawns: 1, workerReuses: 2, workerRetirements: 0, workerEvictions: 0,
