@@ -1199,10 +1199,12 @@ def disk_work(proc_fd, spec):
     results, remaining = [], 2048
     deadline = time.monotonic() + 2.0
     own, fdinfo = None, None
+    inherited = []
     special_ids, special_handles = set(), []
     if spec['openFiles']:
         try:
-            own = devices_of(read_small(proc_fd, 'self/mountinfo', MAX_PROC_FILE))
+            own_text = read_small(proc_fd, 'self/mountinfo', MAX_PROC_FILE)
+            own_table, own = mount_projection(own_text)
             fdinfo = os.open('self/fdinfo', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=proc_fd)
             # Pin kernel pseudo-filesystem mounts for the duration of the scan. These
             # mounts need not appear in the target's mountinfo.
@@ -1242,6 +1244,7 @@ def disk_work(proc_fd, spec):
                         table = parse_mountinfo(read_small(pid_fd, 'mountinfo', MAX_PROC_FILE))
                         directory = os.open('fd', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=pid_fd)
                         seen, total, examined, partial = set(), 0, 0, False
+                        excluded_inherited = False
                         try:
                             with os.scandir(directory) as entries:
                                 for entry in entries:
@@ -1258,6 +1261,13 @@ def disk_work(proc_fd, spec):
                                             continue
                                         mount = table.get(mid)
                                         if mount is None:
+                                            # Podman may hand in a device such as stdin from the Box mount namespace.
+                                            # Only use the Box table to exclude pseudo and memory filesystems, never
+                                            # to authorize a stat of a mount missing from the target's table.
+                                            parent_mount = own_table.get(mid)
+                                            if parent_mount and parent_mount[3][0] in PSEUDO_FS | MEMORY_FS:
+                                                excluded_inherited = True
+                                                continue
                                             partial = True
                                             continue
                                         if mount[3][0] in MEMORY_FS or mount[3][0] in PSEUDO_FS:
@@ -1276,6 +1286,8 @@ def disk_work(proc_fd, spec):
                         if examined or not partial:
                             result['openFiles'] = {'status': 'partial' if partial else 'ok', 'allocatedBytes': str(total),
                                                    'examinedFds': examined, 'uniqueFiles': len(seen)}
+                            if excluded_inherited and not partial:
+                                inherited.append(result)
                     except (OSError, Refusal, ValueError, IndexError):
                         pass
                 require_identity(pid_fd, process['start'], process['mark'])
@@ -1287,6 +1299,15 @@ def disk_work(proc_fd, spec):
             finally:
                 close_quietly(pid_fd)
             results.append(result)
+        if inherited:
+            try:
+                stable = own_text == read_small(proc_fd, 'self/mountinfo', MAX_PROC_FILE)
+            except (OSError, Refusal):
+                stable = False
+            if not stable:
+                for result in inherited:
+                    if result['openFiles']['status'] == 'ok':
+                        result['openFiles']['status'] = 'partial'
     finally:
         for handle in special_handles:
             if isinstance(handle, int):
